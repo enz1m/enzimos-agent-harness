@@ -65,7 +65,6 @@ pub(crate) fn names(message: &Value) -> Vec<&str> {
         .collect()
 }
 
-// The provider sees only chat-completions fields. Images are sent on the active turn.
 pub(crate) fn provider_message(message: &mut Value, active: bool) {
     let Some(files) = message
         .as_object_mut()

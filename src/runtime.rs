@@ -821,14 +821,11 @@ async fn invoke(
             "files_list" => {
                 let path = match arguments.get("path") {
                     None | Some(Value::Null) => None,
-                    // The workspace itself, however a model names it.
                     Some(Value::String(p)) if ["", ".", "./", "/"].contains(&p.as_str()) => None,
                     Some(Value::String(p)) => Some(p.clone()),
                     _ => return fail("invalid tool request"),
                 };
                 let workspace = &session.borrow().workspace;
-                // A file named where a folder was expected is read instead:
-                // the same authority, and what the model was after.
                 workspace
                     .list(path.as_deref())
                     .or_else(|error| match path.as_deref() {
@@ -883,7 +880,6 @@ async fn invoke(
                         return fail("invalid command policy");
                     }
                 }
-                // A duplicate of the session's descriptor; no borrow is held across the run.
                 let ws = if flag("scratch") { scratch()?.share()? } else { session.borrow().workspace.share()? };
                 tools::command(&ws, &argv, flag("writable"), flag("network"), false).await
             }
@@ -1343,8 +1339,7 @@ pub(crate) async fn run_configured(
                 user["content"] = content;
             }
             messages.insert(0, system);
-            // Streamed text reaches the client as it arrives; reasoning is
-            // closed by the first answer text or by the end of the reply.
+            // The first answer text or end of reply closes the reasoning stream.
             let thinking = Rc::new(std::cell::Cell::new(None::<Instant>));
             let close_thinking = |s: &mut Session, thinking: &std::cell::Cell<Option<Instant>>| {
                 if let Some(started) = thinking.take() {
@@ -1412,8 +1407,7 @@ pub(crate) async fn run_configured(
                 Some(Value::Array(c)) if c.len() <= 8 => c.clone(),
                 _ => return fail("provider tool batch exceeds limit"),
             };
-            // Model output is untrusted: check every call identity before the
-            // batch enters the transcript, so a bad one never leaves it unanswered.
+            // Validate every call ID before recording the batch so each call can receive a result.
             let mut ids = Vec::new();
             for call in &calls {
                 let call_id = call["id"]
@@ -1436,7 +1430,6 @@ pub(crate) async fn run_configured(
                 incomplete |= message["content"]
                     .as_str()
                     .is_none_or(|content| content.trim().is_empty());
-                // A message sent while the reply was being written gets its own answer.
                 if session.borrow().steers.is_empty() {
                     return Ok(());
                 }
@@ -1580,7 +1573,7 @@ pub(crate) async fn run_configured(
                     .saturating_sub(256);
                 if content.len() > room {
                     incomplete = true;
-                    // Escaping can double the partial text; keep it inside the room.
+                    // Budget for JSON escaping, which can double the partial text size.
                     let mut cut = room / 2;
                     while !content.is_char_boundary(cut) {
                         cut -= 1;

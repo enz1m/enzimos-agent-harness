@@ -28,11 +28,9 @@ terminal summary gives per-model and per-category counts.
 
 The baseline sends the legacy assistant prompt and four workspace tools using
 the service's sampling defaults. The final variant reads the shipped local
-prompt, schema, and sampling configuration. Qwen3.5 write cases use the legacy
-workspace prompt, schema, and sampling because the optional digest regressed
-creates and replacements. The runner uses the case's expected
-tool use to select the text or file profile. Exercise automatic intent and
-model selection separately through `turn.start` on the harness service.
+prompt, schema, and sampling configuration. Qwen3.5 write cases use the baseline
+workspace profile. The runner selects the text or file profile from the case's
+expected tool use. Use `turn.start` to exercise automatic selection in the service.
 
 The intervening variants isolate prompt changes (`prompt`), tool examples
 (`examples`), a shorter tool menu (`schema`), sampling (`decode`), and dropping the

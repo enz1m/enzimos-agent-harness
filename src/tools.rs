@@ -105,8 +105,7 @@ fn replace_reviewed(
     if unsafe { libc::fsync(parent.as_raw_fd()) } != 0 {
         return fail("replacement published; directory sync failed; backup retained");
     }
-    // Keep the exact displaced inode even on success: an editor can still hold
-    // it open and write after this readback. Never unlink that recovery copy.
+    // Keep the displaced inode because an editor may still hold it open and write to it.
     let displaced = read_at(parent, temporary);
     if displaced.as_ref().map_or(true, |(file, value)| {
         file.metadata()
@@ -732,7 +731,6 @@ pub async fn command(
     let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
     let total = std::cell::Cell::new(0usize);
     let result = tokio::time::timeout(timeout, async {
-        // The first reader over the output bound ends the command at once.
         let (stdout, stderr) = tokio::try_join!(drain(&mut out, &total), drain(&mut err, &total))?;
         let status = child
             .wait()

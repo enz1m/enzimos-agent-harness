@@ -381,8 +381,7 @@ impl Service {
 
     fn create(&self, request: &Value) -> Result<Value> {
         if self.sessions.borrow().len() >= 16 {
-            // Every turn is saved, so closing the longest-idle session loses only
-            // its event buffer; clients that crashed never close theirs.
+            // Idle eviction drops the event buffer. Completed turns are already saved.
             let idle = self
                 .sessions
                 .borrow()
@@ -554,11 +553,10 @@ impl Service {
         Ok(json!(rows))
     }
 
-    /// Reopen under the CURRENT profile policy, at the last complete tool boundary.
+    /// Resume at the last complete tool boundary under the active profile policy.
     fn resume(&self, request: &Value) -> Result<Value> {
         let identity = session_id(&request["session_id"])?;
         if let Some(open) = self.sessions.borrow().get(&identity) {
-            // A client that crashed without closing can take its idle session back.
             if open.borrow().task.is_some() || self.busy.borrow().contains(&identity) {
                 return fail("session already open");
             }
@@ -606,8 +604,7 @@ impl Service {
                         return fail("orphan saved tool result");
                     }
                 }
-                // A batch interrupted by a crash is answered as cancelled, as a
-                // live cancel does, instead of making the history unusable.
+                // Complete interrupted call batches as cancelled to keep the transcript valid.
                 _ if !pending.is_empty() => {
                     for id in std::mem::take(&mut pending) {
                         complete.push(json!({"role": "tool", "tool_call_id": id, "content": json!({"ok": false, "error": "tool-call-cancelled"}).to_string()}));
@@ -751,8 +748,6 @@ impl Service {
                     .as_u64()
                     .filter(|c| cursor.is_u64() && *c <= s.sequence)
                     .ok_or_else(|| ToolError("invalid event cursor".into()))?;
-                // One page fits one frame; `more` asks the client to continue
-                // from the last returned sequence.
                 let mut events = Vec::new();
                 let mut bytes = 0;
                 let mut more = false;
@@ -1267,7 +1262,6 @@ impl Service {
         }
         .await;
         if let Err(error) = result {
-            // Only reasons a client can act on are distinguished.
             use crate::provider::{
                 GATEWAY_UNAVAILABLE, LOCAL_MODELS_UNAVAILABLE, PROVIDER_TIMEOUT,
             };

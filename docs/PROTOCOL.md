@@ -13,12 +13,12 @@ automatically enabled. Minimal example (replace paths and model identity):
 
 ```json
 {
-  "gateway_socket": "/run/user/1000/enzimos-ai-gateway/service.sock",
+  "gateway_socket": "/path/to/private-runtime/enzimos-ai-gateway/service.sock",
   "providers": ["local"], "default_provider": "local",
-  "profiles": {"default": {"workspace_roots": ["/home/admin/Projects"]}},
+  "profiles": {"default": {"workspace_roots": ["/path/to/projects"]}},
   "enzui": {"approval_default": "ask"},
-  "skill_directories": ["/home/admin/.config/enzimos/skills"],
-  "writable_skill_directories": ["/home/admin/.config/enzimos/skills"],
+  "skill_directories": ["/path/to/private-config/skills"],
+  "writable_skill_directories": ["/path/to/private-config/skills"],
   "mcp_servers": {}
 }
 ```
@@ -178,7 +178,7 @@ Stdio executables are trusted configuration and run with the user's authority,
 not within the command sandbox. The conversation’s approval mode governs harness approval.
 
 Center configuration uses `/usr/bin/enzui-mcp --credential /private/agent.json
---socket /run/user/1000/enzui/center.sock`. Enroll this identity explicitly through
+--socket /path/to/private-runtime/enzui/center.sock`. Enroll this identity explicitly through
 Center; retain its four progressive discovery tools. Center app consent remains
 a separate authority, and an MCP result cannot authorize a foreground Send.
 

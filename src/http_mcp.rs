@@ -311,7 +311,6 @@ impl HttpClient {
         headers: &std::collections::HashMap<String, String>,
         request_id: Option<u64>,
     ) -> Result<Option<Value>> {
-        // Chunked SSE is de-chunked first; other framings stream directly.
         let body = if headers.contains_key("transfer-encoding")
             || headers.contains_key("content-length")
         {
@@ -411,7 +410,6 @@ impl HttpClient {
         let _guard = self.lock.lock().await;
         let id = self.request_id.get() + 1;
         self.request_id.set(id);
-        // If this request is abandoned, tell the server it was cancelled.
         let notify = Cancel {
             client: self.clone(),
             id,

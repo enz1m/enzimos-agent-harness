@@ -77,7 +77,7 @@ permissions after loading a skill.
 In a verified enzimOS Assistant turn, the harness discovers the built-in
 desktop functions through the MCP Center. The Center approves each requested
 change separately. Set `ENZIMOS_ASSISTANT_LEGACY_DEVICE=1` in the harness
-environment to opt into the old desktop keyword router.
+environment to use keyword-based desktop routing.
 
 Enable additional MCP servers in the private configuration. The harness
 supports stdio and Streamable HTTP over verified HTTPS or literal loopback

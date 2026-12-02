@@ -39,7 +39,7 @@ pub struct Gateway {
 }
 
 /// Read one line of at most `limit` bytes; a longer line is cut at `limit + 1`
-/// so the caller's bound check fails without buffering an unbounded line.
+/// so the caller can reject an overlong line without buffering it.
 pub async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     line: &mut Vec<u8>,
@@ -468,7 +468,6 @@ mod tests {
         let chunk = |delta: Value| format!("data: {}\n\n", json!({"choices": [{"delta": delta}]}));
         let first = chunk(json!({"role": "assistant", "reasoning_content": "think"}))
             + &chunk(json!({"content": "Hi"}));
-        // A line may be split across reads.
         let (split_at, rest) = first.split_at(first.len() - 5);
         assert_eq!(
             stream.feed(split_at.as_bytes()).unwrap(),
@@ -497,10 +496,8 @@ mod tests {
 
     #[tokio::test]
     async fn hostile_framing_is_refused_without_unbounded_buffering() {
-        // A head line that never ends stops at the limit instead of growing.
         let endless = vec![b'a'; 64 * 1024];
         assert!(read_head(&mut BufReader::new(&endless[..])).await.is_err());
-        // A chunk size near usize::MAX after data neither wraps nor panics.
         let overflow = b"1\r\na\r\nffffffffffffffff\r\n".to_vec();
         assert!(
             read_body(&mut BufReader::new(&overflow[..]), &chunked(), 1024)
