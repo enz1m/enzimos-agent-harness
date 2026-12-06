@@ -41,7 +41,7 @@ async fn start_with(profile: Value, complete: Complete) -> Fixture {
     let mut profile = profile;
     profile["workspace_roots"] = json!([workspace.path()]);
     let approval_default = profile.as_object_mut().unwrap().remove("approval_default");
-    let config = json!({"providers": ["local"], "profiles": {"default": profile},
+    let config = json!({"providers": ["local", "online-fixture"], "profiles": {"default": profile},
         "enzui": {"approval_default": approval_default}});
     let service = Service::new(config, state.path(), Some(complete), &[]).unwrap();
     let socket = run.path().join("harness.sock");
@@ -104,6 +104,81 @@ async fn approval_requested(fixture: &Fixture, id: &str) -> Value {
             return event.clone();
         }
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cloud_workspace_file_reads_require_once_only_consent() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for (tool, allow) in [("file_read", false), ("files_list", true)] {
+                let (fixture, seen) = start(
+                    json!({}),
+                    vec![
+                        runtime::assistant(
+                            "",
+                            vec![call("read", tool, json!({"path":"notes.txt"}))],
+                        ),
+                        runtime::assistant("done", vec![]),
+                    ],
+                )
+                .await;
+                let file = fixture.workspace.path().join("notes.txt");
+                std::fs::write(&file, "fixture text").unwrap();
+                let created = request(
+                    &fixture.socket,
+                    json!({
+                        "method": "session.create",
+                        "workspace": fixture.workspace.path(),
+                        "provider": "online-fixture",
+                        "model": "m",
+                    }),
+                )
+                .await;
+                let id = created[0]["result"]["session_id"].as_str().unwrap();
+                let turn = request(
+                    &fixture.socket,
+                    json!({
+                        "method": "turn.start", "session_id": id, "prompt": "Read notes.txt",
+                    }),
+                );
+                let decide = async {
+                    let event = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        approval_requested(&fixture, id),
+                    )
+                    .await
+                    .expect("file approval");
+                    assert_eq!(seen.borrow().len(), 1);
+                    assert_eq!(event["target"], json!(file));
+                    assert_eq!(event["once_only"], true);
+                    let mut decision = json!({
+                        "method": "approval.resolve", "session_id": id,
+                        "request_id": event["request_id"], "binding": event["binding"],
+                        "allow": true, "remember": true,
+                    });
+                    assert_eq!(
+                        request(&fixture.socket, decision.clone()).await[0]["ok"],
+                        false
+                    );
+                    decision["allow"] = json!(allow);
+                    decision["remember"] = json!(false);
+                    assert_eq!(request(&fixture.socket, decision).await[0]["ok"], true);
+                };
+                let (frames, ()) = tokio::join!(turn, decide);
+                assert_eq!(
+                    frames.last().unwrap(),
+                    &json!({"ok": true, "turn_finished": true})
+                );
+                let seen = seen.borrow();
+                assert_eq!(seen.len(), if allow { 2 } else { 1 });
+                assert_eq!(
+                    seen.iter()
+                        .any(|body| body.to_string().contains("fixture text")),
+                    allow
+                );
+            }
+        })
+        .await;
 }
 
 #[tokio::test(flavor = "current_thread")]

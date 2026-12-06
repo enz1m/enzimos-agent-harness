@@ -146,7 +146,9 @@ clears live grants. An event with `once_only: true` accepts only an exact
 one-time decision. Once untrusted tool output or an attachment enters the
 conversation, web requests to new URLs or with queries, desktop actions and
 writes ask again even in Full Send. The same check applies to each redirect.
-File tools remain confined to the configured workspace. Wrong, stale and
+Workspace file contents require one-time approval before being read for an
+online provider. File tools remain confined to the configured workspace.
+Wrong, stale and
 repeated bindings are rejected. Pending
 approvals expire in 90 seconds. Clients must show the actual action before approving.
 No automated permission acceptance is provided by the CLI.

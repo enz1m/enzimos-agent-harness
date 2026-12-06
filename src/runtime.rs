@@ -680,6 +680,44 @@ async fn approval(
     allowed
 }
 
+async fn read_workspace_file(
+    session: &Shared,
+    call_id: &str,
+    name: &str,
+    arguments: &Value,
+    path: &str,
+) -> Result<Value> {
+    let target = {
+        let state = session.borrow();
+        (state.provider != "local").then(|| {
+            state
+                .workspace
+                .path
+                .join(path)
+                .to_string_lossy()
+                .into_owned()
+        })
+    };
+    if let Some(target) = target
+        && !approval(
+            session,
+            call_id,
+            name,
+            arguments,
+            "",
+            (
+                false,
+                Some("Reading this file sends its contents to the selected online provider."),
+                Some(&target),
+            ),
+        )
+        .await
+    {
+        return fail(ACTION_DECLINED);
+    }
+    session.borrow().workspace.read(path)
+}
+
 fn extension_request(
     arguments: &Value,
     extensions: &crate::extensions::Extensions,
@@ -954,18 +992,21 @@ async fn invoke(
                     Some(Value::String(p)) => Some(p.clone()),
                     _ => return fail("invalid tool request"),
                 };
-                let workspace = &session.borrow().workspace;
-                workspace
-                    .list(path.as_deref())
-                    .or_else(|error| match path.as_deref() {
-                        Some(file) => workspace
-                            .read(file)
-                            .map(|read| json!({"file": file, "read": read}))
-                            .map_err(|_| error),
-                        None => Err(error),
-                    })
+                let listing = session.borrow().workspace.list(path.as_deref());
+                match (listing, path.as_deref()) {
+                    (Err(error), Some(file)) => {
+                        match read_workspace_file(session, call_id, name, &arguments_value, file).await {
+                            Ok(read) => Ok(json!({"file": file, "read": read})),
+                            Err(declined) if declined.0 == ACTION_DECLINED => Err(declined),
+                            Err(_) => Err(error),
+                        }
+                    }
+                    (result, _) => result,
+                }
             }
-            "file_read" => session.borrow().workspace.read(&text("path")?),
+            "file_read" => {
+                read_workspace_file(session, call_id, name, &arguments_value, &text("path")?).await
+            }
             "file_rename" => session
                 .borrow()
                 .workspace
