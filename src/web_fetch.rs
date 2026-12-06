@@ -62,94 +62,116 @@ fn validate(url: &Url) -> Result<()> {
     }
 }
 
-async fn get(mut url: Url, offset: usize) -> Result<Value> {
+enum Reply {
+    Page(Value),
+    Redirect(Url),
+}
+
+async fn get(url: &Url, offset: usize) -> Result<Reply> {
     let unavailable = || ToolError(UNAVAILABLE.into());
+    let host = url.host_str().ok_or_else(unavailable)?;
+    let port = url.port_or_known_default().ok_or_else(unavailable)?;
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("enzimOS Assistant");
+    if matches!(url.host(), Some(Host::Domain(_))) {
+        let addresses = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|_| unavailable())?
+            .collect::<Vec<_>>();
+        if addresses.is_empty() || addresses.iter().any(|address| !public(address.ip())) {
+            return fail(REFUSED);
+        }
+        // Connect only to the addresses this check approved, even if DNS changes.
+        builder = builder.resolve_to_addrs(host, &addresses);
+    }
+    let mut response = builder
+        .build()
+        .map_err(|_| unavailable())?
+        .get(url.clone())
+        .header("Accept", "text/html,text/plain,application/json")
+        .send()
+        .await
+        .map_err(|_| unavailable())?;
+    let status = response.status();
+    if status.is_redirection() {
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(unavailable)?;
+        return Ok(Reply::Redirect(
+            url.join(location).map_err(|_| unavailable())?,
+        ));
+    }
+    if !status.is_success() {
+        return Ok(Reply::Page(
+            json!({"url": url.as_str(), "http_status": status.as_u16()}),
+        ));
+    }
+    let media = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(
+        media.as_str(),
+        "text/html" | "text/plain" | "application/json"
+    ) || response
+        .content_length()
+        .is_some_and(|bytes| bytes > MAX_BODY as u64)
+    {
+        return fail(UNSUPPORTED);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
+        if bytes.len() + chunk.len() > MAX_BODY {
+            return fail(UNSUPPORTED);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let raw = String::from_utf8_lossy(&bytes);
+    let text = if media == "text/html" {
+        html_text(&raw)
+    } else {
+        raw.into_owned()
+    };
+    let start = text.ceil_char_boundary(offset.min(text.len()));
+    let end = text.floor_char_boundary((start + PAGE_BYTES).min(text.len()));
+    Ok(Reply::Page(
+        json!({"url": url.as_str(), "http_status": status.as_u16(),
+        "text": text.get(start..end).unwrap_or_default(), "next_offset": (end < text.len()).then_some(end)}),
+    ))
+}
+
+pub(crate) async fn fetch(
+    url: &str,
+    offset: usize,
+    authorize: impl AsyncFn(&Url) -> Result<()>,
+) -> Result<Value> {
+    let mut url = Url::parse(url).map_err(|_| ToolError(REFUSED.into()))?;
+    let mut remaining = Duration::from_secs(12);
     for _ in 0..=4 {
         validate(&url)?;
         url.set_fragment(None);
-        let host = url.host_str().ok_or_else(unavailable)?;
-        let port = url.port_or_known_default().ok_or_else(unavailable)?;
-        let mut builder = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("enzimOS Assistant");
-        if matches!(url.host(), Some(Host::Domain(_))) {
-            let addresses = tokio::net::lookup_host((host, port))
-                .await
-                .map_err(|_| unavailable())?
-                .collect::<Vec<_>>();
-            if addresses.is_empty() || addresses.iter().any(|address| !public(address.ip())) {
-                return fail(REFUSED);
-            }
-            // Connect only to the addresses this check approved, even if DNS changes.
-            builder = builder.resolve_to_addrs(host, &addresses);
-        }
-        let mut response = builder
-            .build()
-            .map_err(|_| unavailable())?
-            .get(url.clone())
-            .header("Accept", "text/html,text/plain,application/json")
-            .send()
+        authorize(&url).await?;
+        let started = tokio::time::Instant::now();
+        match tokio::time::timeout(remaining, get(&url, offset))
             .await
-            .map_err(|_| unavailable())?;
-        let status = response.status();
-        if status.is_redirection() {
-            let location = response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|value| value.to_str().ok())
-                .ok_or_else(unavailable)?;
-            url = url.join(location).map_err(|_| unavailable())?;
-            continue;
-        }
-        if !status.is_success() {
-            return Ok(json!({"url": url.as_str(), "http_status": status.as_u16()}));
-        }
-        let media = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("")
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        if !matches!(
-            media.as_str(),
-            "text/html" | "text/plain" | "application/json"
-        ) || response
-            .content_length()
-            .is_some_and(|bytes| bytes > MAX_BODY as u64)
+            .map_err(|_| ToolError(UNAVAILABLE.into()))??
         {
-            return fail(UNSUPPORTED);
+            Reply::Page(page) => return Ok(page),
+            Reply::Redirect(next) => url = next,
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
-            if bytes.len() + chunk.len() > MAX_BODY {
-                return fail(UNSUPPORTED);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let raw = String::from_utf8_lossy(&bytes);
-        let text = if media == "text/html" {
-            html_text(&raw)
-        } else {
-            raw.into_owned()
-        };
-        let start = text.ceil_char_boundary(offset.min(text.len()));
-        let end = text.floor_char_boundary((start + PAGE_BYTES).min(text.len()));
-        return Ok(json!({"url": url.as_str(), "http_status": status.as_u16(),
-            "text": text.get(start..end).unwrap_or_default(), "next_offset": (end < text.len()).then_some(end)}));
+        remaining = remaining.saturating_sub(started.elapsed());
     }
     fail(UNAVAILABLE)
-}
-
-pub(crate) async fn fetch(url: &str, offset: usize) -> Result<Value> {
-    let url = Url::parse(url).map_err(|_| ToolError(REFUSED.into()))?;
-    tokio::time::timeout(Duration::from_secs(12), get(url, offset))
-        .await
-        .unwrap_or_else(|_| fail(UNAVAILABLE))
 }
 
 #[derive(Default)]

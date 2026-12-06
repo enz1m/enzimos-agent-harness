@@ -319,6 +319,88 @@ struct Pending {
     expires: Instant,
 }
 
+const UNTRUSTED_ACTION: &str =
+    "This conversation contains outside content. Review this action before it runs.";
+const UNTRUSTED_FETCH: &str = "This conversation contains outside content. Opening this URL can send information to the website.";
+
+#[derive(Default)]
+struct TurnTrust {
+    tainted: bool,
+    fetched: HashSet<String>,
+}
+
+impl TurnTrust {
+    fn from_history(messages: &[Value]) -> Self {
+        let mut calls = None;
+        for message in messages {
+            match message["role"].as_str() {
+                Some("user")
+                    if message["attachments"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty()) =>
+                {
+                    return Self {
+                        tainted: true,
+                        ..Self::default()
+                    };
+                }
+                Some("assistant") => calls = message["tool_calls"].as_array(),
+                Some("tool") => {
+                    let name = calls
+                        .into_iter()
+                        .flatten()
+                        .find(|call| call["id"] == message["tool_call_id"])
+                        .and_then(|call| call["function"]["name"].as_str());
+                    if name.is_some_and(Self::untrusted_result)
+                        && message["content"].as_str().is_some_and(|text| {
+                            serde_json::from_str::<Value>(text)
+                                .is_ok_and(|result| result["ok"] == true)
+                        })
+                    {
+                        return Self {
+                            tainted: true,
+                            ..Self::default()
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self::default()
+    }
+
+    fn untrusted_result(name: &str) -> bool {
+        // Workspace membership grants access, but does not establish file provenance.
+        !matches!(
+            name,
+            "local_time" | "file_write" | "file_rename" | "scratch_write"
+        )
+    }
+
+    fn observe(&mut self, name: &str, result: &Value) {
+        self.tainted |= Self::untrusted_result(name);
+        if name == "web_fetch"
+            && let Some(url) = result["url"].as_str()
+        {
+            self.fetched.insert(url.to_owned());
+        }
+    }
+
+    fn review_fetch(&self, url: &url::Url) -> bool {
+        // URL paths can carry data too. Only query-free rereads are exempt.
+        self.tainted && (url.query().is_some() || !self.fetched.contains(url.as_str()))
+    }
+
+    fn review_action(&self, name: &str, desktop_or_external: bool) -> bool {
+        self.tainted
+            && (desktop_or_external
+                || matches!(
+                    name,
+                    "command" | "file_write" | "file_rename" | "scratch_write" | "screenshot"
+                ))
+    }
+}
+
 pub struct Session {
     pub id: String,
     pub provider: String,
@@ -327,6 +409,7 @@ pub struct Session {
     pub(crate) screenshots: Access,
     screenshot_granted: bool,
     workspace_changes: usize,
+    turn_trust: TurnTrust,
     text_only_models: HashSet<String>,
     pub(crate) title: Option<String>,
     pub(crate) desktop: Option<desktop::Control>,
@@ -370,6 +453,7 @@ impl Session {
             screenshots,
             screenshot_granted: false,
             workspace_changes: 0,
+            turn_trust: TurnTrust::default(),
             text_only_models: HashSet::new(),
             title: None,
             desktop: None,
@@ -555,7 +639,7 @@ async fn approval(
     name: &str,
     arguments: &Value,
     grant: &str,
-    (desktop, reason): (bool, Option<&str>),
+    (desktop, reason, target): (bool, Option<&str>, Option<&str>),
 ) -> bool {
     let once_only = desktop || reason.is_some();
     let (sender, receiver) = oneshot::channel();
@@ -576,7 +660,7 @@ async fn approval(
                 expires: Instant::now() + Duration::from_secs(90),
             },
         );
-        s.emit("approval.requested", json!({"request_id": request_id, "binding": binding, "call_id": call_id, "tool": name, "arguments": arguments, "once_only": once_only, "reason": reason}));
+        s.emit("approval.requested", json!({"request_id": request_id, "binding": binding, "call_id": call_id, "tool": name, "arguments": arguments, "once_only": once_only, "reason": reason, "target": target}));
     }
     let mut guard = ApprovalGuard {
         session: session.clone(),
@@ -741,6 +825,36 @@ async fn invoke(
         }
         _ => None,
     };
+    let review_reason = review_reason.or_else(|| {
+        session
+            .borrow()
+            .turn_trust
+            .review_action(name, desktop_tool || device_tool.is_some() || center_tool)
+            .then_some(UNTRUSTED_ACTION)
+    });
+    let approval_arguments = extension.as_ref().unwrap_or(&arguments_value);
+    let target = {
+        let state = session.borrow();
+        match name {
+            "file_write" | "file_rename" => approval_arguments["path"].as_str().map(|path| {
+                state
+                    .workspace
+                    .path
+                    .join(path)
+                    .to_string_lossy()
+                    .into_owned()
+            }),
+            "scratch_write" => state.scratch.as_ref().and_then(|scratch| {
+                approval_arguments["path"]
+                    .as_str()
+                    .map(|path| scratch.path.join(path).to_string_lossy().into_owned())
+            }),
+            _ => approval_arguments["url"]
+                .as_str()
+                .or_else(|| approval_arguments["path"].as_str())
+                .map(str::to_owned),
+        }
+    };
     let needs_approval = review_reason.is_some()
         || device_tool.map_or_else(
             || {
@@ -764,9 +878,9 @@ async fn invoke(
                 session,
                 call_id,
                 name,
-                extension.as_ref().unwrap_or(&arguments_value),
+                approval_arguments,
                 &grant,
-                (device_tool.is_some(), review_reason),
+                (device_tool.is_some(), review_reason, target.as_deref()),
             )
             .await
         {
@@ -804,7 +918,22 @@ async fn invoke(
                     Some(value) => value.as_u64().and_then(|offset| usize::try_from(offset).ok())
                         .ok_or_else(|| ToolError("invalid tool request".into()))?,
                 };
-                crate::web_fetch::fetch(&text("url")?, offset).await
+                crate::web_fetch::fetch(&text("url")?, offset, async |url| {
+                    let review = session.borrow().turn_trust.review_fetch(url);
+                    if !review {
+                        return Ok(());
+                    }
+                    let mut request = arguments_value.clone();
+                    request["url"] = json!(url.as_str());
+                    if approval(
+                        session, call_id, name, &request, &grant,
+                        (false, Some(UNTRUSTED_FETCH), Some(url.as_str())),
+                    ).await {
+                        Ok(())
+                    } else {
+                        fail(ACTION_DECLINED)
+                    }
+                }).await
             }
             name if desktop_tool => {
                 let control = session
@@ -902,7 +1031,11 @@ async fn invoke(
         Err(error) => ("failed", model_error(error).to_owned()),
     };
     let duration_ms = started.elapsed().as_millis() as u64;
-    session.borrow_mut().emit("tool.completed", json!({"call_id": call_id, "tool": name, "status": status, "duration_ms": duration_ms, "output": output}));
+    let mut state = session.borrow_mut();
+    if let Ok(result) = &outcome {
+        state.turn_trust.observe(name, result);
+    }
+    state.emit("tool.completed", json!({"call_id": call_id, "tool": name, "status": status, "duration_ms": duration_ms, "output": output}));
     outcome
 }
 
@@ -920,6 +1053,7 @@ impl Drop for TurnGuard {
                 s.emit("turn.completed", json!({"status": "cancelled", "duration_ms": self.started.elapsed().as_millis() as u64}));
             }
             s.pending.clear();
+            s.turn_trust = TurnTrust::default();
             s.steers.clear();
             s.turn_id = None;
             s.verified_desktop_turn = false;
@@ -1184,6 +1318,7 @@ pub(crate) async fn run_configured(
         if s.title.is_none() {
             s.title = crate::service::headline(&messages).0;
         }
+        s.turn_trust = TurnTrust::from_history(&messages);
         s.messages = messages;
         s.last_turn_revision = None;
         s.last_active = Instant::now();
@@ -1649,6 +1784,100 @@ mod transcript_tests {
             )
             .unwrap(),
         ))
+    }
+
+    #[test]
+    fn only_query_free_rereads_skip_review_after_untrusted_content() {
+        let mut trust = TurnTrust::default();
+        let parse = |text| url::Url::parse(text).unwrap();
+        let page = parse("https://docs.example/page");
+        assert!(!trust.review_fetch(&page));
+        assert!(!trust.review_action("file_write", false));
+
+        trust.observe(
+            "web_fetch",
+            &json!({"url": page.as_str(), "text": "Page content"}),
+        );
+        assert!(!trust.review_fetch(&page));
+        for destination in [
+            "https://docs.example/page?view=full",
+            "https://docs.example/another-page",
+            "https://docs.example:8443/page",
+            "https://help.example/page",
+        ] {
+            assert!(trust.review_fetch(&parse(destination)));
+        }
+        assert!(trust.review_action("file_write", false));
+        assert!(trust.review_action("scratch_write", false));
+        assert!(trust.review_action("command", false));
+        assert!(trust.review_action("screenshot", false));
+        assert!(trust.review_action("browser_open", true));
+        assert!(trust.review_action("computer_click", true));
+        assert!(!trust.review_action("file_read", false));
+    }
+
+    #[test]
+    fn history_retains_taint_without_reusing_fetch_exemptions() {
+        let calls = vec![json!({"id":"read","function":{"name":"file_read"}})];
+        let history = [
+            assistant("", calls),
+            json!({"role":"tool","tool_call_id":"read","content":"{\"ok\":true}"}),
+        ];
+        let trust = TurnTrust::from_history(&history);
+        assert!(trust.review_fetch(&url::Url::parse("https://docs.example/page").unwrap()));
+        assert!(
+            TurnTrust::from_history(&[json!({"role":"user","attachments":[{"name":"notes.txt"}]})])
+                .tainted
+        );
+        assert!(
+            !TurnTrust::from_history(&[json!({"role":"user","content":"Read my notes."})]).tainted
+        );
+    }
+
+    #[tokio::test]
+    async fn tainted_fetch_requires_exact_approval_in_full_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = desktop_session(dir.path());
+        let target = "https://docs.example/page?view=full";
+        {
+            let mut state = chat.borrow_mut();
+            state.turn_trust.tainted = true;
+            state.allowed_tools.insert("builtin:web_fetch".into());
+        }
+        let mut image = None;
+        let request = invoke(
+            &chat,
+            "fetch",
+            "web_fetch",
+            json!({"url": target}),
+            None,
+            &mut image,
+            "fixture",
+            (None, None),
+        );
+        tokio::pin!(request);
+        std::future::poll_fn(|cx| {
+            assert!(request.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        {
+            let mut state = chat.borrow_mut();
+            let event = state.events.back().unwrap().clone();
+            assert_eq!(event["type"], "approval.requested");
+            assert_eq!(event["target"], target);
+            assert_eq!(event["arguments"]["url"], target);
+            assert_eq!(event["once_only"], true);
+            let id = event["request_id"].as_str().unwrap();
+            let binding = event["binding"].as_str().unwrap();
+            assert!(
+                state
+                    .resolve(id, binding, &json!(true), Some(&json!(true)))
+                    .is_err()
+            );
+            state.resolve(id, binding, &json!(false), None).unwrap();
+        }
+        assert_eq!(request.await.unwrap_err().0, ACTION_DECLINED);
     }
 
     #[tokio::test]

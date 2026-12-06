@@ -137,11 +137,17 @@ Tool results have a 3 KiB limit for those models and a 96 KiB limit for other
 models. Cut results carry a `truncated` marker.
 
 An `approval.requested` event supplies request_id and binding plus the exact tool
-and arguments. Use `approval.resolve` with session_id, request_id, binding and
+and arguments, plus a `target` with the full destination URL or file path when
+available. Show that target in full. Use `approval.resolve` with session_id, request_id, binding and
 boolean allow. With `remember: true` and `allow: true`, subsequent calls of that
 tool may use any accepted arguments during the live session. A successful
 screenshot also covers subsequent screenshots in that session. Changing modes
-clears live grants. Wrong, stale and repeated bindings are rejected. Pending
+clears live grants. An event with `once_only: true` accepts only an exact
+one-time decision. Once untrusted tool output or an attachment enters the
+conversation, web requests to new URLs or with queries, desktop actions and
+writes ask again even in Full Send. The same check applies to each redirect.
+File tools remain confined to the configured workspace. Wrong, stale and
+repeated bindings are rejected. Pending
 approvals expire in 90 seconds. Clients must show the actual action before approving.
 No automated permission acceptance is provided by the CLI.
 
