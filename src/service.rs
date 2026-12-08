@@ -942,6 +942,7 @@ impl Service {
                 )
             }
         };
+        runtime::check_prompt_length(&prompt)?;
         // Fallible setup runs before the session is marked busy.
         let mcp = Rc::new(Mcp::new(self.extensions.servers())?);
         self.active.set(self.active.get() + 1);
@@ -1278,6 +1279,7 @@ impl Service {
                 | crate::extensions::DUPLICATE
                 | crate::extensions::LIMIT
                 | crate::extensions::UNAVAILABLE
+                | runtime::PROMPT_TOO_LONG
                 | "local-context-limit"
                 | "stale-turn-revision" => error.0.as_str(),
                 _ => "request-unavailable",

@@ -854,3 +854,30 @@ async fn revising_keeps_attachments_and_preserves_the_saved_reply_on_failure() {
         })
         .await;
 }
+
+
+#[tokio::test(flavor = "current_thread")]
+async fn prompt_limit_counts_utf8_bytes_before_invoking_the_provider() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (fixture, seen) = start(json!({}), vec![runtime::assistant("ok", vec![])]).await;
+            let id = session(&fixture).await;
+            let prompt = "é".repeat(32_768);
+            let rejected = request(
+                &fixture.socket,
+                json!({"method": "turn.start", "session_id": id, "prompt": format!("{prompt}x")}),
+            )
+            .await;
+            assert_eq!(rejected, [json!({"ok": false, "error": "prompt-too-long"})]);
+            assert!(seen.borrow().is_empty());
+
+            let accepted = request(
+                &fixture.socket,
+                json!({"method": "turn.start", "session_id": id, "prompt": prompt}),
+            )
+            .await;
+            assert_eq!(accepted.last().unwrap()["ok"], true);
+            assert_eq!(seen.borrow()[0]["messages"][1]["content"], prompt);
+        })
+        .await;
+}

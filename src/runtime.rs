@@ -206,6 +206,16 @@ fn model_error(error: &ToolError) -> &'static str {
 /// Transcript budget sent to the provider. It also keeps the saved transcript,
 /// plus one final assistant message, inside one service frame for export.
 pub const CONTEXT_LIMIT: usize = 640 * 1024;
+
+pub(crate) const MAX_PROMPT_BYTES: usize = 65_536;
+pub(crate) const PROMPT_TOO_LONG: &str = "prompt-too-long";
+
+pub(crate) fn check_prompt_length(prompt: &str) -> Result<()> {
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return fail(PROMPT_TOO_LONG);
+    }
+    Ok(())
+}
 /// One tool result in the transcript; larger results are cut with a marker.
 pub const RESULT_LIMIT: usize = 96 * 1024;
 
@@ -511,7 +521,8 @@ impl Session {
         if self.turn_id.is_none() {
             return fail("no running turn");
         }
-        if !(1..=65536).contains(&text.len()) || self.steers.len() >= 8 {
+        check_prompt_length(text)?;
+        if text.is_empty() || self.steers.len() >= 8 {
             return fail("invalid steering message");
         }
         self.steers.push(text.to_owned());
@@ -1288,7 +1299,8 @@ pub(crate) async fn run_configured(
     if session.borrow().turn_id.is_some() {
         return fail("session already has an active turn");
     }
-    if !(1..=65536).contains(&prompt.len()) || !(1..=16).contains(&max_steps) {
+    check_prompt_length(prompt)?;
+    if prompt.is_empty() || !(1..=16).contains(&max_steps) {
         return fail("invalid turn input");
     }
     if instructions.is_some_and(|i| i.len() > 131072) {
