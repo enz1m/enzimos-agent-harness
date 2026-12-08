@@ -87,6 +87,9 @@ and every 30 minutes. `command` can use the scratch directory with
   records with tool, arguments, output and status). User items list attachment
   names. Send `items_only: true` to omit the raw messages. The export also
   returns `last_turn_revision` for the latest successful turn when available.
+  If execution was interrupted, the export includes the saved prompt, up to 32
+  KiB of reply text, and `interrupted: true`. The interrupted turn can be retried
+  after `session.resume`.
   `session.rename`: session_id and title (1–60 characters, single line).
   Rename and delete require an idle session. Stored transcripts are sensitive,
   including the bytes of any attached documents and images. Each transcript
@@ -98,6 +101,8 @@ and every 30 minutes. `command` can use the scratch directory with
   may be skipped. It can prefill the static system instructions and tool schema
   locally. Conversation messages and remote providers are outside warm-up.
 - `turn.start`: session_id, prompt, and optional `skills: [{name, sha256}]` (max8).
+  Prompts and steering messages have a 65,536 UTF-8 byte limit. An oversized
+  message returns `prompt-too-long`.
   The optional `attachments` array accepts up to three entries, each with a
   `name` and either `text` (4 KiB total) or `jpeg` (base64, at most 128 KiB
   encoded and 768 pixels on either side). File loading and PDF text extraction
@@ -117,6 +122,9 @@ and every 30 minutes. `command` can use the scratch directory with
   The original prompt is reused when omitted. The last user message and its
   reply are replaced on success, preserving its attachments. A stopped or
   failed revision preserves the original transcript.
+- `turn.retry`: session_id and the same approval and screenshot settings as
+  `turn.start`. Requires an interrupted turn. Retries its saved prompt and
+  attachments under the current session policy.
 - `turn.steer`: session_id, text. Queues a user message into the running turn; the
   model reads it before its next step (`steer.accepted` with `text`), and a turn
   that was ending takes another step to answer it. At most8 queued; refused when

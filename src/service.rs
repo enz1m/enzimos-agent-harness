@@ -28,6 +28,73 @@ use tokio::{
 
 pub const MAX_FRAME: usize = 1024 * 1024;
 
+const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(500);
+const CHECKPOINT_REPLY_BYTES: usize = 32 * 1024;
+
+#[derive(Clone)]
+pub(crate) struct InterruptedTurn {
+    user: Value,
+    reply: String,
+    reply_full: bool,
+    replacing: bool,
+}
+
+impl InterruptedTurn {
+    fn new(prompt: &str, attachments: &[Value], replacing: bool) -> Self {
+        let mut user = json!({"role": "user", "content": prompt});
+        if !attachments.is_empty() {
+            user["attachments"] = json!(attachments);
+        }
+        Self {
+            user,
+            reply: String::new(),
+            reply_full: false,
+            replacing,
+        }
+    }
+
+    fn from_saved(value: &Value) -> Option<Self> {
+        let user = value.get("user")?;
+        if user["role"] != "user" {
+            return None;
+        }
+        let prompt = user["content"].as_str()?;
+        let reply = value["reply"].as_str()?;
+        if prompt.is_empty()
+            || runtime::check_prompt_length(prompt).is_err()
+            || reply.len() > CHECKPOINT_REPLY_BYTES
+        {
+            return None;
+        }
+        Some(Self {
+            user: user.clone(),
+            reply: reply.to_owned(),
+            reply_full: reply.len() == CHECKPOINT_REPLY_BYTES,
+            replacing: value["replacing"] == true,
+        })
+    }
+
+    fn saved(&self) -> Value {
+        json!({"user": self.user, "reply": self.reply, "replacing": self.replacing})
+    }
+
+    fn append_to(&self, messages: &mut Vec<Value>) {
+        messages.push(self.user.clone());
+        if !self.reply.is_empty() {
+            messages.push(runtime::assistant(&self.reply, vec![]));
+        }
+        runtime::trim(messages, runtime::CONTEXT_LIMIT);
+    }
+
+    fn append_text(&mut self, text: &str) {
+        if !self.reply_full {
+            let len = (CHECKPOINT_REPLY_BYTES - self.reply.len()).min(text.len());
+            self.reply.push_str(&text[..text.floor_char_boundary(len)]);
+            self.reply_full = len < text.len() || self.reply.len() == CHECKPOINT_REPLY_BYTES;
+        }
+    }
+}
+
 pub fn private_directory(path: &Path) -> Result<PathBuf> {
     let m = std::fs::symlink_metadata(path)
         .map_err(|_| ToolError("private owned directory required".into()))?;
@@ -143,6 +210,21 @@ fn last_revision(body: &Value, messages: &[Value]) -> Option<u64> {
     } else {
         None
     }
+}
+
+fn visible_messages(body: &Value, turn: Option<&InterruptedTurn>) -> Vec<Value> {
+    let mut messages = body["messages"].as_array().cloned().unwrap_or_default();
+    if let Some(turn) = turn {
+        if turn.replacing
+            && let Some(index) = messages
+                .iter()
+                .rposition(|message| message["role"] == "user")
+        {
+            messages.truncate(index);
+        }
+        turn.append_to(&mut messages);
+    }
+    messages
 }
 
 fn items(messages: &[Value]) -> Vec<Value> {
@@ -352,10 +434,14 @@ impl Service {
         }))
     }
 
+    fn saved_body(session: &Session) -> Value {
+        json!({"schema_version": 1, "id": session.id, "workspace": session.workspace.path, "provider": session.provider, "model": session.model,
+            "approval_mode": session.approval_mode.saved(), "title": session.title, "messages": session.messages, "last_turn_revision": session.last_turn_revision, "last_sequence": session.sequence, "profile": session.profile,
+            "interrupted_turn": session.interrupted.as_ref().map(InterruptedTurn::saved)})
+    }
+
     fn save(&self, session: &Session) -> Result<()> {
-        let body = json!({"schema_version": 1, "id": session.id, "workspace": session.workspace.path, "provider": session.provider, "model": session.model,
-            "approval_mode": session.approval_mode.saved(), "title": session.title, "messages": session.messages, "last_turn_revision": session.last_turn_revision, "last_sequence": session.sequence, "profile": session.profile});
-        self.write_saved(&session.id, &body)
+        self.write_saved(&session.id, &Self::saved_body(session))
     }
 
     fn write_saved(&self, id: &str, body: &Value) -> Result<()> {
@@ -544,8 +630,8 @@ impl Service {
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_secs());
-            let (fallback, preview) =
-                headline(body["messages"].as_array().map_or(&[][..], Vec::as_slice));
+            let interrupted = InterruptedTurn::from_saved(&body["interrupted_turn"]);
+            let (fallback, preview) = headline(&visible_messages(&body, interrupted.as_ref()));
             let title = saved_title(&body).or(fallback);
             rows.push(json!({"id": body["id"], "workspace": body["workspace"], "provider": body["provider"], "model": body["model"], "profile": body["profile"],
                 "title": title, "preview": preview, "updated": updated}));
@@ -630,6 +716,7 @@ impl Service {
             s.title = saved_title(&body).or_else(|| headline(&s.messages).0);
             s.sequence = sequence;
             s.last_turn_revision = last_revision(&body, &s.messages);
+            s.interrupted = InterruptedTurn::from_saved(&body["interrupted_turn"]);
             self.save(&s)?;
         }
         let approval_mode = session.borrow().approval_mode.wire();
@@ -657,12 +744,21 @@ impl Service {
             "session.resume" => return self.resume(request),
             "session.export" => {
                 let mut body = self.stored(&request["session_id"])?;
-                let messages = body["messages"].as_array().map_or(&[][..], Vec::as_slice);
-                let (items, (title, _)) = (items(messages), headline(messages));
-                body["last_turn_revision"] = json!(last_revision(&body, messages));
+                let interrupted = InterruptedTurn::from_saved(&body["interrupted_turn"]);
+                let messages = visible_messages(&body, interrupted.as_ref());
+                let (items, (title, _)) = (items(&messages), headline(&messages));
+                body["last_turn_revision"] = if interrupted.is_some() {
+                    Value::Null
+                } else {
+                    json!(last_revision(&body, &messages))
+                };
                 body["items"] = json!(items);
+                body["interrupted"] = json!(interrupted.is_some());
+                body.as_object_mut().unwrap().remove("interrupted_turn");
                 if request["items_only"] == true {
                     body.as_object_mut().unwrap().remove("messages");
+                } else {
+                    body["messages"] = json!(messages);
                 }
                 body["title"] = json!(saved_title(&body).or(title));
                 return Ok(body);
@@ -908,15 +1004,38 @@ impl Service {
         if Access::parse(request.get("screenshots"))? != session.borrow().screenshots {
             return fail("screenshot access changed; reopen the conversation");
         }
-        let (prompt, attachments, replace, previous) = {
+        let retry = request["method"] == "turn.retry";
+        let (prompt, attachments, replace) = {
             let state = session.borrow();
-            if request["method"] == "turn.revise" {
+            if retry {
+                let turn = state
+                    .interrupted
+                    .as_ref()
+                    .ok_or_else(|| ToolError("no interrupted turn".into()))?;
+                let index = turn
+                    .replacing
+                    .then(|| {
+                        state
+                            .messages
+                            .iter()
+                            .rposition(|message| message["role"] == "user")
+                    })
+                    .flatten();
+                (
+                    Self::text(&turn.user, "content")?.to_owned(),
+                    crate::attachment::validate(turn.user.get("attachments"))?,
+                    index,
+                )
+            } else if request["method"] == "turn.revise" {
+                if state.interrupted.is_some() {
+                    return fail("stale-turn-revision");
+                }
                 let index = state
                     .messages
                     .iter()
                     .rposition(|m| m["role"] == "user")
                     .ok_or_else(|| ToolError("stale-turn-revision".into()))?;
-                let revision = state
+                state
                     .last_turn_revision
                     .filter(|revision| request["expected_revision"].as_u64() == Some(*revision))
                     .ok_or_else(|| ToolError("stale-turn-revision".into()))?;
@@ -931,13 +1050,11 @@ impl Service {
                     prompt.to_owned(),
                     crate::attachment::validate(previous.get("attachments"))?,
                     Some(index),
-                    Some((state.messages.clone(), revision)),
                 )
             } else {
                 (
                     Self::text(request, "prompt")?.to_owned(),
                     crate::attachment::validate(request.get("attachments"))?,
-                    None,
                     None,
                 )
             }
@@ -945,6 +1062,31 @@ impl Service {
         runtime::check_prompt_length(&prompt)?;
         // Fallible setup runs before the session is marked busy.
         let mcp = Rc::new(Mcp::new(self.extensions.servers())?);
+        let mut interrupted = InterruptedTurn::new(&prompt, &attachments, replace.is_some());
+        let mut checkpoint;
+        let rollback;
+        {
+            let mut s = session.borrow_mut();
+            checkpoint = Self::saved_body(&s);
+            if !retry
+                && replace.is_none()
+                && let Some(previous) = &s.interrupted
+            {
+                let mut history = s.messages.clone();
+                previous.append_to(&mut history);
+                checkpoint["messages"] = json!(history);
+            }
+            checkpoint["interrupted_turn"] = interrupted.saved();
+            self.write_saved(&id, &checkpoint)?;
+            rollback = (replace.is_some() || retry)
+                .then(|| (s.messages.clone(), s.last_turn_revision, s.title.clone()));
+            if !retry && replace.is_none() && s.interrupted.take().is_some() {
+                s.messages = checkpoint["messages"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+            }
+        }
         self.active.set(self.active.get() + 1);
         self.busy.borrow_mut().insert(id.clone());
         let (queue, mut events) = tokio::sync::mpsc::channel(256);
@@ -1095,6 +1237,10 @@ impl Service {
         };
         session.borrow_mut().task = Some(task.abort_handle());
         let mut task = task;
+        let mut reply_start = 0;
+        let mut dirty = false;
+        let mut first_reply = true;
+        let mut flush_at = tokio::time::Instant::now();
         let outcome = loop {
             tokio::select! {
                 biased;
@@ -1104,13 +1250,51 @@ impl Service {
                     break None;
                 }
                 result = &mut task => break Some(result),
+                () = tokio::time::sleep_until(flush_at), if dirty => {
+                    checkpoint["interrupted_turn"] = interrupted.saved();
+                    checkpoint["last_sequence"] = json!(session.borrow().sequence);
+                    dirty = self.write_saved(&id, &checkpoint).is_err();
+                    flush_at = tokio::time::Instant::now() + CHECKPOINT_INTERVAL;
+                }
                 event = events.recv() => {
-                    if let Some(event) = event
-                        && Self::send(writer, &json!({"event": event})).await.is_err() {
+                    if let Some(event) = event {
+                        let previous_len = interrupted.reply.len();
+                        match event["type"].as_str() {
+                            Some("message.delta") => {
+                                if reply_start != 0 && reply_start == previous_len {
+                                    interrupted.append_text("\n\n");
+                                }
+                                interrupted.append_text(event["text"].as_str().unwrap_or_default());
+                            }
+                            Some("message.completed") => {
+                                if let Some(content) = event["content"].as_str().filter(|s| !s.is_empty())
+                                    && !interrupted.reply_full
+                                {
+                                    interrupted.reply.truncate(reply_start);
+                                    if reply_start != 0 {
+                                        interrupted.append_text("\n\n");
+                                    }
+                                    interrupted.append_text(content);
+                                    dirty = true;
+                                }
+                                reply_start = interrupted.reply.len();
+                            }
+                            _ => {}
+                        }
+                        dirty |= previous_len != interrupted.reply.len();
+                        if first_reply && dirty {
+                            checkpoint["interrupted_turn"] = interrupted.saved();
+                            checkpoint["last_sequence"] = event["sequence"].clone();
+                            dirty = self.write_saved(&id, &checkpoint).is_err();
+                            first_reply = false;
+                            flush_at = tokio::time::Instant::now() + CHECKPOINT_INTERVAL;
+                        }
+                        if Self::send(writer, &json!({"event": event})).await.is_err() {
                             task.abort();
                             let _ = (&mut task).await;
                             break None;
                         }
+                    }
                 }
             }
         };
@@ -1127,23 +1311,29 @@ impl Service {
         }
         self.active.set(self.active.get() - 1);
         self.busy.borrow_mut().remove(&id);
-        let restore = |messages, revision| {
+        let completed = matches!(&outcome, Some(Ok(Ok(()))));
+        {
             let mut s = session.borrow_mut();
-            s.messages = messages;
-            s.last_turn_revision = Some(revision);
-        };
-        if let Some((messages, revision)) = previous {
-            if matches!(&outcome, Some(Ok(Ok(())))) {
-                let saved = self.save(&session.borrow());
-                if saved.is_err() {
-                    restore(messages, revision);
+            let restore = |s: &mut Session, (messages, revision, title)| {
+                s.messages = messages;
+                s.last_turn_revision = revision;
+                s.title = title;
+            };
+            if completed {
+                let previous = s.interrupted.take();
+                if let Err(error) = self.save(&s) {
+                    if let Some(rollback) = rollback {
+                        restore(&mut s, rollback);
+                    }
+                    s.interrupted = previous.or(Some(interrupted));
+                    return Err(error);
                 }
-                saved?;
             } else {
-                restore(messages, revision);
+                if let Some(rollback) = rollback {
+                    restore(&mut s, rollback);
+                }
+                self.save(&s)?;
             }
-        } else {
-            self.save(&session.borrow())?;
         }
         match outcome {
             None => Ok(()),
@@ -1207,7 +1397,9 @@ impl Service {
             }
             let assistant = matches!(
                 request["method"].as_str(),
-                Some("turn.start" | "turn.revise" | "turn.steer" | "approval.resolve")
+                Some(
+                    "turn.start" | "turn.revise" | "turn.retry" | "turn.steer" | "approval.resolve"
+                )
             )
             .then(|| desktop::ShellPeer::assistant(reader.get_ref()))
             .flatten();
@@ -1253,7 +1445,7 @@ impl Service {
                 Self::send(&mut writer, &json!({"ok": true, "result": result})).await
             } else if matches!(
                 request["method"].as_str(),
-                Some("turn.start" | "turn.revise")
+                Some("turn.start" | "turn.revise" | "turn.retry")
             ) {
                 self.turn(&request, &mut reader, &mut writer, assistant.is_some()).await
             } else {
@@ -1318,12 +1510,14 @@ impl Service {
         }
     }
 
-    /// Cancel running turns and save every open transcript; aborted turn
-    /// handlers never reach their own save.
+    /// Cancel running turns and save idle transcripts.
     pub fn close(&self) {
         for session in self.sessions.borrow().values() {
-            session.borrow().cancel();
-            let _ = self.save(&session.borrow());
+            let session = session.borrow();
+            session.cancel();
+            if !self.busy.borrow().contains(&session.id) {
+                let _ = self.save(&session);
+            }
         }
     }
 }

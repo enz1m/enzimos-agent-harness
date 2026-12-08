@@ -855,7 +855,6 @@ async fn revising_keeps_attachments_and_preserves_the_saved_reply_on_failure() {
         .await;
 }
 
-
 #[tokio::test(flavor = "current_thread")]
 async fn prompt_limit_counts_utf8_bytes_before_invoking_the_provider() {
     tokio::task::LocalSet::new()
@@ -878,6 +877,101 @@ async fn prompt_limit_counts_utf8_bytes_before_invoking_the_provider() {
             .await;
             assert_eq!(accepted.last().unwrap()["ok"], true);
             assert_eq!(seen.borrow()[0]["messages"][1]["content"], prompt);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_interrupted_turn_recovers_its_prompt_and_bounded_stream_and_can_retry() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (entered, provider_entered) = tokio::sync::oneshot::channel();
+            let (stream, start_stream) = tokio::sync::oneshot::channel();
+            let gates = RefCell::new(Some((entered, start_stream)));
+            let complete: Complete = Rc::new(move |_, delta| {
+                let (entered, start_stream) = gates.borrow_mut().take().unwrap();
+                Box::pin(async move {
+                    entered.send(()).unwrap();
+                    start_stream.await.unwrap();
+                    delta("content", "begin ");
+                    delta("reasoning", "private reasoning");
+                    let text = "é".repeat(CHECKPOINT_REPLY_BYTES / 2);
+                    delta("content", &text);
+                    std::future::pending().await
+                })
+            });
+            let fixture = start_with(json!({}), complete).await;
+            let id = session(&fixture).await;
+            let state = fixture._dirs[0].path();
+            let saved = state.join(format!("{id}.json"));
+            let read = || serde_json::from_slice::<Value>(&std::fs::read(&saved).unwrap()).unwrap();
+            let turn = tokio::task::spawn_local({
+                let socket = fixture.socket.clone();
+                let id = id.clone();
+                async move {
+                    request(
+                        &socket,
+                        json!({"method": "turn.start", "session_id": id, "prompt": "keep this prompt",
+                            "attachments": [{"name": "note.txt", "text": "retained attachment"}]}),
+                    )
+                    .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(3), provider_entered).await.unwrap().unwrap();
+            assert_eq!(read()["interrupted_turn"]["user"]["content"], "keep this prompt");
+            assert_eq!(read()["interrupted_turn"]["reply"], "");
+
+            stream.send(()).unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut poll = tokio::time::interval(Duration::from_millis(20));
+                loop {
+                    poll.tick().await;
+                    let reply = read()["interrupted_turn"]["reply"].as_str().unwrap().to_owned();
+                    if reply.len() >= CHECKPOINT_REPLY_BYTES - 1 {
+                        break reply;
+                    }
+                }
+            }).await.unwrap();
+            assert_eq!(reply, format!("begin {}", "é".repeat((CHECKPOINT_REPLY_BYTES - 6) / 2)));
+
+            let run = private();
+            let socket = run.path().join("restarted.sock");
+            let (complete, seen) = scripted(vec![runtime::assistant("finished", vec![])]);
+            let restarted = Service::new(
+                json!({"providers": ["local"], "profiles": {"default": {
+                    "workspace_roots": [fixture.workspace.path()]
+                }}}),
+                state,
+                Some(complete),
+                &[],
+            ).unwrap();
+            let listener = bind(&socket).unwrap();
+            tokio::task::spawn_local(restarted.serve(listener));
+            let list = request(&socket, json!({"method": "session.list"})).await;
+            assert_eq!(list[0]["result"][0]["title"], "keep this prompt");
+            let resume = request(&socket, json!({"method": "session.resume", "session_id": id})).await;
+            assert_eq!(resume[0]["ok"], true);
+            let export = json!({"method": "session.export", "session_id": id, "items_only": true});
+            let recovered = request(&socket, export.clone()).await;
+            assert_eq!(recovered[0]["result"]["interrupted"], true);
+            assert_eq!(recovered[0]["result"]["items"], json!([
+                {"kind": "user", "text": "keep this prompt", "attachments": ["note.txt"]},
+                {"kind": "assistant", "text": reply}
+            ]));
+            assert!(seen.borrow().is_empty());
+
+            let retry = request(&socket, json!({"method": "turn.retry", "session_id": id})).await;
+            assert_eq!(retry.last().unwrap()["ok"], true);
+            {
+                let seen = seen.borrow();
+                assert_eq!(seen[0]["messages"].as_array().unwrap().len(), 2);
+                assert!(seen[0]["messages"][1]["content"].as_str().unwrap().contains("retained attachment"));
+            }
+            let saved = request(&socket, export).await;
+            assert_eq!(saved[0]["result"]["interrupted"], false);
+            assert_eq!(saved[0]["result"]["items"].as_array().unwrap().len(), 2);
+            assert_eq!(saved[0]["result"]["items"][1]["text"], "finished");
+            assert!(!turn.is_finished());
         })
         .await;
 }
