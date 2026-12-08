@@ -16,8 +16,28 @@ pub(crate) const IMAGE_REJECTED: &str = "provider rejected images";
 pub(crate) const GATEWAY_UNAVAILABLE: &str = "gateway-unavailable";
 pub(crate) const LOCAL_MODELS_UNAVAILABLE: &str = "local-models-unavailable";
 pub(crate) const PROVIDER_TIMEOUT: &str = "provider-timeout";
+pub(crate) const LOCAL_MODEL_MISSING: &str = "local-model-missing";
+pub(crate) const LOCAL_MODEL_BUSY: &str = "local-model-busy";
+pub(crate) const LOCAL_MODEL_OUT_OF_MEMORY: &str = "local-model-out-of-memory";
 
 const LIMIT: usize = 2 * 1024 * 1024;
+
+// The local inference service's refusals that the user can act on, from
+// its status and `error` body.
+fn local_failure(status: u16, error: &Value) -> Option<&'static str> {
+    let message = error
+        .as_str()
+        .or_else(|| error["message"].as_str())
+        .unwrap_or_default();
+    match status {
+        400 if message == "unknown text model" => Some(LOCAL_MODEL_MISSING),
+        429 if matches!(message, "local inference busy" | "AI gateway busy") => {
+            Some(LOCAL_MODEL_BUSY)
+        }
+        503 if error["code"] == "model-out-of-memory" => Some(LOCAL_MODEL_OUT_OF_MEMORY),
+        _ => None,
+    }
+}
 
 fn image_error(error: &Value) -> bool {
     let message = error
@@ -399,16 +419,16 @@ impl Gateway {
             let mut reader = BufReader::new(reader);
             let (status, headers) = read_head(&mut reader).await?;
             if status != 200 {
-                if has_image {
-                    if matches!(status, 400 | 415 | 422) {
-                        return fail(IMAGE_REJECTED);
-                    }
-                    if let Ok(data) = read_body(&mut reader, &headers, 32 * 1024).await
-                        && let Ok(value) = serde_json::from_slice::<Value>(&data)
-                        && image_error(&value["error"])
-                    {
-                        return fail(IMAGE_REJECTED);
-                    }
+                let error = read_body(&mut reader, &headers, 32 * 1024)
+                    .await
+                    .ok()
+                    .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
+                    .map_or(Value::Null, |value| value["error"].clone());
+                if let Some(code) = local_failure(status, &error) {
+                    return fail(code);
+                }
+                if has_image && (matches!(status, 400 | 415 | 422) || image_error(&error)) {
+                    return fail(IMAGE_REJECTED);
                 }
                 if status == 504 {
                     return fail(PROVIDER_TIMEOUT);
@@ -448,7 +468,12 @@ impl Gateway {
             .await
             .map_err(|_| ToolError(PROVIDER_TIMEOUT.into()))?
             .map_err(|error| match error.0.as_str() {
-                IMAGE_REJECTED | GATEWAY_UNAVAILABLE | PROVIDER_TIMEOUT => error,
+                IMAGE_REJECTED
+                | GATEWAY_UNAVAILABLE
+                | PROVIDER_TIMEOUT
+                | LOCAL_MODEL_MISSING
+                | LOCAL_MODEL_BUSY
+                | LOCAL_MODEL_OUT_OF_MEMORY => error,
                 _ => ToolError("selected provider response unavailable".into()),
             })
     }
@@ -492,6 +517,71 @@ mod tests {
         let mut skipping = Assembler::default();
         let gap = chunk(json!({"tool_calls": [{"index": 1, "id": "c2"}]}));
         assert!(skipping.feed(gap.as_bytes()).is_err());
+    }
+
+    #[tokio::test]
+    async fn local_refusals_keep_their_reason() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.path().join("gateway.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let gateway = Gateway { path };
+        for (status, error, expected) in [
+            (400, json!("unknown text model"), LOCAL_MODEL_MISSING),
+            (429, json!("local inference busy"), LOCAL_MODEL_BUSY),
+            (
+                429,
+                json!({"message": "local inference busy"}),
+                LOCAL_MODEL_BUSY,
+            ),
+            (429, json!("AI gateway busy"), LOCAL_MODEL_BUSY),
+            (
+                503,
+                json!({"code": "model-out-of-memory"}),
+                LOCAL_MODEL_OUT_OF_MEMORY,
+            ),
+            (504, json!("timeout"), PROVIDER_TIMEOUT),
+            (
+                429,
+                json!("rate limited"),
+                "selected provider response unavailable",
+            ),
+            (
+                400,
+                json!("invalid input"),
+                "selected provider response unavailable",
+            ),
+        ] {
+            let serve = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).await.unwrap();
+                let body = json!({ "error": error }).to_string();
+                let reply = format!(
+                    "HTTP/1.1 {status} Result\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            };
+            let delta: Delta = std::rc::Rc::new(|_, _| {});
+            let (result, ()) =
+                tokio::join!(gateway.complete(json!({"messages": []}), delta), serve);
+            assert_eq!(result.unwrap_err().0, expected, "{status} {error}");
+        }
     }
 
     #[tokio::test]

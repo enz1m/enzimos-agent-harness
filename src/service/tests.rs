@@ -775,6 +775,12 @@ async fn turn_failures_expose_only_actionable_provider_errors() {
             for (error, expected) in [
                 (crate::provider::GATEWAY_UNAVAILABLE, "gateway-unavailable"),
                 (crate::provider::PROVIDER_TIMEOUT, "provider-timeout"),
+                (crate::provider::LOCAL_MODEL_MISSING, "local-model-missing"),
+                (crate::provider::LOCAL_MODEL_BUSY, "local-model-busy"),
+                (
+                    crate::provider::LOCAL_MODEL_OUT_OF_MEMORY,
+                    "local-model-out-of-memory",
+                ),
                 ("private upstream detail", "request-unavailable"),
             ] {
                 let complete: Complete = Rc::new(move |_, _| Box::pin(async move { fail(error) }));

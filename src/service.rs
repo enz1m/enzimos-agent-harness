@@ -1456,12 +1456,16 @@ impl Service {
         .await;
         if let Err(error) = result {
             use crate::provider::{
-                GATEWAY_UNAVAILABLE, LOCAL_MODELS_UNAVAILABLE, PROVIDER_TIMEOUT,
+                GATEWAY_UNAVAILABLE, LOCAL_MODEL_BUSY, LOCAL_MODEL_MISSING,
+                LOCAL_MODEL_OUT_OF_MEMORY, LOCAL_MODELS_UNAVAILABLE, PROVIDER_TIMEOUT,
             };
             let code = match error.0.as_str() {
                 Skills::CHANGED
                 | GATEWAY_UNAVAILABLE
                 | LOCAL_MODELS_UNAVAILABLE
+                | LOCAL_MODEL_MISSING
+                | LOCAL_MODEL_BUSY
+                | LOCAL_MODEL_OUT_OF_MEMORY
                 | PROVIDER_TIMEOUT
                 | crate::screenshot::ACCESS_OFF
                 | crate::screenshot::VISION_REQUIRED
