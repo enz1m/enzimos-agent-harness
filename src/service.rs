@@ -1100,6 +1100,7 @@ impl Service {
             let (service, session, mcp, request) =
                 (self.clone(), session.clone(), mcp.clone(), request.clone());
             tokio::task::spawn_local(async move {
+                let local = session.borrow().provider == "local";
                 // One deadline and cancellation owner covers discovery and execution.
                 let work = async {
                     let selected = request.get("skills").cloned().unwrap_or(json!([]));
@@ -1233,6 +1234,13 @@ impl Service {
                 tokio::time::timeout(Duration::from_secs(600), work)
                     .await
                     .unwrap_or_else(|_| fail(crate::provider::PROVIDER_TIMEOUT))
+                    .map_err(|error| {
+                        if !local && error.0 == crate::provider::PROVIDER_TIMEOUT {
+                            ToolError(crate::provider::ONLINE_PROVIDER_TIMEOUT.into())
+                        } else {
+                            error
+                        }
+                    })
             })
         };
         session.borrow_mut().task = Some(task.abort_handle());
@@ -1457,7 +1465,8 @@ impl Service {
         if let Err(error) = result {
             use crate::provider::{
                 GATEWAY_UNAVAILABLE, LOCAL_MODEL_BUSY, LOCAL_MODEL_MISSING,
-                LOCAL_MODEL_OUT_OF_MEMORY, LOCAL_MODELS_UNAVAILABLE, PROVIDER_TIMEOUT,
+                LOCAL_MODEL_OUT_OF_MEMORY, LOCAL_MODELS_UNAVAILABLE, ONLINE_PROVIDER_TIMEOUT,
+                PROVIDER_TIMEOUT,
             };
             let code = match error.0.as_str() {
                 Skills::CHANGED
@@ -1467,6 +1476,7 @@ impl Service {
                 | LOCAL_MODEL_BUSY
                 | LOCAL_MODEL_OUT_OF_MEMORY
                 | PROVIDER_TIMEOUT
+                | ONLINE_PROVIDER_TIMEOUT
                 | crate::screenshot::ACCESS_OFF
                 | crate::screenshot::VISION_REQUIRED
                 | crate::attachment::INVALID

@@ -805,6 +805,35 @@ async fn turn_failures_expose_only_actionable_provider_errors() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn an_online_timeout_is_reported_apart_from_a_local_one() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for (provider, expected) in [
+                ("local", "provider-timeout"),
+                ("online-fixture", "online-provider-timeout"),
+            ] {
+                let complete: Complete =
+                    Rc::new(|_, _| Box::pin(async { fail(crate::provider::PROVIDER_TIMEOUT) }));
+                let fixture = start_with(json!({}), complete).await;
+                let created = request(
+                    &fixture.socket,
+                    json!({"method": "session.create", "workspace": fixture.workspace.path(),
+                        "provider": provider, "model": "m"}),
+                )
+                .await;
+                let id = created[0]["result"]["session_id"].as_str().unwrap();
+                let frames = request(
+                    &fixture.socket,
+                    json!({"method": "turn.start", "session_id": id, "prompt": "hello"}),
+                )
+                .await;
+                assert_eq!(frames.last().unwrap()["error"], expected, "{provider}");
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn revising_keeps_attachments_and_preserves_the_saved_reply_on_failure() {
     tokio::task::LocalSet::new()
         .run_until(async {

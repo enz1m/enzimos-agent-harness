@@ -16,6 +16,8 @@ pub(crate) const IMAGE_REJECTED: &str = "provider rejected images";
 pub(crate) const GATEWAY_UNAVAILABLE: &str = "gateway-unavailable";
 pub(crate) const LOCAL_MODELS_UNAVAILABLE: &str = "local-models-unavailable";
 pub(crate) const PROVIDER_TIMEOUT: &str = "provider-timeout";
+/// A timeout on an online provider's turn, which Local AI settings cannot help.
+pub(crate) const ONLINE_PROVIDER_TIMEOUT: &str = "online-provider-timeout";
 pub(crate) const LOCAL_MODEL_MISSING: &str = "local-model-missing";
 pub(crate) const LOCAL_MODEL_BUSY: &str = "local-model-busy";
 pub(crate) const LOCAL_MODEL_OUT_OF_MEMORY: &str = "local-model-out-of-memory";
