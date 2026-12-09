@@ -23,7 +23,8 @@ pub(crate) const LOCAL_MODEL_OUT_OF_MEMORY: &str = "local-model-out-of-memory";
 const LIMIT: usize = 2 * 1024 * 1024;
 
 // The local inference service's refusals that the user can act on, from
-// its status and `error` body.
+// its status and `error` body. The gateway also serves online providers, so
+// only a local turn reads them as local model failures.
 fn local_failure(status: u16, error: &Value) -> Option<&'static str> {
     let message = error
         .as_str()
@@ -401,6 +402,7 @@ impl Gateway {
                     .flatten()
                     .any(|part| part["type"] == "image_url")
             });
+        let local = body["provider"] == "local";
         let raw = body.to_string();
         if raw.len() > LIMIT {
             return fail("provider request exceeds limit");
@@ -424,7 +426,7 @@ impl Gateway {
                     .ok()
                     .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
                     .map_or(Value::Null, |value| value["error"].clone());
-                if let Some(code) = local_failure(status, &error) {
+                if let Some(code) = local.then(|| local_failure(status, &error)).flatten() {
                     return fail(code);
                 }
                 if has_image && (matches!(status, 400 | 415 | 422) || image_error(&error)) {
@@ -528,31 +530,46 @@ mod tests {
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let gateway = Gateway { path };
-        for (status, error, expected) in [
-            (400, json!("unknown text model"), LOCAL_MODEL_MISSING),
-            (429, json!("local inference busy"), LOCAL_MODEL_BUSY),
+        let generic = "selected provider response unavailable";
+        for (provider, status, error, expected) in [
             (
+                "local",
+                400,
+                json!("unknown text model"),
+                LOCAL_MODEL_MISSING,
+            ),
+            (
+                "local",
+                429,
+                json!("local inference busy"),
+                LOCAL_MODEL_BUSY,
+            ),
+            (
+                "local",
                 429,
                 json!({"message": "local inference busy"}),
                 LOCAL_MODEL_BUSY,
             ),
-            (429, json!("AI gateway busy"), LOCAL_MODEL_BUSY),
+            ("local", 429, json!("AI gateway busy"), LOCAL_MODEL_BUSY),
             (
+                "local",
                 503,
                 json!({"code": "model-out-of-memory"}),
                 LOCAL_MODEL_OUT_OF_MEMORY,
             ),
-            (504, json!("timeout"), PROVIDER_TIMEOUT),
+            ("local", 504, json!("timeout"), PROVIDER_TIMEOUT),
+            ("local", 429, json!("rate limited"), generic),
+            ("local", 400, json!("invalid input"), generic),
+            // A shared gateway overload on an online turn is not a local model problem.
+            ("online", 429, json!("AI gateway busy"), generic),
+            ("online", 400, json!("unknown text model"), generic),
             (
-                429,
-                json!("rate limited"),
-                "selected provider response unavailable",
+                "online",
+                503,
+                json!({"code": "model-out-of-memory"}),
+                generic,
             ),
-            (
-                400,
-                json!("invalid input"),
-                "selected provider response unavailable",
-            ),
+            ("online", 504, json!("timeout"), PROVIDER_TIMEOUT),
         ] {
             let serve = async {
                 let (mut stream, _) = listener.accept().await.unwrap();
@@ -578,9 +595,15 @@ mod tests {
                 stream.write_all(reply.as_bytes()).await.unwrap();
             };
             let delta: Delta = std::rc::Rc::new(|_, _| {});
-            let (result, ()) =
-                tokio::join!(gateway.complete(json!({"messages": []}), delta), serve);
-            assert_eq!(result.unwrap_err().0, expected, "{status} {error}");
+            let (result, ()) = tokio::join!(
+                gateway.complete(json!({"provider": provider, "messages": []}), delta),
+                serve
+            );
+            assert_eq!(
+                result.unwrap_err().0,
+                expected,
+                "{provider} {status} {error}"
+            );
         }
     }
 
