@@ -2,6 +2,8 @@
 Description=enzimOS agent sessions and tool harness
 Documentation=file:/usr/share/doc/enzimos-agent-harness/README.md
 ConditionPathExists=%E/enzimos/agent-harness.json
+# The Shell starts it on demand; it must not outlive the enzUI session in the user manager.
+PartOf=enzui-session.target
 
 [Service]
 Type=simple

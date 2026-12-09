@@ -34,6 +34,8 @@ On enzimOS, the user unit in [deploy/](deploy/) reads
 `$XDG_CONFIG_HOME/enzimos/agent-harness.json` and stores transcripts under
 `$XDG_STATE_HOME/enzimos-agent-harness`. After configuring an installed unit,
 start it with `systemctl --user start enzimos-agent-harness.service`.
+The unit is part of `enzui-session.target`, so it stops when the enzUI session
+ends.
 
 ## Workspaces, approvals and history
 
