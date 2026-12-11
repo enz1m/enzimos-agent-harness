@@ -134,10 +134,38 @@ fn shell_reason_at(line: &str, depth: usize) -> Option<String> {
             return Some("Runs code downloaded from the internet.".into());
         }
     }
+    // After `cd ~`, `cd /` or `cd ..`, a relative path no longer names the project.
+    let mut left_project = false;
     for command in pipelines.iter().flatten() {
         for target in &command.writes {
             if let Some(reason) = write_reason(target, command.truncates) {
                 return Some(reason);
+            }
+        }
+        let argv = unwrap(&command.argv);
+        let program = argv.first().map(|p| base(p)).unwrap_or_default();
+        if matches!(program.as_str(), "cd" | "pushd") {
+            left_project = argv[1..]
+                .iter()
+                .find(|arg| !arg.starts_with('-') || arg.as_str() == "-")
+                .is_none_or(|target| {
+                    let folder = expand(target.trim_end_matches('/'));
+                    target == "-"
+                        || (!temporary(&format!("{folder}/x"))
+                            && broad(target)
+                                .is_some_and(|what| what != "a path outside this project"))
+                });
+        } else if let Some(paths) = recursive_delete(&argv) {
+            let first_word = command.argv.iter().find(|word| !assignment(word));
+            if first_word.is_some_and(|word| base(word) == "xargs") {
+                return Some("Deletes everything under each path it is given.".into());
+            }
+            if left_project
+                && let Some(path) = paths.iter().find(|path| !path.starts_with(['/', '~', '$']))
+            {
+                return Some(format!(
+                    "Deletes everything under {path} outside this project."
+                ));
             }
         }
         if let Some(reason) = command_reason(&command.argv, depth) {
@@ -145,6 +173,21 @@ fn shell_reason_at(line: &str, depth: usize) -> Option<String> {
         }
     }
     None
+}
+
+// The operands of a recursive `rm`, or `None` for any other command.
+fn recursive_delete(argv: &[String]) -> Option<Vec<&String>> {
+    let program = base(argv.first()?);
+    let args = &argv[1..];
+    let recursive = program == "rmdir"
+        || (program == "rm"
+            && args.iter().any(|arg| {
+                arg == "--recursive"
+                    || (arg.starts_with('-')
+                        && !arg.starts_with("--")
+                        && (arg.contains('r') || arg.contains('R')))
+            }));
+    recursive.then(|| args.iter().filter(|arg| !arg.starts_with('-')).collect())
 }
 
 #[derive(Debug, Default)]
@@ -753,6 +796,7 @@ fn command_reason(argv: &[String], depth: usize) -> Option<String> {
             }
             None
         }
+        // An in-place edit rewrites the whole file.
         "sed" | "perl"
             if args.iter().any(|arg| {
                 arg.starts_with("-i") || arg == "--in-place" || arg.starts_with("-pi")
@@ -761,7 +805,13 @@ fn command_reason(argv: &[String], depth: usize) -> Option<String> {
             operands()
                 .into_iter()
                 .skip(1)
-                .find_map(|target| write_reason(target, false))
+                .find_map(|target| write_reason(target, true))
+        }
+        "python" | "python3" | "perl" | "ruby" | "node"
+            if args.iter().any(|arg| matches!(arg.as_str(), "-c" | "-e"))
+                && args.iter().any(|arg| arg.contains("rmtree")) =>
+        {
+            Some("Deletes folders from an inline script.".into())
         }
         "truncate" | "fallocate" => operands()
             .into_iter()
@@ -889,6 +939,15 @@ mod tests {
             "rsync -a --delete src/ ~/backup/",
             "mv ~/Documents /tmp/x",
             "echo 'unterminated",
+            "cd ~ && rm -rf Documents",
+            "cd && rm -rf Documents",
+            "cd / && rm -rf usr",
+            "cd .. && rm -rf project",
+            "pushd ~ && rm -rf Music",
+            "(cd ~ && rm -rf Pictures)",
+            "find . -name build | xargs rm -rf",
+            "python3 -c 'import shutil; shutil.rmtree(\"/home/me\")'",
+            "sed -i 's/a/b/' ~/.bashrc",
         ] {
             assert!(asks(line), "{line}");
         }
@@ -924,6 +983,10 @@ mod tests {
             "kill 1234",
             "df -h /home",
             "# just a comment",
+            "cd build && rm -rf CMakeFiles",
+            "cd ~/Projects/app && rm -rf target",
+            "cd /tmp && rm -rf work",
+            "sed -i 's/old/new/' src/main.rs",
         ] {
             assert_eq!(shell_reason(line), None, "{line}");
         }
