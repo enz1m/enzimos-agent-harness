@@ -44,7 +44,7 @@ run commands in a Bubblewrap sandbox with a systemd user scope for memory, CPU
 and process limits. Commands require both. The sandbox excludes the host home,
 credentials and graphical session bus. Ask every time binds each prompted
 approval to one exact action. You can allow a tool for the live session,
-auto-approve workspace file edits or explicitly confirm Full send. The same
+auto-approve workspace file edits or explicitly confirm Allow all. The same
 workspace and sandbox restrictions apply in every mode. Cancelling or disconnecting ends the turn and its tool processes.
 
 Before replacing a file, the harness checks its identity and contents again.
@@ -63,7 +63,7 @@ processes running as your user.
 ## Screenshots
 
 Enable screenshots for a live conversation to expose the screenshot tool.
-The first capture requires approval unless Full send is active. The desktop
+The first capture requires approval unless Allow all is active. The desktop
 Screenshot portal separately decides whether it can capture the request.
 Choose text summaries or enable image delivery for a vision-capable backend.
 Among the bundled local profiles, LFM3-VL-2B exposes the screenshot tool and

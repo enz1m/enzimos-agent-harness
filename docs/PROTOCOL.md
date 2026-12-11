@@ -60,15 +60,16 @@ and every 30 minutes. `command` can use the scratch directory with
   model for workspace requests. An explicit model pins the session.
   Returns the session ID and active settings. At most 16 sessions can be open.
 - `session.set_approval_mode`: session_id, approval_mode, and
-  `confirm_full_send: true` for Full send. Only idle sessions can change mode.
+  `confirm_full_send: true` for Allow all (wire value `full_send`, the mode's
+  earlier name). Only idle sessions can change mode.
   `ask` prompts for writes, commands, MCP and the first screenshot.
   `workspace_edits` also permits writes through the workspace file tool.
   `full_send` skips routine harness prompts. Writable and network-enabled commands,
   destructive commands, bulk workspace changes, and custom MCP calls need exact
   approval. Tool approval events carry `reason` and `once_only` for these calls.
-  `enzui.approval_default` picks the default for new sessions. A Full send
+  `enzui.approval_default` picks the default for new sessions. An Allow all
   preference starts in Ask until explicitly confirmed through the live request.
-  Full send resumes as Ask after closing the live session.
+  Allow all resumes as Ask after closing the live session.
 - `session.set_screenshots`: session_id and screenshots (`off`, `text` or
   `vision`). Screenshots are off by default. An opt-in is live-session only.
   Text mode sends dimensions and approximate colors. Vision also attaches a
@@ -108,7 +109,7 @@ and every 30 minutes. `command` can use the scratch directory with
   encoded and 768 pixels on either side). File loading and PDF text extraction
   happen in the client. The active turn passes images to a vision model.
   Later turns retain document text and image names as context.
-  Supply the current approval_mode when Full send is active and the current
+  Supply the current approval_mode when Allow all is active and the current
   screenshots setting when enabled. If supplied, both settings must match.
   Events include turn and tool lifecycle, approval requests and resolutions, and
   failures. `turn.started` carries the model ID. `turn.local_limit` signals a
@@ -153,7 +154,7 @@ screenshot also covers subsequent screenshots in that session. Changing modes
 clears live grants. An event with `once_only: true` accepts only an exact
 one-time decision. Once untrusted tool output or an attachment enters the
 conversation, web requests to new URLs or with queries, desktop actions and
-writes ask again even in Full Send. The same check applies to each redirect.
+writes ask again even in Allow all. The same check applies to each redirect.
 Workspace file contents require one-time approval before being read for an
 online provider. File tools remain confined to the configured workspace.
 Wrong, stale and
@@ -165,7 +166,7 @@ Structured desktop tools are available for relevant requests from the verified
 Shell or Assistant executable when the Shell broker is running. Device
 readings and download filename searches require no action approval. Setting
 changes, app or folder launches, and timers ask for approval on each call,
-including in Full send. The approval event sets `once_only` and only the
+including in Allow all. The approval event sets `once_only` and only the
 verified desktop client may resolve it with `remember: false`. The broker also
 checks the harness executable and refuses requests while the desktop is locked.
 Desktop action tools do not enable pointer or keyboard control.
