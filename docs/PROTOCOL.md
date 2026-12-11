@@ -74,7 +74,8 @@ and every 30 minutes. `command` can use the scratch directory with
   online or non-built-in model get a `bash` tool (`command`, optional
   `timeout_seconds` 1–600, default 120) in place of the sandboxed `command`
   tool, and the system prompt explains it. It runs `bash -c` as the user in the
-  session folder with no new privileges, so setuid helpers such as sudo and
+  session folder, in its own user scope outside the harness service's resource
+  limits and with the usual 022 umask, with no new privileges, so setuid helpers such as sudo and
   pkexec fail; output keeps its first 12 KiB and last 4 KiB. `ask` and
   `workspace_edits` approve every command, each on its own (`once_only`).
   The setting is read again before each command, so turning it off also stops

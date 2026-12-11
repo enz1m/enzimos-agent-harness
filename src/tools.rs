@@ -792,7 +792,8 @@ async fn collect<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> (Vec<u8>, us
     (data, seen)
 }
 
-/// Runs a command line with bash as the user in `folder`. The command gains no
+/// Runs a command line with bash as the user in `folder`, in its own user scope
+/// without the harness service's resource limits. The command gains no
 /// privileges: setuid helpers such as sudo, su and pkexec fail. Its process group
 /// is killed when the time limit ends.
 ///
@@ -804,7 +805,27 @@ pub async fn shell(folder: &Path, line: &str, seconds: u64) -> Result<Value> {
     if line.trim().is_empty() || line.len() > 16 * 1024 || line.contains('\0') {
         return fail(SHELL_INVALID);
     }
-    let mut child = tokio::process::Command::new("/bin/bash");
+    // The harness service's own memory, CPU and task limits are sized for the
+    // agent, not for builds the user asks for, so commands run in their own
+    // user scope when the session manager is reachable.
+    let scoped = Path::new("/usr/bin/systemd-run").exists()
+        && std::env::var_os("XDG_RUNTIME_DIR")
+            .is_some_and(|dir| Path::new(&dir).join("bus").exists());
+    let mut child = if scoped {
+        let mut scope = tokio::process::Command::new("/usr/bin/systemd-run");
+        scope.args([
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            "--description=Assistant terminal command",
+            "--",
+            "/bin/bash",
+        ]);
+        scope
+    } else {
+        tokio::process::Command::new("/bin/bash")
+    };
     child
         .arg("-c")
         .arg(line)
@@ -829,6 +850,7 @@ pub async fn shell(folder: &Path, line: &str, seconds: u64) -> Result<Value> {
     unsafe {
         child.pre_exec(|| {
             libc::setsid();
+            libc::umask(0o022);
             libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
             libc::setrlimit(
                 libc::RLIMIT_CORE,
