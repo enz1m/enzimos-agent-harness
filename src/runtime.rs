@@ -114,7 +114,7 @@ fn tools_schema(screenshots: Access, terminal: bool) -> Vec<Value> {
 
 pub(crate) const ACTION_DECLINED: &str = "tool action declined or approval expired";
 /// What the model hears when the user refuses a terminal command or lets its request lapse.
-pub(crate) const COMMAND_DENIED: &str = "The user denied this command (or did not answer within 30 s). Do not retry it or a variant of it; explain what you wanted to do and ask the user how to proceed.";
+pub(crate) const COMMAND_DENIED: &str = "The user denied this command or did not approve it in time. Do not retry it or a variant of it; explain what you wanted to do and ask the user how to proceed.";
 /// The user turned terminal commands off while the turn was running.
 pub(crate) const TERMINAL_OFF: &str =
     "Terminal commands are turned off in Settings. Do not try to run commands another way.";

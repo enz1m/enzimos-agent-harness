@@ -819,6 +819,8 @@ pub async fn shell(folder: &Path, line: &str, seconds: u64) -> Result<Value> {
             "--quiet",
             "--collect",
             "--description=Assistant terminal command",
+            // systemd-run would otherwise substitute `$NAME` in the command line.
+            "--expand-environment=no",
             "--",
             "/bin/bash",
         ]);
@@ -921,6 +923,10 @@ pub(crate) mod tests {
         let text = long["stdout"].as_str().unwrap();
         assert!(text.len() < 20_000 && text.contains("bytes omitted"));
         assert!(shell(dir.path(), "  ", 10).await.is_err());
+        let expanded = shell(dir.path(), "x=kept; echo \"$x ${x}\"", 10)
+            .await
+            .unwrap();
+        assert_eq!(expanded["stdout"], "kept kept\n");
     }
 
     #[tokio::test]
