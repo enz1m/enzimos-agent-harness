@@ -23,7 +23,7 @@ pub use crate::provider::Delta;
 /// One provider completion: the request body and where streamed text goes.
 pub type Complete = Rc<dyn Fn(Value, Delta) -> Pin<Box<dyn Future<Output = Result<Value>>>>>;
 
-fn tools_schema(screenshots: Access) -> Vec<Value> {
+fn tools_schema(screenshots: Access, terminal: bool) -> Vec<Value> {
     let tool = |name: &str, description: &str, properties: Value, required: Value| {
         json!({"type": "function", "function": {"name": name, "description": description,
             "parameters": {"type": "object", "properties": properties, "required": required, "additionalProperties": false}}})
@@ -91,6 +91,16 @@ fn tools_schema(screenshots: Access) -> Vec<Value> {
         json!({"path":{"type":"string"}, "new_name":{"type":"string"}}),
         json!(["path", "new_name"]),
     ));
+    if terminal {
+        // The terminal supersedes the sandboxed command runner.
+        tools.retain(|tool| tool["function"]["name"] != "command");
+        tools.push(tool(
+            "bash",
+            "Run a command line with bash as the user, in the conversation folder. Returns exit_code, stdout and stderr; long output is shortened. Use non-interactive commands; nothing can be typed into them.",
+            json!({"command": {"type": "string"}, "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600}}),
+            json!(["command"]),
+        ));
+    }
     if screenshots != Access::Off {
         tools.push(tool(
             "screenshot",
@@ -103,6 +113,11 @@ fn tools_schema(screenshots: Access) -> Vec<Value> {
 }
 
 pub(crate) const ACTION_DECLINED: &str = "tool action declined or approval expired";
+/// What the model hears when the user refuses a terminal command or lets its request lapse.
+pub(crate) const COMMAND_DENIED: &str = "The user denied this command (or did not answer within 30 s). Do not retry it or a variant of it; explain what you wanted to do and ask the user how to proceed.";
+/// How long a flagged terminal command waits for an answer before it is denied.
+pub(crate) const FLAGGED_COMMAND_WAIT: Duration = Duration::from_secs(30);
+const TERMINAL_INSTRUCTIONS: &str = "You can run shell commands with the bash tool. They run as the user, without administrator rights; sudo, pkexec and su fail. Prefer read-only commands, keep changes inside the conversation folder, and say what a command will change before running it. Commands that delete broadly, overwrite system or settings files, run downloaded code, force-push or stop the system always ask the user first. If the user denies a command or does not answer within 30 s, do not retry it or a variant of it; explain what you wanted to do and ask the user how to proceed.";
 // Only allow-listed failures can expose details to the provider and transcript.
 const CORRECTABLE: &[(&str, &str)] = &[
     (
@@ -185,6 +200,9 @@ const CORRECTABLE: &[(&str, &str)] = &[
     (crate::web_fetch::UNAVAILABLE, crate::web_fetch::UNAVAILABLE),
     (crate::web_fetch::UNSUPPORTED, crate::web_fetch::UNSUPPORTED),
     ("command deadline exceeded", "command deadline exceeded"),
+    (COMMAND_DENIED, COMMAND_DENIED),
+    (tools::SHELL_INVALID, tools::SHELL_INVALID),
+    (tools::SHELL_UNAVAILABLE, tools::SHELL_UNAVAILABLE),
 ];
 
 /// A tool result as a client shows it: at most 4 KiB, cut at a character.
@@ -417,6 +435,8 @@ pub struct Session {
     pub model: String,
     pub(crate) approval_mode: ApprovalMode,
     pub(crate) screenshots: Access,
+    /// The user turned on terminal commands in Settings.
+    pub(crate) terminal: bool,
     screenshot_granted: bool,
     workspace_changes: usize,
     turn_trust: TurnTrust,
@@ -462,6 +482,7 @@ impl Session {
             model: model.into(),
             approval_mode,
             screenshots,
+            terminal: false,
             screenshot_granted: false,
             workspace_changes: 0,
             turn_trust: TurnTrust::default(),
@@ -653,8 +674,10 @@ async fn approval(
     arguments: &Value,
     grant: &str,
     (desktop, reason, target): (bool, Option<&str>, Option<&str>),
+    wait: Option<Duration>,
 ) -> bool {
     let once_only = desktop || reason.is_some();
+    let timeout = wait.unwrap_or(Duration::from_secs(90));
     let (sender, receiver) = oneshot::channel();
     let request_id = token();
     {
@@ -670,17 +693,21 @@ async fn approval(
                 sender: Some(sender),
                 binding: binding.clone(),
                 turn_id,
-                expires: Instant::now() + Duration::from_secs(90),
+                expires: Instant::now() + timeout,
             },
         );
-        s.emit("approval.requested", json!({"request_id": request_id, "binding": binding, "call_id": call_id, "tool": name, "arguments": arguments, "once_only": once_only, "reason": reason, "target": target}));
+        let mut event = json!({"request_id": request_id, "binding": binding, "call_id": call_id, "tool": name, "arguments": arguments, "once_only": once_only, "reason": reason, "target": target});
+        if let Some(wait) = wait {
+            event["timeout_ms"] = json!(wait.as_millis() as u64);
+        }
+        s.emit("approval.requested", event);
     }
     let mut guard = ApprovalGuard {
         session: session.clone(),
         request_id,
         allow: None,
     };
-    let allowed = match tokio::time::timeout(Duration::from_secs(90), receiver).await {
+    let allowed = match tokio::time::timeout(timeout, receiver).await {
         Ok(Ok(ApprovalDecision::Session)) => {
             session.borrow_mut().allowed_tools.insert(grant.to_owned());
             true
@@ -723,6 +750,7 @@ async fn read_workspace_file(
                 Some("Reading this file sends its contents to the selected online provider."),
                 Some(&target),
             ),
+            None,
         )
         .await
     {
@@ -801,7 +829,8 @@ async fn invoke(
             session.screenshots
         }
     };
-    let mut schemas = tools_schema(screenshots);
+    let terminal = session.borrow().terminal;
+    let mut schemas = tools_schema(screenshots, terminal);
     if desktop_generation.is_some() {
         schemas.extend(desktop::schemas());
     }
@@ -883,6 +912,15 @@ async fn invoke(
             .review_action(name, desktop_tool || device_tool.is_some() || center_tool)
             .then_some(UNTRUSTED_ACTION)
     });
+    // A flagged terminal command asks even when every action is allowed, and
+    // its request lapses into a refusal.
+    let flagged = match name {
+        "bash" => arguments_value["command"]
+            .as_str()
+            .and_then(crate::command_policy::shell_reason),
+        _ => None,
+    };
+    let review_reason = flagged.as_deref().or(review_reason);
     let approval_arguments = extension.as_ref().unwrap_or(&arguments_value);
     let target = {
         let state = session.borrow();
@@ -932,10 +970,15 @@ async fn invoke(
                 approval_arguments,
                 &grant,
                 (device_tool.is_some(), review_reason, target.as_deref()),
+                flagged.is_some().then_some(FLAGGED_COMMAND_WAIT),
             )
             .await
         {
-            return fail(ACTION_DECLINED);
+            return fail(if name == "bash" {
+                COMMAND_DENIED
+            } else {
+                ACTION_DECLINED
+            });
         }
         if let Some(tool) = device_tool {
             return device::invoke(tool, arguments_value.clone()).await;
@@ -979,6 +1022,7 @@ async fn invoke(
                     if approval(
                         session, call_id, name, &request, &grant,
                         (false, Some(UNTRUSTED_FETCH), Some(url.as_str())),
+                        None,
                     ).await {
                         Ok(())
                     } else {
@@ -1065,6 +1109,17 @@ async fn invoke(
                 }
                 let ws = if flag("scratch") { scratch()?.share()? } else { session.borrow().workspace.share()? };
                 tools::command(&ws, &argv, flag("writable"), flag("network"), false).await
+            }
+            "bash" => {
+                let seconds = match arguments.get("timeout_seconds") {
+                    None => tools::SHELL_TIMEOUT,
+                    Some(value) => value
+                        .as_u64()
+                        .filter(|seconds| (1..=600).contains(seconds))
+                        .ok_or_else(|| ToolError(tools::SHELL_INVALID.into()))?,
+                };
+                let folder = session.borrow().workspace.path.clone();
+                tools::shell(&folder, &text("command")?, seconds).await
             }
             _ => {
                 mcp.unwrap()
@@ -1206,7 +1261,7 @@ fn system_message(instructions: &str, center: bool, today: &str, scratch: &str) 
 }
 
 pub(crate) fn static_prefix(model: &str, center: &[Value]) -> Option<Value> {
-    let builtins = tools_schema(Access::Off);
+    let builtins = tools_schema(Access::Off, false);
     let profile = Profile::for_model(
         "local",
         model,
@@ -1308,17 +1363,20 @@ pub(crate) async fn run_configured(
     if instructions.is_some_and(|i| i.len() > 131072) {
         return fail("skill instruction context exceeds limit");
     }
-    let (provider, screenshots) = {
+    let (provider, screenshots, terminal) = {
         let s = session.borrow();
-        (s.provider.clone(), s.screenshots)
+        (s.provider.clone(), s.screenshots, s.terminal)
     };
     let known_local = Profile::is_builtin(&provider, model);
+    // The small on-device models never get the terminal.
+    let terminal = terminal && !known_local;
     let mut tools = tools_schema(
         if known_local && model != Profile::VISION_MODEL && screenshots == Access::Vision {
             Access::Off
         } else {
             screenshots
         },
+        terminal,
     );
     let mut center_schemas = Vec::new();
     let mut setting_read = None;
@@ -1474,12 +1532,18 @@ pub(crate) async fn run_configured(
                 ),
                 None => (instructions, full_tools.as_slice()),
             };
-            let system = system_message(
+            let mut system = system_message(
                 instructions.unwrap_or_default(),
                 !center_schemas.is_empty() && !answer_read,
                 &today,
                 if task == Task::Full { scratch } else { "" },
             );
+            if terminal && local.is_none() && !answer_read {
+                system["content"] = json!(format!(
+                    "{}\n{TERMINAL_INSTRUCTIONS}",
+                    system["content"].as_str().unwrap_or_default()
+                ));
+            }
             let mut tools = if answer_read {
                 Vec::new()
             } else {
@@ -2034,6 +2098,110 @@ mod transcript_tests {
             ACTION_DECLINED
         );
         assert!(file.is_file(), "denial preserved the file");
+    }
+
+    #[test]
+    fn the_terminal_is_offered_only_when_turned_on() {
+        let names = |terminal| {
+            tools_schema(Access::Off, terminal)
+                .iter()
+                .map(|tool| tool["function"]["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let (off, on) = (names(false), names(true));
+        assert!(!off.contains(&"bash".to_owned()) && off.contains(&"command".to_owned()));
+        assert!(on.contains(&"bash".to_owned()) && !on.contains(&"command".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn terminal_commands_run_without_asking_in_full_send_unless_flagged() {
+        let dir = tempfile::tempdir().expect("workspace");
+        let chat = desktop_session(dir.path());
+        chat.borrow_mut().terminal = true;
+        let mut image = None;
+        let ran = invoke(
+            &chat,
+            "echo",
+            "bash",
+            json!({"command": "echo hi"}),
+            None,
+            &mut image,
+            "fixture",
+            (None, None),
+        )
+        .await
+        .expect("an ordinary command runs");
+        assert_eq!(ran["stdout"], "hi\n");
+        assert!(chat.borrow().pending.is_empty());
+
+        let request = invoke(
+            &chat,
+            "wipe",
+            "bash",
+            json!({"command": "rm -rf ~"}),
+            None,
+            &mut image,
+            "fixture",
+            (None, None),
+        );
+        tokio::pin!(request);
+        std::future::poll_fn(|cx| {
+            assert!(Future::poll(request.as_mut(), cx).is_pending(), "asks");
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let event = chat
+            .borrow()
+            .events
+            .back()
+            .cloned()
+            .expect("approval event");
+        assert_eq!(event["type"], "approval.requested");
+        assert_eq!(event["timeout_ms"], 30_000);
+        assert_eq!(event["once_only"], true);
+        assert_eq!(
+            event["reason"],
+            "Deletes everything under your home folder: ~"
+        );
+        let request_id = event["request_id"].as_str().expect("request id");
+        let binding = event["binding"].as_str().expect("binding");
+        chat.borrow_mut()
+            .resolve(request_id, binding, &json!(false), None)
+            .expect("deny");
+        assert_eq!(request.await.expect_err("denied").0, COMMAND_DENIED);
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_flagged_command_is_denied_when_its_wait_ends() {
+        let dir = tempfile::tempdir().expect("workspace");
+        let chat = desktop_session(dir.path());
+        let allowed = approval(
+            &chat,
+            "wipe",
+            "bash",
+            &json!({"command": "rm -rf ~"}),
+            "",
+            (
+                false,
+                Some("Deletes everything under your home folder: ~"),
+                None,
+            ),
+            Some(Duration::from_millis(50)),
+        )
+        .await;
+        assert!(!allowed, "silence never approves");
+        let events: Vec<_> = chat.borrow().events.iter().cloned().collect();
+        assert!(
+            events
+                .iter()
+                .any(|e| e["type"] == "approval.requested" && e["timeout_ms"] == 50)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["type"] == "approval.resolved" && e["allow"] != true)
+        );
+        assert!(chat.borrow().pending.is_empty());
     }
 
     #[test]

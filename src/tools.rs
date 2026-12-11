@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! A workspace directory capability (no symlink traversal for file tools) and
 //! one resource-bounded sandboxed command per call, with no unsandboxed fallback.
+//! Terminal commands, which the user turns on separately, run as the user.
 use crate::{Result, ToolError, fail, sha256_hex};
 use serde_json::{Value, json};
 use std::{
@@ -748,12 +749,165 @@ pub async fn command(
     result.map_err(|_| ToolError("command deadline exceeded".into()))?
 }
 
+/// A terminal command line ran too long, held NUL or asked for an invalid timeout.
+pub const SHELL_INVALID: &str = "invalid terminal command";
+/// bash could not be started.
+pub const SHELL_UNAVAILABLE: &str = "terminal unavailable";
+/// Seconds a terminal command may run unless the model asks for another limit.
+pub const SHELL_TIMEOUT: u64 = 120;
+const SHELL_KEEP: usize = 4 * 1024 * 1024;
+const SHELL_HEAD: usize = 12 * 1024;
+const SHELL_TAIL: usize = 4 * 1024;
+
+// Keeps the first and last part of long output.
+fn shorten(data: &[u8], seen: usize) -> String {
+    if seen <= SHELL_HEAD + SHELL_TAIL {
+        return String::from_utf8_lossy(data).into_owned();
+    }
+    let head = String::from_utf8_lossy(&data[..SHELL_HEAD.min(data.len())]);
+    let tail = String::from_utf8_lossy(&data[data.len().saturating_sub(SHELL_TAIL)..]);
+    format!(
+        "{head}\n[… {} bytes omitted …]\n{tail}",
+        seen - SHELL_HEAD - SHELL_TAIL
+    )
+}
+
+async fn collect<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> (Vec<u8>, usize) {
+    let (mut data, mut seen) = (Vec::new(), 0);
+    let mut chunk = [0u8; 16384];
+    while let Ok(n) = reader.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        seen += n;
+        // Beyond the kept window only the tail is retained.
+        data.extend_from_slice(&chunk[..n]);
+        if data.len() > SHELL_KEEP {
+            let cut = data.len() - SHELL_KEEP / 2;
+            let mut kept = data[..SHELL_HEAD].to_vec();
+            kept.extend_from_slice(&data[cut..]);
+            data = kept;
+        }
+    }
+    (data, seen)
+}
+
+/// Runs a command line with bash as the user in `folder`. The command gains no
+/// privileges: setuid helpers such as sudo, su and pkexec fail. Its process group
+/// is killed when the time limit ends.
+///
+/// # Errors
+/// Returns an error for an empty, oversized or NUL-containing command line, or
+/// when bash cannot be started.
+#[allow(unsafe_code, reason = "Fork-child setup must run before exec.")]
+pub async fn shell(folder: &Path, line: &str, seconds: u64) -> Result<Value> {
+    if line.trim().is_empty() || line.len() > 16 * 1024 || line.contains('\0') {
+        return fail(SHELL_INVALID);
+    }
+    let mut child = tokio::process::Command::new("/bin/bash");
+    child
+        .arg("-c")
+        .arg(line)
+        .current_dir(folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for key in ["SUDO_ASKPASS", "SSH_ASKPASS", "GIT_ASKPASS"] {
+        child.env_remove(key);
+    }
+    child.envs([
+        ("TERM", "dumb"),
+        ("PAGER", "cat"),
+        ("GIT_PAGER", "cat"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("NO_COLOR", "1"),
+        ("SSH_ASKPASS_REQUIRE", "never"),
+    ]);
+    // SAFETY: the closure runs in the forked child before exec and only makes
+    // async-signal-safe system calls.
+    unsafe {
+        child.pre_exec(|| {
+            libc::setsid();
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+            libc::setrlimit(
+                libc::RLIMIT_CORE,
+                &libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                },
+            );
+            Ok(())
+        });
+    }
+    let mut child = child
+        .spawn()
+        .map_err(|_| ToolError(SHELL_UNAVAILABLE.into()))?;
+    let group = child.id().map(|pid| pid as i32);
+    let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
+        return fail(SHELL_UNAVAILABLE);
+    };
+    let run = async {
+        let ((stdout, out_seen), (stderr, err_seen)) = tokio::join!(collect(out), collect(err));
+        let status = child.wait().await.ok();
+        (stdout, out_seen, stderr, err_seen, status)
+    };
+    let result = tokio::time::timeout(Duration::from_secs(seconds), run).await;
+    if let Some(group) = group {
+        // SAFETY: kill takes plain integers; the group is the one setsid created.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+    Ok(match result {
+        Ok((stdout, out_seen, stderr, err_seen, status)) => json!({
+            "exit_code": status.and_then(|status| status.code()),
+            "stdout": shorten(&stdout, out_seen),
+            "stderr": shorten(&stderr, err_seen),
+        }),
+        Err(_) => json!({
+            "exit_code": null,
+            "timed_out": true,
+            "message": format!("The command was stopped after {seconds} s."),
+        }),
+    })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn workspace_dir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[tokio::test]
+    async fn terminal_commands_run_in_the_folder_and_stop_at_their_limit() {
+        let dir = workspace_dir();
+        let done = shell(dir.path(), "pwd; echo oops >&2; exit 3", 10)
+            .await
+            .unwrap();
+        assert_eq!(done["exit_code"], 3);
+        assert_eq!(
+            done["stdout"].as_str().unwrap().trim(),
+            dir.path().canonicalize().unwrap().to_str().unwrap()
+        );
+        assert_eq!(done["stderr"], "oops\n");
+        let stopped = shell(dir.path(), "sleep 30", 1).await.unwrap();
+        assert_eq!(stopped["timed_out"], true);
+        let long = shell(dir.path(), "head -c 100000 /dev/zero | tr '\\0' a", 10)
+            .await
+            .unwrap();
+        let text = long["stdout"].as_str().unwrap();
+        assert!(text.len() < 20_000 && text.contains("bytes omitted"));
+        assert!(shell(dir.path(), "  ", 10).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn terminal_commands_gain_no_privileges() {
+        let dir = workspace_dir();
+        let status = shell(dir.path(), "grep NoNewPrivs /proc/self/status", 10)
+            .await
+            .unwrap();
+        assert!(status["stdout"].as_str().unwrap().contains('1'));
     }
 
     #[test]

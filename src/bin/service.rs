@@ -53,7 +53,10 @@ fn main() -> ExitCode {
             }
         };
         let service = match Service::new(config, &state, None, &protected) {
-            Ok(service) => service,
+            Ok(service) => {
+                service.watch_config(&config_path);
+                service
+            }
             Err(error) => {
                 let _ = std::fs::remove_file(&socket);
                 eprintln!("agent harness: {}", error.0);

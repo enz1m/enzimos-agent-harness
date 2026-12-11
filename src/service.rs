@@ -127,8 +127,29 @@ fn home() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("/nonexistent"), PathBuf::from)
 }
 
+impl Service {
+    /// Names the configuration file so a changed terminal setting applies to
+    /// the next turn without a restart.
+    pub fn watch_config(&self, path: &Path) {
+        self.config_path.replace(Some(path.to_path_buf()));
+    }
+
+    // Read at each turn; an unreadable file turns the terminal off.
+    fn terminal_commands(&self) -> bool {
+        let watched = self.config_path.borrow().clone();
+        match watched {
+            Some(path) => {
+                config_file(&path).is_ok_and(|config| config["enzui"]["terminal_commands"] == true)
+            }
+            None => self.config["enzui"]["terminal_commands"] == true,
+        }
+    }
+}
+
 pub struct Service {
     config: Value,
+    // Where the configuration lives, reread for settings that must apply at once.
+    config_path: RefCell<Option<PathBuf>>,
     state: PathBuf,
     complete: Complete,
     gateway: Option<Rc<Gateway>>,
@@ -431,6 +452,7 @@ impl Service {
             scratch,
             extensions,
             protected: paths,
+            config_path: RefCell::new(None),
         }))
     }
 
@@ -1206,6 +1228,7 @@ impl Service {
                         .and_then(|catalog| catalog["data"].as_array())
                         .and_then(|models| models.iter().find(|entry| entry["id"] == model))
                         .and_then(|entry| entry["context"].as_u64());
+                    session.borrow_mut().terminal = service.terminal_commands();
                     runtime::run_configured(
                         &session,
                         &prompt,

@@ -70,6 +70,19 @@ and every 30 minutes. `command` can use the scratch directory with
   `enzui.approval_default` picks the default for new sessions. An Allow all
   preference starts in Ask until explicitly confirmed through the live request.
   Allow all resumes as Ask after closing the live session.
+- Terminal commands: when `enzui.terminal_commands` is `true`, sessions with an
+  online or non-built-in model get a `bash` tool (`command`, optional
+  `timeout_seconds` 1–600, default 120) in place of the sandboxed `command`
+  tool, and the system prompt explains it. It runs `bash -c` as the user in the
+  session folder with no new privileges, so setuid helpers such as sudo and
+  pkexec fail; output keeps its first 12 KiB and last 4 KiB. `ask` and
+  `workspace_edits` approve every command. `full_send` runs commands without a
+  prompt unless the command line is flagged as dangerous (broad or recursive
+  deletes, disk writes, privilege requests, downloaded code piped to a shell,
+  force pushes, system service and power changes, writes to system or settings
+  files). A flagged command always asks, once only, with `timeout_ms: 30000` on
+  the approval event; no answer is a refusal. A refused command fails with a
+  message telling the model not to retry it and to ask the user instead.
 - `session.set_screenshots`: session_id and screenshots (`off`, `text` or
   `vision`). Screenshots are off by default. An opt-in is live-session only.
   Text mode sends dimensions and approximate colors. Vision also attaches a
