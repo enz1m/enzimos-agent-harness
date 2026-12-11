@@ -76,7 +76,9 @@ and every 30 minutes. `command` can use the scratch directory with
   tool, and the system prompt explains it. It runs `bash -c` as the user in the
   session folder with no new privileges, so setuid helpers such as sudo and
   pkexec fail; output keeps its first 12 KiB and last 4 KiB. `ask` and
-  `workspace_edits` approve every command. `full_send` runs commands without a
+  `workspace_edits` approve every command, each on its own (`once_only`).
+  The setting is read again before each command, so turning it off also stops
+  a running turn. `full_send` runs commands without a
   prompt unless the command line is flagged as dangerous (broad or recursive
   deletes, disk writes, privilege requests, downloaded code piped to a shell,
   force pushes, system service and power changes, writes to system or settings

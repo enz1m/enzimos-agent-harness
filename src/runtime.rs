@@ -115,6 +115,9 @@ fn tools_schema(screenshots: Access, terminal: bool) -> Vec<Value> {
 pub(crate) const ACTION_DECLINED: &str = "tool action declined or approval expired";
 /// What the model hears when the user refuses a terminal command or lets its request lapse.
 pub(crate) const COMMAND_DENIED: &str = "The user denied this command (or did not answer within 30 s). Do not retry it or a variant of it; explain what you wanted to do and ask the user how to proceed.";
+/// The user turned terminal commands off while the turn was running.
+pub(crate) const TERMINAL_OFF: &str =
+    "Terminal commands are turned off in Settings. Do not try to run commands another way.";
 /// How long a flagged terminal command waits for an answer before it is denied.
 pub(crate) const FLAGGED_COMMAND_WAIT: Duration = Duration::from_secs(30);
 const TERMINAL_INSTRUCTIONS: &str = "You can run shell commands with the bash tool. They run as the user, without administrator rights; sudo, pkexec and su fail. Prefer read-only commands, keep changes inside the conversation folder, and say what a command will change before running it. Commands that delete broadly, overwrite system or settings files, run downloaded code, force-push or stop the system always ask the user first. If the user denies a command or does not answer within 30 s, do not retry it or a variant of it; explain what you wanted to do and ask the user how to proceed.";
@@ -201,6 +204,7 @@ const CORRECTABLE: &[(&str, &str)] = &[
     (crate::web_fetch::UNSUPPORTED, crate::web_fetch::UNSUPPORTED),
     ("command deadline exceeded", "command deadline exceeded"),
     (COMMAND_DENIED, COMMAND_DENIED),
+    (TERMINAL_OFF, TERMINAL_OFF),
     (tools::SHELL_INVALID, tools::SHELL_INVALID),
     (tools::SHELL_UNAVAILABLE, tools::SHELL_UNAVAILABLE),
 ];
@@ -437,6 +441,9 @@ pub struct Session {
     pub(crate) screenshots: Access,
     /// The user turned on terminal commands in Settings.
     pub(crate) terminal: bool,
+    /// The configuration file, reread before each terminal command so turning the
+    /// setting off also stops a turn that is already running.
+    pub(crate) terminal_config: Option<std::path::PathBuf>,
     screenshot_granted: bool,
     workspace_changes: usize,
     turn_trust: TurnTrust,
@@ -483,6 +490,7 @@ impl Session {
             approval_mode,
             screenshots,
             terminal: false,
+            terminal_config: None,
             screenshot_granted: false,
             workspace_changes: 0,
             turn_trust: TurnTrust::default(),
@@ -676,7 +684,8 @@ async fn approval(
     (desktop, reason, target): (bool, Option<&str>, Option<&str>),
     wait: Option<Duration>,
 ) -> bool {
-    let once_only = desktop || reason.is_some();
+    // Every terminal command is approved on its own; none is remembered for the chat.
+    let once_only = desktop || reason.is_some() || name == "bash";
     let timeout = wait.unwrap_or(Duration::from_secs(90));
     let (sender, receiver) = oneshot::channel();
     let request_id = token();
@@ -1118,6 +1127,10 @@ async fn invoke(
                         .filter(|seconds| (1..=600).contains(seconds))
                         .ok_or_else(|| ToolError(tools::SHELL_INVALID.into()))?,
                 };
+                let config = session.borrow().terminal_config.clone();
+                if config.is_some_and(|path| !crate::service::terminal_enabled(&path)) {
+                    return fail(TERMINAL_OFF);
+                }
                 let folder = session.borrow().workspace.path.clone();
                 tools::shell(&folder, &text("command")?, seconds).await
             }
@@ -2202,6 +2215,79 @@ mod transcript_tests {
                 .any(|e| e["type"] == "approval.resolved" && e["allow"] != true)
         );
         assert!(chat.borrow().pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn terminal_commands_are_approved_one_at_a_time_and_stop_when_turned_off() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().expect("workspace");
+        let chat = desktop_session(dir.path());
+        chat.borrow_mut()
+            .configure_mode(ApprovalMode::Ask, false)
+            .expect("ask");
+        chat.borrow_mut().terminal = true;
+        let mut image = None;
+        let request = invoke(
+            &chat,
+            "list",
+            "bash",
+            json!({"command": "ls"}),
+            None,
+            &mut image,
+            "fixture",
+            (None, None),
+        );
+        tokio::pin!(request);
+        std::future::poll_fn(|cx| {
+            assert!(Future::poll(request.as_mut(), cx).is_pending(), "asks");
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let event = chat.borrow().events.back().cloned().expect("approval");
+        assert_eq!(event["once_only"], true, "no approval for the whole chat");
+        let (request_id, binding) = (
+            event["request_id"].as_str().unwrap().to_owned(),
+            event["binding"].as_str().unwrap().to_owned(),
+        );
+        assert!(
+            chat.borrow_mut()
+                .resolve(&request_id, &binding, &json!(true), Some(&json!(true)))
+                .is_err()
+        );
+        chat.borrow_mut()
+            .resolve(&request_id, &binding, &json!(false), None)
+            .expect("deny");
+        assert_eq!(request.await.expect_err("denied").0, COMMAND_DENIED);
+
+        // Settings turned the terminal off after this turn started.
+        let config = dir.path().join("agent-harness.json");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&config)
+            .and_then(|mut file| {
+                std::io::Write::write_all(&mut file, br#"{"enzui":{"terminal_commands":false}}"#)
+            })
+            .expect("config");
+        chat.borrow_mut()
+            .configure_mode(ApprovalMode::FullSend, true)
+            .expect("allow all");
+        chat.borrow_mut().terminal_config = Some(config);
+        let refused = invoke(
+            &chat,
+            "late",
+            "bash",
+            json!({"command": "touch ran"}),
+            None,
+            &mut None,
+            "fixture",
+            (None, None),
+        )
+        .await
+        .expect_err("turned off");
+        assert_eq!(refused.0, TERMINAL_OFF);
+        assert!(!dir.path().join("ran").exists());
     }
 
     #[test]

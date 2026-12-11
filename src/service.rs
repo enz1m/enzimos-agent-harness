@@ -138,12 +138,16 @@ impl Service {
     fn terminal_commands(&self) -> bool {
         let watched = self.config_path.borrow().clone();
         match watched {
-            Some(path) => {
-                config_file(&path).is_ok_and(|config| config["enzui"]["terminal_commands"] == true)
-            }
+            Some(path) => terminal_enabled(&path),
             None => self.config["enzui"]["terminal_commands"] == true,
         }
     }
+}
+
+/// Whether the configuration file at `path` turns terminal commands on. An
+/// unreadable or unsafe file turns them off.
+pub(crate) fn terminal_enabled(path: &Path) -> bool {
+    config_file(path).is_ok_and(|config| config["enzui"]["terminal_commands"] == true)
 }
 
 pub struct Service {
@@ -1229,6 +1233,10 @@ impl Service {
                         .and_then(|models| models.iter().find(|entry| entry["id"] == model))
                         .and_then(|entry| entry["context"].as_u64());
                     session.borrow_mut().terminal = service.terminal_commands();
+                    session
+                        .borrow_mut()
+                        .terminal_config
+                        .clone_from(&service.config_path.borrow());
                     runtime::run_configured(
                         &session,
                         &prompt,
