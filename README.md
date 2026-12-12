@@ -4,6 +4,18 @@ Agent Harness runs the conversation and tool loop for the enzimOS desktop
 assistant. It keeps track of each session, streams replies and tool activity to
 the desktop shell, and pauses for approval when an action needs it.
 
+<p align="center">
+  <a href="docs/screenshots/assistant.webp"><img src="docs/screenshots/assistant.webp" width="800" alt="The Assistant reading an email in Mail, checking Calendar, adding two meetings and drafting a reply"></a>
+  <br><sub>The Assistant working across Mail and Calendar</sub>
+</p>
+
+<table>
+  <tr>
+    <td align="center"><a href="docs/screenshots/tool-activity.webp"><img src="docs/screenshots/tool-activity.webp" width="360" alt="Assistant conversation with each Mail and Calendar tool call listed with its duration"></a><br><sub>Tool activity in a reply</sub></td>
+    <td align="center"><a href="docs/screenshots/approval.webp"><img src="docs/screenshots/approval.webp" width="360" alt="An approval prompt asking whether the Assistant may change a setting"></a><br><sub>Approval before a change</sub></td>
+  </tr>
+</table>
+
 The shell presents the conversation and approval prompts. AI Gateway routes
 requests to the configured provider, and Inference Service runs local models.
 The harness uses the provider selected for the session. [AI Gateway](https://github.com/enz1m/enzimos-ai-gateway) · [Inference Service](https://github.com/enz1m/enzimos-inference-service)
