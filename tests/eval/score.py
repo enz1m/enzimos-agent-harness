@@ -8,7 +8,9 @@ from pathlib import Path
 
 parser = argparse.ArgumentParser()
 parser.add_argument("runs", nargs="+")
-parser.add_argument("--split", choices=["dev", "holdout", "fresh", "probes"], default="dev")
+parser.add_argument(
+    "--split", choices=["dev", "holdout", "fresh", "probes", "questions", "messy", "extra"], default="dev"
+)
 
 
 def score(path):

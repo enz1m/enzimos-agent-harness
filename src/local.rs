@@ -3,6 +3,8 @@ use crate::device;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
+const LOCAL_CONTEXT: &str = "This computer runs enzimOS, an Arch Linux desktop. Use Store or flatpak for apps, pacman for system packages and Settings for preferences. Answer general questions directly. Only act when requested. You may ignore suggestions and choose any available tools. Report actions only from successful results. The command sandbox cannot run in the user's terminal.";
+
 pub(crate) const DESKTOP_CONTEXT: &str = "This computer runs enzimOS, an Arch Linux desktop. Install apps with the Store app or `flatpak install`, system packages with `sudo pacman -S`, and change options in the enzimOS Settings app. Use your tools first. Never give Windows or macOS steps or keys.";
 
 static PROFILES: LazyLock<Value> = LazyLock::new(|| {
@@ -19,97 +21,6 @@ pub(crate) enum Task {
     Screen,
     Device(device::Tool),
     Full,
-}
-
-fn rename_operand(input: &str) -> Option<(&str, &str)> {
-    let input = input.trim_start();
-    if let Some(quote @ ('"' | '\'' | '`')) = input.chars().next() {
-        return input.strip_prefix(quote)?.split_once(quote);
-    }
-    let end = input.find(char::is_whitespace).unwrap_or(input.len());
-    Some(input.split_at(end))
-}
-
-fn rename_paths(prompt: &str) -> Option<(&str, &str)> {
-    let (first, rest) = prompt.trim().split_once(char::is_whitespace)?;
-    let (verb, arguments) = if first.eq_ignore_ascii_case("please") {
-        rest.trim_start().split_once(char::is_whitespace)?
-    } else {
-        (first, rest)
-    };
-    if !verb.eq_ignore_ascii_case("rename") {
-        return None;
-    }
-    let (path, rest) = rename_operand(arguments)?;
-    let (connector, new) = rest.trim_start().split_once(char::is_whitespace)?;
-    if path.is_empty() || !connector.eq_ignore_ascii_case("to") {
-        return None;
-    }
-    let (name, tail) = rename_operand(new)?;
-    let name = if new.trim_start().starts_with(['"', '\'', '`']) {
-        name
-    } else {
-        name.trim_end_matches(['.', '!', '?'])
-    };
-    (!name.is_empty()
-        && !name.contains('/')
-        && tail.trim().chars().all(|ch| matches!(ch, '.' | '!' | '?')))
-    .then_some((path, name))
-}
-
-fn open_arguments(prompt: &str) -> Option<Value> {
-    let (verb, rest) = rename_operand(prompt)?;
-    let (verb, rest) = if verb.eq_ignore_ascii_case("please") {
-        rename_operand(rest)?
-    } else {
-        (verb, rest)
-    };
-    if !verb.eq_ignore_ascii_case("open") {
-        return None;
-    }
-    let (app, tail) = rename_operand(rest)?;
-    let (preposition, folder) = rename_operand(tail)?;
-    if app.eq_ignore_ascii_case("files")
-        && ["in", "at", "to"]
-            .iter()
-            .any(|word| preposition.eq_ignore_ascii_case(word))
-    {
-        let folder = folder.trim();
-        let folder = if folder.starts_with(['"', '\'', '`']) {
-            let (folder, tail) = rename_operand(folder)?;
-            if !tail.trim().chars().all(|ch| matches!(ch, '.' | '!' | '?')) {
-                return None;
-            }
-            folder
-        } else {
-            folder.trim_end_matches(['.', '!', '?'])
-        };
-        return (!folder.is_empty() && !folder.chars().any(char::is_control))
-            .then(|| json!({"app":"Files","folder":folder}));
-    }
-
-    let app = rest
-        .trim()
-        .trim_end_matches(['.', '!', '?'])
-        .trim_matches(['"', '\'', '`']);
-    let lower = app.to_lowercase();
-    if app.is_empty()
-        || app.len() > 120
-        || app.chars().any(char::is_control)
-        || lower.split_whitespace().any(|word| {
-            matches!(
-                word,
-                "and" | "in" | "at" | "to" | "with" | "folder" | "the" | "app"
-            )
-        })
-        || matches!(
-            lower.as_str(),
-            "downloads" | "documents" | "home" | "pictures" | "music" | "videos"
-        )
-    {
-        return None;
-    }
-    Some(json!({"app":app}))
 }
 
 impl Task {
@@ -148,54 +59,6 @@ impl Task {
                     || instruction.contains("screen capture")
                     || instruction.contains("capture the screen")
                     || instruction.contains("capture my screen")))
-    }
-
-    pub(crate) fn direct_tool(self, prompt: &str) -> Option<(&'static str, Value)> {
-        match self {
-            Self::Device(tool) => {
-                let arguments = if tool == device::Tool::Open {
-                    open_arguments(prompt)?
-                } else {
-                    tool.grounded_arguments(prompt)?
-                };
-                Some((tool.name(), arguments))
-            }
-            Self::Screen => {
-                let window = prompt
-                    .split(|ch: char| !ch.is_alphanumeric())
-                    .any(|word| word.eq_ignore_ascii_case("window"));
-                let target = if window { "focused_window" } else { "screen" };
-                Some(("screenshot", json!({"target": target})))
-            }
-            Self::Rename => {
-                let (path, new_name) = rename_paths(prompt)?;
-                Some(("file_rename", json!({"path": path, "new_name": new_name})))
-            }
-            Self::Files => {
-                let mut words = prompt.split_whitespace();
-                let verb = words.next()?;
-                let verb = if verb.eq_ignore_ascii_case("please") {
-                    words.next()?
-                } else {
-                    verb
-                };
-                if !verb.eq_ignore_ascii_case("read") {
-                    return None;
-                }
-                let path = words
-                    .next()?
-                    .trim_end_matches([',', '.', '?', '!', ':'])
-                    .trim_matches(['`', '"', '\'']);
-                if !path.contains(['/', '.'])
-                    || path.starts_with(['/', '~'])
-                    || path.contains("://")
-                {
-                    return None;
-                }
-                Some(("file_read", json!({"path": path})))
-            }
-            _ => None,
-        }
     }
 
     pub(crate) fn classify(prompt: &str, follows_tools: bool) -> Self {
@@ -330,8 +193,6 @@ impl Task {
 pub(crate) struct Profile {
     pub(crate) instructions: String,
     pub(crate) tools: Vec<Value>,
-    pub(crate) optional_digest: bool,
-    pub(crate) tune_sampling: bool,
 }
 
 impl Profile {
@@ -347,82 +208,36 @@ impl Profile {
     pub(crate) fn for_model(
         provider: &str,
         model: &str,
-        task: Task,
         full_instructions: &str,
         full_tools: &[Value],
-        desktop_available: bool,
     ) -> Option<Self> {
         if provider != "local" {
             return None;
         }
         let model_prompt = PROFILES["models"].get(model)?.as_str()?;
-        if task == Task::Write && model == "qwen3.5-0.8b" {
-            return Some(Self {
-                instructions: full_instructions.to_owned(),
-                tools: full_tools
-                    .iter()
-                    .filter(|tool| tool["function"]["name"] != "file_rename")
-                    .cloned()
-                    .collect(),
-                optional_digest: false,
-                tune_sampling: false,
-            });
-        }
         let mut instructions = format!(
-            "{DESKTOP_CONTEXT} {}{model_prompt}",
+            "{LOCAL_CONTEXT} {}{model_prompt}",
             PROFILES["prompt"].as_str()?
         );
-        let tools = match task {
-            Task::Text => {
-                if !desktop_available {
-                    instructions.push_str(PROFILES["chat_only"].as_str()?);
+        if !full_instructions.is_empty() {
+            instructions.push('\n');
+            instructions.push_str(full_instructions);
+        }
+        let compact = PROFILES["tools"].as_array()?;
+        let tools = full_tools
+            .iter()
+            .map(|schema| {
+                let name = &schema["function"]["name"];
+                if let Some(tool) = compact.iter().find(|t| t["name"] == *name) {
+                    json!({"type":"function", "function":tool})
+                } else {
+                    schema.clone()
                 }
-                full_tools
-                    .iter()
-                    .filter(|tool| tool["function"]["name"] == "local_time")
-                    .cloned()
-                    .collect()
-            }
-            Task::Device(_) => {
-                instructions.push_str("\nUse the desktop tool for the request. Answer from its result in the user's language.");
-                Vec::new()
-            }
-            Task::Screen => full_tools
-                .iter()
-                .filter(|tool| tool["function"]["name"] == "screenshot")
-                .cloned()
-                .collect(),
-            Task::Rename => {
-                instructions.push_str(PROFILES["workspace"].as_str()?);
-                full_tools
-                    .iter()
-                    .filter(|tool| tool["function"]["name"] == "file_rename")
-                    .cloned()
-                    .collect()
-            }
-            Task::Files | Task::Write => {
-                instructions.push_str(PROFILES["workspace"].as_str()?);
-                if task == Task::Write {
-                    instructions.push_str(PROFILES["write"].as_str()?);
-                }
-                PROFILES["tools"]
-                    .as_array()?
-                    .iter()
-                    .filter(|tool| task == Task::Write || tool["name"] != "file_write")
-                    .map(|tool| json!({"type": "function", "function": tool}))
-                    .collect()
-            }
-            Task::Full => {
-                instructions.push_str("\n\n");
-                instructions.push_str(full_instructions);
-                full_tools.to_vec()
-            }
-        };
+            })
+            .collect();
         Some(Self {
             instructions,
             tools,
-            optional_digest: matches!(task, Task::Files | Task::Write),
-            tune_sampling: true,
         })
     }
 
@@ -520,95 +335,9 @@ mod tests {
     }
 
     #[test]
-    fn explicit_rename_binds_the_original_path_and_destination_name() {
-        assert_eq!(
-            Task::Rename
-                .direct_tool("Please rename \"reports/April notes.txt\" to \"May notes.txt\"."),
-            Some((
-                "file_rename",
-                json!({"path":"reports/April notes.txt", "new_name":"May notes.txt"})
-            ))
-        );
-        assert_eq!(
-            Task::Rename.direct_tool("Rename notes/plan.md to outline.md."),
-            Some((
-                "file_rename",
-                json!({"path":"notes/plan.md", "new_name":"outline.md"})
-            ))
-        );
-        assert_eq!(
-            Task::Rename.direct_tool("Rename plan.md to outline.md and share it"),
-            None
-        );
-    }
-
-    #[test]
-    fn desktop_routing_preserves_explicit_arguments_and_leaves_ambiguous_requests_to_the_model() {
-        let cases = [
-            (
-                "Can you make the monitor dimmer?",
-                Some((
-                    "desktop_setting",
-                    json!({"setting":"brightness","value":"down"}),
-                )),
-            ),
-            (
-                "Please set a 12-minute countdown.",
-                Some(("desktop_timer", json!({"seconds":720}))),
-            ),
-            (
-                "Enable Night Light.",
-                Some((
-                    "desktop_setting",
-                    json!({"setting":"night_light","value":"on"}),
-                )),
-            ),
-            (
-                "What is my current keyboard layout?",
-                Some(("desktop_read_setting", json!({"setting":"keyboard_layout"}))),
-            ),
-            ("Set a 1.5 minute timer.", None),
-            ("Set a -10 second timer.", None),
-            (
-                "Locate the zip downloaded yesterday.",
-                Some((
-                    "find_downloads",
-                    json!({"date":"yesterday","extension":"zip"}),
-                )),
-            ),
-            (
-                "List the PDF downloads from 2026-02-05.",
-                Some((
-                    "find_downloads",
-                    json!({"date":"2026-02-05","extension":"pdf"}),
-                )),
-            ),
-        ];
-        for (prompt, expected) in cases {
-            assert_eq!(
-                Task::classify_with_device(prompt, false, true).direct_tool(prompt),
-                expected,
-                "{prompt}"
-            );
-        }
-    }
-
-    #[test]
-    fn workspace_evidence_selects_file_tools_independently_of_language() {
+    fn workspace_evidence_suggests_file_tools_independently_of_language() {
         assert!(Task::classify("What is the capital of France?", false) == Task::Text);
         assert!(Task::classify("How does CPU scheduling work?", false) == Task::Text);
-        assert_eq!(
-            Task::Device(device::Tool::Open)
-                .direct_tool("Please open Files at \"/tmp/Project files.\""),
-            Some((
-                "desktop_open",
-                json!({"app":"Files","folder":"/tmp/Project files."})
-            ))
-        );
-        assert_eq!(
-            Task::Device(device::Tool::Open).direct_tool("Open Calculator."),
-            Some(("desktop_open", json!({"app":"Calculator"})))
-        );
         assert!(Task::classify("What is a battery?", false) == Task::Text);
         assert!(
             Task::classify_with_device("How much RAM is this computer using?", false, true)

@@ -23,8 +23,12 @@ python3 tests/eval/score.py before.jsonl after.jsonl
 `cases_fresh.py` holds paraphrases fixed before the current checks were written,
 and `cases_probes.py` holds compound requests that a no-tool or routing check
 could misroute. Pass `--split holdout`, `--split fresh` or `--split probes` to
-both `run.py` and `score.py`. Report gains on the held-out splits and treat a
-dev-only gain as unconfirmed.
+both `run.py` and `score.py`. Use `--split questions` for mentions that should
+receive an answer without any calls and `--split messy` for informal, multilingual
+and multi-step tasks. The independent `--split extra` mixes both groups with
+the stock catalog. These three sets are frozen for evaluation. Count unwanted
+calls independently of answer quality on the questions split. Report gains on
+the held-out splits and treat a dev-only gain as unconfirmed.
 
 The local endpoint defaults to loopback port 18592. Override it with
 `--url`. Use `--only` with zero-based case numbers for debugging. Use a

@@ -176,14 +176,9 @@ def profile(variant, model, case):
     options = {"chat_template_kwargs": {"enable_thinking": variant == "thinking"}}
     if variant in ("decode", "gated", "thinking", "required"):
         options.update(temperature=0.15, top_p=0.9, repeat_penalty=1.03)
-    if variant == "final" and case["category"] == "write" and model == "qwen3.5-0.8b":
-        return BASE, schemas(short=False), {"chat_template_kwargs": {"enable_thinking": False}}
     if variant == "final":
         prompt = PROFILES["prompt"] + PROFILES["models"][model]
-        tools = []
-        if file_task:
-            prompt += PROFILES["workspace"] + PROFILES["examples"]
-            tools = [{"type": "function", "function": tool} for tool in PROFILES["tools"]]
+        tools = [{"type": "function", "function": tool} for tool in PROFILES["tools"]]
         options = PROFILES["sampling"]
     return prompt, tools, options
 

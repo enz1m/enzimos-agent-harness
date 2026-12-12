@@ -188,6 +188,7 @@ async fn read_only_tools_run_without_approval_and_turns_complete() {
             let replies = vec![
                 runtime::assistant("", vec![call("c1", "file_read", json!({"path": "a.txt"}))]),
                 runtime::assistant("done", vec![]),
+                runtime::assistant("", vec![call("read", "file_read", json!({"path":"a.txt"}))]),
                 runtime::assistant("The content is content.", vec![]),
             ];
             let (fixture, seen) = start(json!({}), replies).await;
@@ -305,11 +306,13 @@ async fn read_only_tools_run_without_approval_and_turns_complete() {
                 f["event"]["type"] == "tool.completed" && f["event"]["status"] == "completed"
             }));
             let seen = seen.borrow();
-            assert_eq!(seen.len(), 3);
-            assert!(seen[2].get("tools").is_none());
-            let excerpt = seen[2]["messages"].as_array().unwrap().last().unwrap()["content"]
-                .as_str().unwrap();
-            assert!(excerpt.ends_with("\n\ncontent"));
+            assert_eq!(seen.len(), 4);
+            assert_eq!(seen[2]["tools"], seen[3]["tools"]);
+            assert!(seen[2]["messages"][1]["content"].as_str().unwrap().contains("Suggested local actions"));
+            let result = seen[3]["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(result["role"], "tool");
+            assert_eq!(result["tool_call_id"], "read");
+            assert!(result["content"].as_str().unwrap().contains("content"));
         })
         .await;
 }
@@ -331,7 +334,7 @@ async fn writes_need_an_exact_unexpired_approval() {
             });
             let pending = tokio::time::timeout(Duration::from_secs(3), approval_requested(&fixture, &id)).await.unwrap();
             assert_eq!(pending["arguments"], json!({"path": "new.txt", "text": "hi", "expected_sha256": null}));
-            assert_eq!(seen.borrow()[0]["tools"].as_array().unwrap().len(), 3);
+            assert!(seen.borrow()[0]["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "file_write"));
             let wrong = request(&fixture.socket, json!({"method": "approval.resolve", "session_id": id, "request_id": pending["request_id"], "binding": "0".repeat(64), "allow": true})).await;
             assert_eq!(wrong[0]["ok"], false);
             assert!(!fixture.workspace.path().join("new.txt").exists());
@@ -421,7 +424,7 @@ async fn screenshot_access_is_explicit_and_reviewed_in_the_current_session() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let shot = || runtime::assistant("", vec![call("shot", "screenshot", json!({"target": "screen"}))]);
-            let (fixture, seen) = start(json!({}), vec![runtime::assistant("done", vec![]), shot(), runtime::assistant("done", vec![])]).await;
+            let (fixture, seen) = start(json!({}), vec![runtime::assistant("done", vec![]), runtime::assistant("unavailable", vec![]), runtime::assistant("unavailable", vec![]), shot()]).await;
             let text_session = session_with_model(&fixture, "minicpm5-1b").await;
             let id = session_with_model(&fixture, "lfm3-vl-2b").await;
             let turn = |id: &str, mode, prompt| json!({"method":"turn.start", "session_id":id, "screenshots":mode, "prompt":prompt});
@@ -432,15 +435,11 @@ async fn screenshot_access_is_explicit_and_reviewed_in_the_current_session() {
             let advertised = |index: usize| seen.borrow()[index]["tools"].as_array()
                 .is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == "screenshot"));
             assert!(!advertised(0));
-            assert!(seen.borrow()[0]["tools"].as_array().unwrap().iter().all(|tool| tool["function"]["name"] != "file_write"));
-            let off = request(&fixture.socket, turn(&id, "off", "take a screenshot")).await;
-            assert_eq!(off.last().unwrap()["error"], crate::screenshot::ACCESS_OFF);
-            let no_vision = request(&fixture.socket, turn(&text_session, "vision", "take a screenshot")).await;
-            assert_eq!(no_vision.last().unwrap()["error"], crate::screenshot::VISION_REQUIRED);
-            assert_eq!(seen.borrow().len(), 1);
-            let frames = request(&fixture.socket, turn(&id, "off", "look")).await;
-            assert_eq!(frames.last().unwrap()["turn_finished"], true);
-            assert!(!advertised(1));
+            for (index, session, mode) in [(1, &id, "off"), (2, &text_session, "vision")] {
+                let frames = request(&fixture.socket, turn(session, mode, "take a screenshot")).await;
+                assert_eq!(frames.last().unwrap()["turn_finished"], true);
+                assert!(!advertised(index));
+            }
 
             let opt_in = request(&fixture.socket, json!({"method":"session.set_screenshots", "session_id":id, "screenshots":"vision"})).await;
             assert_eq!(opt_in[0]["result"]["screenshots"], "vision");
@@ -449,7 +448,7 @@ async fn screenshot_access_is_explicit_and_reviewed_in_the_current_session() {
             let live = tokio::task::spawn_local(async move { request(&socket, turn).await });
             let pending = tokio::time::timeout(Duration::from_secs(3), approval_requested(&fixture, &id)).await.unwrap();
             assert_eq!(pending["tool"], "screenshot");
-            assert_eq!(seen.borrow().len(), 3);
+            assert!(advertised(3));
             let revoke = request(&fixture.socket, json!({"method":"session.set_screenshots", "session_id":id, "screenshots":"off"})).await;
             assert_eq!(revoke[0]["ok"], false);
             request(&fixture.socket, json!({"method":"turn.cancel", "session_id":id})).await;

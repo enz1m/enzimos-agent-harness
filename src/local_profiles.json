@@ -1,7 +1,5 @@
 {
   "prompt": "You are the enzimOS assistant. Match the requested language and format. Use chat history and attached text.",
-  "chat_only": " For device requests, explain that you can only give instructions. Give one brief manual step.",
-  "workspace": " Use file tools for workspace requests. Paths are relative. Report success only after a successful tool result.",
   "models": {
     "minicpm5-1b": " Answer directly and briefly.",
     "qwen3.5-0.8b": " Answer concisely. Keep lists to one short line per item and follow requested item counts.",
@@ -69,6 +67,5 @@
         "additionalProperties": false
       }
     }
-  ],
-  "write": " For a new file omit expected_sha256. Before replacing a file, read it and use its sha256."
+  ]
 }

@@ -980,7 +980,7 @@ impl Service {
         };
         let mcp = Mcp::new(json!({}))?;
         if !crate::device::legacy_enabled() {
-            let _ = mcp.start_center(false).await;
+            let _ = mcp.start_center(true).await;
         }
         let prefix = model
             .as_deref()
@@ -1151,6 +1151,7 @@ impl Service {
                         )?;
                         instructions.push(format!("Skill: {}\n{}", skill.name, skill.instructions));
                     }
+                    let skills = instructions[1..].join("\n\n");
                     let instructions = instructions.join("\n\n");
                     if instructions.len() > 131072 {
                         return fail("selected skills exceed context limit");
@@ -1159,7 +1160,7 @@ impl Service {
                     let configured = !mcp.schemas.borrow().is_empty();
                     if verified_desktop && !crate::device::legacy_enabled() {
                         let _ = mcp
-                            .start_center(crate::local::Task::uses_browser(&prompt))
+                            .start_center(local || crate::local::Task::uses_browser(&prompt))
                             .await;
                     }
                     let active = (!mcp.schemas.borrow().is_empty()).then_some(&*mcp);
@@ -1180,7 +1181,7 @@ impl Service {
                     };
                     let has_images = crate::attachment::has_images(&attachments);
                     let screen_request = crate::local::Task::asks_for_screenshot(&prompt);
-                    if screen_request && screenshots == Access::Off {
+                    if !local && screen_request && screenshots == Access::Off {
                         return fail(crate::screenshot::ACCESS_OFF);
                     }
                     let catalog = if session.borrow().provider == "local" {
@@ -1216,17 +1217,6 @@ impl Service {
                     {
                         return fail(crate::attachment::VISION_REQUIRED);
                     }
-                    if screen_request
-                        && screenshots == Access::Vision
-                        && (automatic
-                            || crate::local::Profile::is_builtin(
-                                &session.borrow().provider,
-                                &model,
-                            ))
-                        && model != crate::local::Profile::VISION_MODEL
-                    {
-                        return fail(crate::screenshot::VISION_REQUIRED);
-                    }
                     let context_tokens = catalog
                         .as_ref()
                         .and_then(|catalog| catalog["data"].as_array())
@@ -1244,7 +1234,13 @@ impl Service {
                         active,
                         8,
                         runtime::TurnProfile {
-                            instructions: Some(&instructions),
+                            instructions: Some(
+                                if local && crate::local::Profile::is_builtin("local", &model) {
+                                    &skills
+                                } else {
+                                    &instructions
+                                },
+                            ),
                             model: &model,
                             task,
                             attachments,

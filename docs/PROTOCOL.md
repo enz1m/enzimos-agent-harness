@@ -161,6 +161,12 @@ view to fit a request budget for messages, instructions and schemas. The budget 
 Tool results have a 3 KiB limit for those models and a 96 KiB limit for other
 models. Cut results carry a `truncated` marker.
 
+Bundled local models receive the available tool catalog on every step.
+Keyword matches can add optional suggestions to the active user message in
+the model request. The stored message stays unchanged. Only calls returned
+by the model enter validation and approval. The sandboxed command tool
+cannot run commands in the user's terminal.
+
 An `approval.requested` event supplies request_id and binding plus the exact tool
 and arguments, plus a `target` with the full destination URL or file path when
 available. Show that target in full. Use `approval.resolve` with session_id, request_id, binding and

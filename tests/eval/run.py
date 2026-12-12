@@ -27,7 +27,9 @@ parser.add_argument(
 )
 parser.add_argument("--paired", help="compare another cloud driver in lockstep")
 parser.add_argument("--only", type=int, nargs="+")
-parser.add_argument("--split", choices=["dev", "holdout", "fresh", "probes"], default="dev")
+parser.add_argument(
+    "--split", choices=["dev", "holdout", "fresh", "probes", "questions", "messy", "extra"], default="dev"
+)
 args = parser.parse_args()
 split = importlib.import_module("cases" if args.split == "dev" else "cases_" + args.split)
 cases, stock_start, tools = split.cases, split.stock_start, split.tools
@@ -74,9 +76,8 @@ def matches(name, actual, expected):
             "theme": ["theme", "dark mode", "dark", "light mode", "appearance"],
             "studio": ["studio", "rehearsal"],
         }
-        return query in aliases.get(expected["query"], [expected["query"]]) and not actual.get(
-            "offset"
-        )
+        key = expected["query"].lower()
+        return query in aliases.get(key, [key]) and not actual.get("offset")
     if name == "find_downloads":
         day = datetime.date.today() - datetime.timedelta(days=int(expected["date"] == "yesterday"))
         if actual.get("date") == day.isoformat():

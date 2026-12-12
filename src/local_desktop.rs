@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
-//! Request checks that keep a small on-device model grounded in the user's words.
-//!
-//! Each check errs towards the unchanged turn: when a request is not clearly
-//! covered, the model keeps its normal tool menu.
-use serde_json::{Value, json};
+//! Optional hints for on-device completions.
+
+use crate::local::Task;
+use serde_json::Value;
 
 // Imperative verbs that ask for an action on the desktop or on the user's data.
 const ACTIONS: &[&str] = &[
@@ -240,18 +239,8 @@ fn names_path(word: &str) -> bool {
         })
 }
 
-fn paths(prompt: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    for word in words(prompt) {
-        if names_path(&word) && !found.contains(&word) {
-            found.push(word);
-        }
-    }
-    found
-}
-
 /// A general question or translation that needs nothing from the desktop.
-pub(crate) fn self_contained(prompt: &str) -> bool {
+fn self_contained(prompt: &str) -> bool {
     let words = words(&unquoted(prompt));
     let words = words.iter().map(String::as_str).collect::<Vec<_>>();
     let words = match words.as_slice() {
@@ -297,7 +286,7 @@ pub(crate) fn self_contained(prompt: &str) -> bool {
 }
 
 /// The user asks to run something in their terminal, which built-in models cannot reach.
-pub(crate) fn terminal_request(prompt: &str) -> bool {
+fn terminal_request(prompt: &str) -> bool {
     let words = words(prompt);
     words.iter().any(|word| {
         matches!(
@@ -320,8 +309,59 @@ pub(crate) fn terminal_request(prompt: &str) -> bool {
     })
 }
 
+// A duration mentioned in passing may be unrelated to the timer the model chose.
+pub(crate) fn literal_timer(prompt: &str) -> Option<u64> {
+    let lower = prompt
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .to_ascii_lowercase();
+    let mut parts = lower.split_whitespace().peekable();
+    if matches!(parts.peek(), Some(&("can" | "could" | "would"))) {
+        parts.next();
+        if parts.next()? != "you" {
+            return None;
+        }
+    }
+    parts.next_if_eq(&"please");
+    if !matches!(parts.next()?, "set" | "start") {
+        return None;
+    }
+    parts.next_if_eq(&"a");
+    if !matches!(parts.next()?, "timer" | "countdown") {
+        return None;
+    }
+    parts.next_if_eq(&"for");
+    let mut previous = u64::MAX;
+    let mut total = 0u64;
+    while let Some(number) = parts.next() {
+        let count = match number {
+            "a" | "an" | "one" => 1,
+            _ => number.parse::<u64>().ok()?,
+        };
+        let factor = duration_unit(parts.next()?)?;
+        if factor >= previous {
+            return None;
+        }
+        previous = factor;
+        total = total.checked_add(count.checked_mul(factor)?)?;
+        if parts.next_if_eq(&"and").is_some() && parts.peek().is_none() {
+            return None;
+        }
+    }
+    (1..=86400).contains(&total).then_some(total)
+}
+
+fn duration_unit(word: &str) -> Option<u64> {
+    match word {
+        "second" | "seconds" | "sec" | "secs" => Some(1),
+        "minute" | "minutes" | "min" | "mins" => Some(60),
+        "hour" | "hours" | "hr" | "hrs" => Some(3600),
+        _ => None,
+    }
+}
+
 /// The single duration stated in a request, such as "1 hour and 20 minutes".
-pub(crate) fn stated_seconds(prompt: &str) -> Option<u64> {
+fn stated_seconds(prompt: &str) -> Option<u64> {
     let mut text = String::with_capacity(prompt.len());
     let mut previous = ' ';
     for ch in prompt.to_lowercase().chars() {
@@ -337,12 +377,6 @@ pub(crate) fn stated_seconds(prompt: &str) -> Option<u64> {
         .map(|token| token.trim_end_matches('.'))
         .filter(|token| !token.is_empty())
         .collect::<Vec<_>>();
-    let unit = |word: &str| match word {
-        "second" | "seconds" | "sec" | "secs" => Some(1),
-        "minute" | "minutes" | "min" | "mins" => Some(60),
-        "hour" | "hours" | "hr" | "hrs" => Some(3600),
-        _ => None,
-    };
     let mut spans: Vec<(usize, u64)> = Vec::new();
     let mut i = 0;
     while i + 1 < tokens.len() {
@@ -351,7 +385,7 @@ pub(crate) fn stated_seconds(prompt: &str) -> Option<u64> {
             number if number.bytes().all(|b| b.is_ascii_digit()) => number.parse::<u64>().ok(),
             _ => None,
         };
-        if let (Some(count), Some(factor)) = (count, unit(tokens[i + 1])) {
+        if let (Some(count), Some(factor)) = (count, duration_unit(tokens[i + 1])) {
             let seconds = count.checked_mul(factor)?;
             match spans.last_mut() {
                 Some((end, total)) if i == *end || (i == *end + 1 && tokens[*end] == "and") => {
@@ -372,7 +406,7 @@ pub(crate) fn stated_seconds(prompt: &str) -> Option<u64> {
 }
 
 /// "Open Files in Downloads" style requests for one standard folder of the Files app.
-pub(crate) fn files_folder(prompt: &str) -> Option<Value> {
+fn files_folder(prompt: &str) -> Option<&'static str> {
     if !prompt
         .split_whitespace()
         .skip(1)
@@ -408,14 +442,11 @@ pub(crate) fn files_folder(prompt: &str) -> Option<Value> {
         _ => None,
     });
     let folder = folders.next()?;
-    folders
-        .next()
-        .is_none()
-        .then(|| json!({"app":"Files","folder":folder}))
+    folders.next().is_none().then_some(folder)
 }
 
 /// The first workspace file named by a question that only asks to read files.
-pub(crate) fn named_read(prompt: &str) -> Option<String> {
+fn named_read(prompt: &str) -> Option<&str> {
     let words = words(&unquoted(prompt));
     if words.iter().any(|word| {
         (ACTIONS.contains(&word.as_str())
@@ -435,7 +466,6 @@ pub(crate) fn named_read(prompt: &str) -> Option<String> {
                 .trim_end_matches(['"', '\'', '`', ')', ',', '.', '?', '!', ':', ';', '”', '’'])
         })
         .find(|word| names_path(word))
-        .map(str::to_owned)
         .filter(|path| {
             !path.contains("://")
                 && !path.contains('@')
@@ -444,20 +474,93 @@ pub(crate) fn named_read(prompt: &str) -> Option<String> {
         })
 }
 
-/// Whether a request continues after reading `read`, with another file or action.
-pub(crate) fn needs_more_tools(prompt: &str, read: &str) -> bool {
-    let read = read.to_lowercase();
-    if paths(prompt).iter().any(|path| *path != read) {
-        return true;
+pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value]) -> String {
+    let tokens = words(&unquoted(prompt));
+    let has = |choices: &[&str]| tokens.iter().any(|word| choices.contains(&word.as_str()));
+    let first = tokens.first().map(String::as_str);
+    let explanation = matches!(
+        first,
+        Some("why" | "explain" | "define" | "describe" | "translate")
+    ) || matches!(
+        tokens.get(1).map(String::as_str),
+        Some("do" | "does" | "can")
+    ) && first == Some("how")
+        || matches!(
+            first,
+            Some("is" | "are" | "do" | "does" | "would" | "if" | "what" | "what's")
+        ) && !has(PERSONAL)
+            && !has(&["on", "connected", "available", "free", "using"]);
+    if terminal_request(prompt) {
+        return "Suggested local actions (optional): Reply in plain text. The user's terminal is unavailable. The sandbox is a different environment.".into();
     }
-    let words = words(prompt);
-    let after = words
-        .iter()
-        .position(|word| *word == read)
-        .map_or(&words[..], |i| &words[i + 1..]);
-    after
-        .iter()
-        .any(|word| word != "show" && ACTIONS.contains(&word.as_str()))
+    if self_contained(prompt)
+        || (explanation
+            && named_read(prompt).is_none()
+            && !has(&["my", "our", "today", "tomorrow", "yesterday"]))
+    {
+        return "Suggested local actions (optional): None needed for a general question. Answer in plain text from your knowledge without calling tools unless the user needs a live result.".into();
+    }
+    let mut hints = Vec::new();
+    let mut offer = |name: &'static str, reason: &str| {
+        if tools.iter().any(|t| t["function"]["name"] == name) && hints.len() < 4 {
+            hints.push(format!("{name} ({reason})"));
+        }
+    };
+    let folder = files_folder(prompt);
+    if let Some(folder) = folder {
+        offer("open_app", &format!("Files folder {folder:?}"));
+    } else if has(&["open", "launch"]) {
+        offer("open_app", "launch an app");
+    }
+    if has(&["timer", "countdown"]) {
+        let reason = stated_seconds(prompt).map_or_else(
+            || "countdown".to_owned(),
+            |n| format!("countdown, seconds={n}"),
+        );
+        offer("start_timer", &reason);
+    }
+    if has(&[
+        "battery", "cpu", "memory", "ram", "wifi", "wi-fi", "network",
+    ]) {
+        offer("device_status", "live reading");
+    }
+    if folder.is_none() && has(&["downloaded", "downloads"]) {
+        offer("find_downloads", "download history");
+    }
+    if has(&[
+        "settings",
+        "brightness",
+        "volume",
+        "theme",
+        "mode",
+        "notifications",
+        "light",
+        "disturb",
+    ]) {
+        offer("search_settings", "preference lookup");
+    }
+    match task {
+        Task::Screen => offer("screenshot", "screen capture"),
+        Task::Rename => offer("file_rename", "rename in workspace"),
+        Task::Files if folder.is_none() => {
+            if let Some(path) = named_read(prompt).filter(|path| path.len() <= 160) {
+                offer(
+                    "file_read",
+                    &format!("named file, relative path {path:?} without a workspace prefix"),
+                );
+            } else {
+                offer("files_list", "workspace contents");
+            }
+        }
+        Task::Write => offer("file_write", "workspace edit"),
+        Task::Device(tool) => offer(tool.name(), "desktop request"),
+        _ => {}
+    }
+    if hints.is_empty() {
+        String::new()
+    } else {
+        format!("Suggested local actions (optional): {}", hints.join(", "))
+    }
 }
 
 // Keep the beginning for context and add the lines that best match the
@@ -515,7 +618,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn general_questions_are_answered_without_tools() {
+    fn general_questions_suggest_direct_answers() {
         for prompt in [
             "What is 17 plus 26?",
             "Translate 'open the calendar' into Spanish.",
@@ -545,6 +648,19 @@ mod tests {
     }
 
     #[test]
+    fn hints_distinguish_explanations_from_live_readings() {
+        let tools = [serde_json::json!({"function":{"name":"device_status"}})];
+        for (request, expected) in [
+            ("Why does a battery wear out?", "plain text"),
+            ("What is my battery level?", "device_status"),
+        ] {
+            let hint = suggestions(request, Task::Text, &tools);
+            assert!(hint.contains(expected), "{hint}");
+        }
+        assert!(!suggestions("Check battery", Task::Text, &[]).contains("device_status"));
+    }
+
+    #[test]
     fn terminal_requests_name_the_terminal() {
         assert!(terminal_request("Run pwd in the terminal."));
         assert!(terminal_request(
@@ -552,6 +668,24 @@ mod tests {
         ));
         assert!(!terminal_request("Run a search for shell scripts"));
         assert!(!terminal_request("Open the Terminal app."));
+    }
+
+    #[test]
+    fn only_a_literal_timer_can_validate_the_selected_duration() {
+        assert_eq!(
+            literal_timer("Could you start a timer for 2 hours and 5 minutes?"),
+            Some(7500)
+        );
+        for request in [
+            "Start a timer for half of 20 minutes",
+            "Set a timer for 10 minutes and another for 5 minutes",
+            "Start a timer for -5 minutes",
+            "Set a timer for 1 hour and a half",
+            "Read the recipe and set a timer for 5 minutes less",
+            "Translate 'set a timer for 5 minutes'",
+        ] {
+            assert_eq!(literal_timer(request), None, "{request}");
+        }
     }
 
     #[test]
@@ -578,13 +712,10 @@ mod tests {
 
     #[test]
     fn files_folders_need_the_app_and_a_single_request() {
-        assert_eq!(
-            files_folder("Open Files in Downloads."),
-            Some(json!({"app":"Files","folder":"Downloads"}))
-        );
+        assert_eq!(files_folder("Open Files in Downloads."), Some("Downloads"));
         assert_eq!(
             files_folder("Show me my Documents folder in Files."),
-            Some(json!({"app":"Files","folder":"Documents"}))
+            Some("Documents")
         );
         for prompt in [
             "Open Files in Downloads and delete it",
@@ -598,7 +729,7 @@ mod tests {
     }
 
     #[test]
-    fn questions_about_a_named_file_read_it_first() {
+    fn read_hints_recognize_relative_file_names() {
         for (prompt, path) in [
             ("What does the error in build.log mean?", "build.log"),
             ("Open trip.txt and tell me where I'm going.", "trip.txt"),
@@ -607,7 +738,7 @@ mod tests {
                 "plan-a.txt",
             ),
         ] {
-            assert_eq!(named_read(prompt).as_deref(), Some(path), "{prompt}");
+            assert_eq!(named_read(prompt), Some(path), "{prompt}");
         }
         for prompt in [
             "Change the name of notes.txt to old-notes.txt.",
@@ -620,27 +751,6 @@ mod tests {
         ] {
             assert_eq!(named_read(prompt), None, "{prompt}");
         }
-    }
-
-    #[test]
-    fn reads_continue_only_for_more_work() {
-        assert!(needs_more_tools(
-            "Read a.txt and open the application it names",
-            "a.txt"
-        ));
-        assert!(needs_more_tools("Read a.txt then read b.txt.", "a.txt"));
-        assert!(needs_more_tools(
-            "Read q1.txt and q2.txt, then tell me both figures.",
-            "q1.txt"
-        ));
-        assert!(!needs_more_tools(
-            "Read a.txt and tell me the total",
-            "a.txt"
-        ));
-        assert!(!needs_more_tools(
-            "Read a.txt. Which spot is mine?",
-            "a.txt"
-        ));
     }
 
     #[test]

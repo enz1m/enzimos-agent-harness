@@ -258,29 +258,6 @@ impl Tool {
         None
     }
 
-    pub(crate) fn grounded_arguments(self, prompt: &str) -> Option<Value> {
-        let lower = prompt.to_lowercase();
-        let words = lower
-            .split(|ch: char| !ch.is_alphanumeric())
-            .filter(|word| !word.is_empty())
-            .collect::<Vec<_>>();
-        let negative_number = || {
-            prompt
-                .as_bytes()
-                .windows(2)
-                .any(|pair| pair[0] == b'-' && pair[1].is_ascii_digit())
-        };
-        match self {
-            Self::Setting if !negative_number() => setting_arguments(&words),
-            Self::ReadSetting(setting) => Some(json!({"setting":setting})),
-            Self::Preference(setting) => preference_arguments(setting, &words),
-            Self::Status => Some(json!({"metric": Self::metric(&words)?})),
-            Self::Timer if !negative_number() => timer_arguments(&words),
-            Self::Downloads => download_arguments(&words, &lower),
-            _ => None,
-        }
-    }
-
     pub(crate) fn metric(words: &[&str]) -> Option<&'static str> {
         let choices: &[(&str, &[&str])] = &[
             (
@@ -341,26 +318,6 @@ fn preference_target(words: &[&str]) -> Option<&'static str> {
     settings.next().is_none().then_some(setting)
 }
 
-fn preference_arguments(setting: &str, words: &[&str]) -> Option<Value> {
-    let has = |word| words.contains(&word);
-    let value = match setting {
-        "night_light" | "notification_previews" => {
-            match (has("on") || has("enable"), has("off") || has("disable")) {
-                (true, false) => "on",
-                (false, true) => "off",
-                _ => return None,
-            }
-        }
-        "shell_style" => match (has("islands"), has("frame")) {
-            (true, false) => "islands",
-            (false, true) => "frame",
-            _ => return None,
-        },
-        _ => return None,
-    };
-    Some(json!({"setting":setting,"value":value}))
-}
-
 fn setting_target(words: &[&str]) -> Option<(&'static str, bool)> {
     let has = |choices: &[&str]| choices.iter().any(|word| words.contains(word));
     let dark = words.windows(2).any(|pair| {
@@ -404,119 +361,53 @@ fn setting_target(words: &[&str]) -> Option<(&'static str, bool)> {
     (settings.next().is_none() && !(dark && light)).then_some((setting, light))
 }
 
-fn setting_arguments(words: &[&str]) -> Option<Value> {
-    let (setting, light) = setting_target(words)?;
-    let has = |choices: &[&str]| choices.iter().any(|word| words.contains(word));
-    let value = if matches!(setting, "dark_mode" | "dnd") {
-        let on = has(&["on", "enable", "activa", "be"]);
-        let off = has(&["off", "disable", "desactiva", "ki"]);
-        let on = match (on, off) {
-            (true, false) => !light,
-            (false, true) => light,
-            _ => return None,
-        };
-        if on { "on" } else { "off" }
-    } else if setting == "volume" && has(&["mute", "unmute"]) {
-        match (words.contains(&"mute"), words.contains(&"unmute")) {
-            (true, false) => "mute",
-            (false, true) => "unmute",
-            _ => return None,
-        }
-    } else {
-        let numbers = words
-            .iter()
-            .filter(|word| word.bytes().all(|byte| byte.is_ascii_digit()));
-        let mut numbers = numbers.copied();
-        if let Some(number) = numbers.next() {
-            if numbers.next().is_some() || words.contains(&"by") || number.parse::<u8>().ok()? > 100
-            {
-                return None;
-            }
-            return Some(json!({"setting":setting,"value":number}));
-        }
-        let down = has(&[
-            "dim",
-            "dimmer",
-            "lower",
-            "reduce",
-            "decrease",
-            "down",
-            "quieter",
-            "baja",
-            "csökkentsd",
-        ]);
-        let up = has(&[
-            "brighten", "brighter", "raise", "increase", "up", "louder", "sube", "növeld",
-        ]);
-        match (down, up) {
-            (true, false) => "down",
-            (false, true) => "up",
-            _ => return None,
-        }
-    };
-    Some(json!({"setting":setting,"value":value}))
-}
+const PREFERENCES: &[&str] = &[
+    "night_light",
+    "wallpaper",
+    "shell_style",
+    "power_mode",
+    "display_scale",
+    "keyboard_layout",
+    "notification_previews",
+    "default_browser",
+    "default_mail",
+    "default_files",
+];
 
-fn timer_arguments(words: &[&str]) -> Option<Value> {
-    if words
-        .iter()
-        .filter(|word| word.parse::<u32>().is_ok())
-        .count()
-        != 1
-    {
-        return None;
-    }
-    let seconds = words.windows(2).find_map(|pair| {
-        let count = pair[0].parse::<u32>().ok()?;
-        let factor = match pair[1] {
-            "second" | "seconds" | "sec" | "segundo" | "segundos" | "másodperc" => 1,
-            "minute" | "minutes" | "min" | "minuto" | "minutos" | "perc" | "perces" => 60,
-            "hour" | "hours" | "hr" | "hora" | "horas" | "óra" | "órás" => 3600,
-            _ => return None,
-        };
-        count.checked_mul(factor)
-    })?;
-    (1..=86_400)
-        .contains(&seconds)
-        .then(|| json!({"seconds":seconds}))
-}
-
-fn download_arguments(words: &[&str], prompt: &str) -> Option<Value> {
-    let relative = ["today", "hoy", "ma", "yesterday", "ayer", "tegnap"];
-    let mut dates = words
-        .iter()
-        .filter(|word| relative.contains(word))
-        .map(|word| {
-            if matches!(*word, "today" | "hoy" | "ma") {
-                "today"
-            } else {
-                "yesterday"
-            }
-        })
-        .chain(
-            prompt
-                .split(|ch: char| !ch.is_ascii_digit() && ch != '-')
-                .filter(|part| {
-                    let lengths = part.split('-').map(str::len).collect::<Vec<_>>();
-                    lengths == [4, 2, 2]
-                }),
-        );
-    let date = dates.next()?;
-    if dates.any(|other| other != date) {
-        return None;
-    }
-    let formats = [
-        "pdf", "zip", "doc", "docx", "csv", "txt", "png", "jpg", "jpeg", "svg", "webp", "gif",
-        "mp4", "mp3", "wav", "xlsx", "pptx", "epub", "odt",
+pub(crate) fn local_tools() -> Vec<Tool> {
+    let mut tools = vec![
+        Tool::Open,
+        Tool::Timer,
+        Tool::Status,
+        Tool::Downloads,
+        Tool::Setting,
+        Tool::ReadSetting("dark_mode"),
+        Tool::ReadSetting("dnd"),
     ];
-    let mut extensions = formats.into_iter().filter(|format| words.contains(format));
-    if let Some(extension) = extensions.next() {
-        return extensions
-            .next()
-            .is_none()
-            .then(|| json!({"date":date,"extension":extension}));
+    for key in PREFERENCES {
+        tools.extend([Tool::Preference(key), Tool::ReadSetting(key)]);
     }
-    Some(json!({"date":date}))
+    tools
+}
+
+pub(crate) fn local_schemas(tools: &[Tool]) -> Vec<Value> {
+    let mut schemas: Vec<Value> = Vec::new();
+    for &tool in tools {
+        // Several validated settings share one wire name. Advertise that name only once.
+        if let Tool::Preference(key) | Tool::ReadSetting(key) = tool
+            && let Some(schema) = schemas
+                .iter_mut()
+                .find(|s| s["function"]["name"] == tool.name())
+        {
+            schema["function"]["parameters"]["properties"]["setting"]["enum"]
+                .as_array_mut()
+                .expect("setting schema has an enum")
+                .push(json!(key));
+        } else {
+            schemas.push(tool.schema());
+        }
+    }
+    schemas
 }
 
 pub(crate) fn cpu_answer(result: &Value) -> Option<String> {
