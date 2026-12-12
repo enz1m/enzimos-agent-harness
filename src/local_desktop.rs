@@ -406,6 +406,51 @@ pub(crate) fn timer_schema(tool: &mut Value) {
     }
 }
 
+// A bare count or two clock fields are ambiguous. Accept only if the
+// user's single, explicitly unit-labelled duration independently agrees.
+fn confirmed_shorthand(prompt: &str, text: &str) -> Option<u64> {
+    let text = text.trim();
+    let seconds = if let Some((minutes, seconds)) = text.split_once(':') {
+        if minutes.is_empty()
+            || minutes.len() > 2
+            || seconds.len() != 2
+            || !minutes
+                .bytes()
+                .chain(seconds.bytes())
+                .all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let seconds = seconds.parse::<u64>().ok().filter(|s| *s < 60)?;
+        minutes.parse::<u64>().ok()? * 60 + seconds
+    } else {
+        text.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| text.parse::<u64>().ok())??
+    };
+    let requested = literal_timer(prompt).or_else(|| {
+        let lower = prompt
+            .trim()
+            .trim_end_matches(['.', '!', '?'])
+            .to_ascii_lowercase();
+        let start = lower.find(|c: char| c.is_ascii_digit())?;
+        let (prefix, rest) = lower.split_at(start);
+        if !matches!(
+            prefix.split_whitespace().last()?,
+            "a" | "for" | "in" | "timer" | "timer," | "countdown" | "countdown,"
+        ) {
+            return None;
+        }
+        let rest = rest.strip_suffix(" please").unwrap_or(rest);
+        let duration = [" with a timer", " countdown", " timer"]
+            .iter()
+            .find_map(|suffix| rest.strip_suffix(suffix))
+            .unwrap_or(rest);
+        parse_duration(duration)
+    })?;
+    (seconds == requested).then_some(seconds)
+}
+
 pub(crate) fn timer_seconds(prompt: &str, args: &mut Map<String, Value>) -> Option<u64> {
     let literal = literal_timer(prompt);
     let numeric = match args.get("seconds") {
@@ -416,7 +461,7 @@ pub(crate) fn timer_seconds(prompt: &str, args: &mut Map<String, Value>) -> Opti
     // literal request, avoid trusting the model's arithmetic on numeric input.
     let seconds = if let Some(value) = args.remove("duration") {
         let text = value.as_str().filter(|s| s.len() <= 96)?;
-        let parsed = parse_duration(text)?;
+        let parsed = parse_duration(text).or_else(|| confirmed_shorthand(prompt, text))?;
         if literal.is_some_and(|s| s != parsed) || numeric.is_some_and(|s| s != parsed) {
             return None;
         }
@@ -786,6 +831,23 @@ mod tests {
         let schema = &tool["function"]["parameters"];
         assert_eq!(schema["required"], json!(["duration"]));
         assert_eq!(schema["properties"]["duration"]["type"], "string");
+    }
+
+    #[test]
+    fn ambiguous_timer_text_needs_independent_units() {
+        for (request, text, expected) in [
+            ("Set a timer for 12 minutes", "720", Some(720)),
+            ("Please time 1 hour and 30 minutes", "1:30", None),
+            ("Count down 90 seconds", "1:30", Some(90)),
+            ("Timer for 6 minutes please", "06:00", Some(360)),
+            ("Start a timer for half of 6 minutes", "360", None),
+            ("Start a timer for -6 minutes", "360", None),
+            ("Start a timer", "6:00", None),
+            ("Time 2 minutes", "1:60", None),
+            ("Start a 2 minute timer and a 5 minute timer", "120", None),
+        ] {
+            assert_eq!(confirmed_shorthand(request, text), expected);
+        }
     }
 
     #[test]
