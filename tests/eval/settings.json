@@ -1,0 +1,113 @@
+{
+  "search_settings": {
+    "additionalProperties": false,
+    "properties": {
+      "offset": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "query": {
+        "maxLength": 160,
+        "type": "string"
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "type": "object"
+  },
+  "get_setting": {
+    "additionalProperties": false,
+    "properties": {
+      "id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "id"
+    ],
+    "type": "object"
+  },
+  "set_setting": {
+    "additionalProperties": false,
+    "properties": {
+      "id": {
+        "type": "string"
+      },
+      "value": {
+        "type": [
+          "string",
+          "boolean",
+          "number"
+        ]
+      }
+    },
+    "required": [
+      "id",
+      "value"
+    ],
+    "type": "object"
+  },
+  "open_app": {
+    "additionalProperties": false,
+    "properties": {
+      "app": {
+        "type": "string"
+      },
+      "folder": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "app"
+    ],
+    "type": "object"
+  },
+  "start_timer": {
+    "additionalProperties": false,
+    "properties": {
+      "seconds": {
+        "maximum": 86400,
+        "minimum": 1,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "seconds"
+    ],
+    "type": "object"
+  },
+  "device_status": {
+    "additionalProperties": false,
+    "properties": {
+      "metric": {
+        "enum": [
+          "battery",
+          "cpu",
+          "memory",
+          "network"
+        ],
+        "type": "string"
+      }
+    },
+    "required": [
+      "metric"
+    ],
+    "type": "object"
+  },
+  "find_downloads": {
+    "additionalProperties": false,
+    "properties": {
+      "date": {
+        "type": "string"
+      },
+      "extension": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "date"
+    ],
+    "type": "object"
+  }
+}

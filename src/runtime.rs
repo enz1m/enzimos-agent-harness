@@ -3,6 +3,7 @@
 use crate::{
     Result, ToolError, desktop, device, fail,
     local::{Profile, Task},
+    local_desktop,
     mcp::Mcp,
     screenshot::{self, Access},
     tools::{self, Workspace},
@@ -1467,12 +1468,41 @@ pub(crate) async fn run_configured(
         let mut seen = HashSet::new();
         let mut image: Option<Value> = None;
         let mut read_excerpt: Option<String> = None;
+        // A small model gets grounding from the request itself. Each check is
+        // dropped when the user steers the turn.
+        let compact = known_local && model == Profile::VISION_MODEL && attachments.is_empty();
+        let mut general = compact && task == Task::Text && local_desktop::self_contained(prompt);
+        let mut terminal_request =
+            compact && task == Task::Full && local_desktop::terminal_request(prompt);
+        let mut duration = compact
+            .then(|| local_desktop::stated_seconds(prompt))
+            .flatten();
+        let mut next = (compact && verified_desktop && matches!(task, Task::Text | Task::Files))
+            .then(|| local_desktop::files_folder(prompt))
+            .flatten()
+            .map(|arguments| ("open_app", arguments))
+            .filter(|(name, _)| {
+                center_schemas
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == *name)
+            });
+        let mut routed = next.is_some();
+        let mut previous = None;
         let mut used_device = false;
         let mut setting_search_incomplete = false;
         for _ in 0..max_steps {
             let mut messages = {
                 let mut s = session.borrow_mut();
-                if s.take_steers()
+                let steered = s.take_steers();
+                if steered {
+                    general = false;
+                    terminal_request = false;
+                    duration = None;
+                    next = None;
+                    routed = false;
+                    previous = None;
+                }
+                if steered
                     && task != Task::Full
                     && let Some((steer, history)) = s.messages.split_last()
                     && let Some(text) = steer["content"].as_str()
@@ -1492,17 +1522,26 @@ pub(crate) async fn run_configured(
                 _ => None,
             };
             let device_tool = device_request.filter(|_| !used_device);
-            let direct = known_local
-                .then(|| {
-                    messages
-                        .last()
-                        .filter(|message| {
-                            message["role"] == "user" && message.get("attachments").is_none()
-                        })
-                        .and_then(|message| message["content"].as_str())
-                        .and_then(|text| task.direct_tool(text))
-                })
-                .flatten();
+            let direct = next.take().or_else(|| {
+                known_local
+                    .then(|| {
+                        messages
+                            .last()
+                            .filter(|message| {
+                                message["role"] == "user" && message.get("attachments").is_none()
+                            })
+                            .and_then(|message| message["content"].as_str())
+                            .and_then(|text| {
+                                task.direct_tool(text).or_else(|| {
+                                    (compact && task == Task::Files)
+                                        .then(|| local_desktop::named_read(text))
+                                        .flatten()
+                                        .map(|path| ("file_read", json!({"path": path})))
+                                })
+                            })
+                    })
+                    .flatten()
+            });
             let mut answer_read = false;
             if let Some(excerpt) = read_excerpt.take()
                 && messages
@@ -1573,6 +1612,15 @@ pub(crate) async fn run_configured(
             }
             if desktop_generation.is_some() && !answer_read {
                 tools.extend(desktop::schemas());
+            }
+            if terminal_request {
+                system["content"] = json!(format!(
+                    "{}\nThe user's terminal is not available, and no tool here can run commands in it. Say that you cannot run the command, and do not invent its output.",
+                    system["content"].as_str().unwrap_or_default()
+                ));
+            }
+            if direct.is_none() && (routed || general || terminal_request) {
+                tools.clear();
             }
             let active_user = messages.iter().rposition(|m| m["role"] == "user");
             let mut visual_content = None;
@@ -1737,6 +1785,20 @@ pub(crate) async fn run_configured(
                             }
                             used_device = true;
                         }
+                        if name == "start_timer"
+                            && let Some(seconds) = duration
+                        {
+                            arguments.insert("seconds".into(), json!(seconds));
+                        }
+                        if compact && !name.starts_with("computer_") {
+                            let key = (name.to_owned(), arguments.clone());
+                            if previous.as_ref() == Some(&key) {
+                                guidance =
+                                    Some("I stopped because the same tool request was repeated.");
+                                break;
+                            }
+                            previous = Some(key);
+                        }
                         invoke(
                             session,
                             &call_id,
@@ -1805,8 +1867,24 @@ pub(crate) async fn run_configured(
                     match &result {
                         Ok(value) => {
                             if let Some(text) = value["text"].as_str() {
-                                let end = text.floor_char_boundary(Profile::RESULT_BYTES);
-                                read_excerpt = Some(text[..end].to_owned());
+                                let path = function["arguments"]
+                                    .as_str()
+                                    .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                                    .and_then(|a| a["path"].as_str().map(str::to_owned))
+                                    .unwrap_or_default();
+                                if !compact {
+                                    let end = text.floor_char_boundary(Profile::RESULT_BYTES);
+                                    read_excerpt = Some(text[..end].to_owned());
+                                } else if let Some(user) = messages_last_user(session)
+                                    && !local_desktop::needs_more_tools(&user, &path)
+                                {
+                                    read_excerpt = Some(local_desktop::excerpt(
+                                        text,
+                                        &user,
+                                        &path,
+                                        Profile::RESULT_BYTES,
+                                    ));
+                                }
                             }
                         }
                         Err(_) => {
@@ -2422,6 +2500,50 @@ mod transcript_tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn local_repeat_is_closed_without_dispatching_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = desktop_session(dir.path());
+        let complete: Complete = Rc::new(|body, _| {
+            Box::pin(async move {
+                let id = body["messages"].as_array().unwrap().len().to_string();
+                Ok(assistant(
+                    "",
+                    vec![json!({"id":id,"type":"function",
+                "function":{"name":"files_list","arguments":"{}"}})],
+                ))
+            })
+        });
+        run_configured(
+            &chat,
+            "List the workspace.",
+            &complete,
+            None,
+            3,
+            TurnProfile {
+                instructions: None,
+                model: Profile::VISION_MODEL,
+                task: Task::Files,
+                attachments: vec![],
+                replace: None,
+                verified_desktop: false,
+                context_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+        let state = chat.borrow();
+        let replies: Vec<_> = state
+            .messages
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| serde_json::from_str::<Value>(m["content"].as_str().unwrap()).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["ok"], true);
+        assert_eq!(replies[1]["error"], "tool-call-cancelled");
     }
 
     #[tokio::test]
