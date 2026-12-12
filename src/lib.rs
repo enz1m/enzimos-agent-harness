@@ -12,6 +12,7 @@ pub mod http_mcp;
 mod local;
 mod local_actions;
 mod local_desktop;
+mod local_repair;
 pub mod mcp;
 pub mod provider;
 pub mod runtime;

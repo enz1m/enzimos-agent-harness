@@ -2,7 +2,7 @@
 //! Optional hints for on-device completions.
 
 use crate::local::Task;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 // Imperative verbs that ask for an action on the desktop or on the user's data.
 const ACTIONS: &[&str] = &[
@@ -309,13 +309,15 @@ fn terminal_request(prompt: &str) -> bool {
     })
 }
 
-// A duration mentioned in passing may be unrelated to the timer the model chose.
-pub(crate) fn literal_timer(prompt: &str) -> Option<u64> {
+// A repair must be supported by one complete duration in the current request.
+// Keep operators, signs and decimals intact so partial parses cannot turn a
+// calculation, range or correction into an unintended countdown.
+fn literal_timer(prompt: &str) -> Option<u64> {
     let lower = prompt
         .trim()
-        .trim_end_matches(['.', '!', '?'])
+        .trim_end_matches(['.', '!', '?', ','])
         .to_ascii_lowercase();
-    let mut text = lower.trim();
+    let mut text = lower.as_str();
     for prefix in ["can you ", "could you ", "would you "] {
         if let Some(rest) = text.strip_prefix(prefix) {
             text = rest;
@@ -323,24 +325,93 @@ pub(crate) fn literal_timer(prompt: &str) -> Option<u64> {
         }
     }
     text = text.strip_prefix("please ").unwrap_or(text);
-    text = text.strip_suffix(" please").unwrap_or(text);
-    text = text.strip_suffix(" for me").unwrap_or(text);
-    let duration = if let Some(duration) = text
-        .strip_prefix("time ")
-        .or_else(|| text.strip_prefix("count down "))
-    {
-        duration
-    } else {
-        let request = text
-            .strip_prefix("set ")
-            .or_else(|| text.strip_prefix("start "))?;
-        let request = request.strip_prefix("a ").unwrap_or(request);
-        let rest = request
-            .strip_prefix("timer ")
-            .or_else(|| request.strip_prefix("countdown "))?;
-        rest.strip_prefix("for ").unwrap_or(rest)
+    text = text
+        .strip_suffix(" please")
+        .unwrap_or(text)
+        .trim_end_matches(',');
+    // Preserve the full duration, including smaller units, in one strict parse.
+    let mut tokens = text.split_whitespace().peekable();
+    let mut prefix = Vec::new();
+    while let Some(&word) = tokens.peek() {
+        if word.starts_with(|c: char| c.is_ascii_digit()) || word == "one" {
+            break;
+        }
+        if matches!(word, "a" | "an")
+            && tokens
+                .clone()
+                .nth(1)
+                .is_some_and(|s| duration_unit(s).is_some())
+        {
+            break;
+        }
+        prefix.push(word.trim_end_matches(','));
+        tokens.next();
+    }
+    let mut span = String::new();
+    while let Some(&word) = tokens.peek() {
+        let token = word.trim_end_matches(',');
+        if let Some((number, unit)) = token.split_once('-')
+            && !number.is_empty()
+            && number.bytes().all(|b| b.is_ascii_digit())
+            && duration_unit(unit).is_some()
+        {
+            span.push_str(number);
+            span.push(' ');
+            span.push_str(unit);
+        } else if matches!(token, "and" | "a" | "an" | "one")
+            || duration_unit(token).is_some()
+            || token.bytes().all(|b| b.is_ascii_digit() || b == b':')
+        {
+            span.push_str(token);
+        } else {
+            break;
+        }
+        span.push(' ');
+        tokens.next();
+    }
+    let tail = tokens.collect::<Vec<_>>();
+    let prefix = match prefix.as_slice() {
+        ["start" | "set" | "make", rest @ ..]
+        | ["give", "me", rest @ ..]
+        | ["i", "need" | "want", rest @ ..] => rest,
+        words => words,
     };
-    parse_duration(duration)
+    let prefix = prefix.strip_prefix(&["a"]).unwrap_or(prefix);
+    let tail = match (prefix, tail.as_slice()) {
+        (
+            ["time"]
+            | ["count", "down"]
+            | ["timer" | "countdown"]
+            | ["timer" | "countdown", "for" | "of"],
+            rest,
+        ) => rest,
+        ([], ["timer" | "countdown", rest @ ..]) => rest,
+        (["remind", "me", "in"], ["with", "a", "timer"]) => &[][..],
+        (["remind", "me", "with", "a", "timer", "in"], []) => &[][..],
+        _ => return None,
+    };
+    // A purpose may follow a countdown. Reject additional quantities or actions.
+    if !tail.is_empty()
+        && (!matches!(tail, ["for", _, ..])
+            || tail.iter().any(|w| {
+                w.contains(|c: char| c.is_ascii_digit())
+                    || duration_unit(w).is_some()
+                    || matches!(
+                        *w,
+                        "and"
+                            | "or"
+                            | "another"
+                            | "instead"
+                            | "less"
+                            | "more"
+                            | "timer"
+                            | "countdown"
+                    )
+            }))
+    {
+        return None;
+    }
+    parse_duration(&span)
 }
 
 fn parse_duration(text: &str) -> Option<u64> {
@@ -388,89 +459,10 @@ fn parse_duration(text: &str) -> Option<u64> {
     (1..=86400).contains(&total).then_some(total)
 }
 
-// Adapt the model-facing schema only. Approval and the desktop see canonical seconds.
-pub(crate) fn timer_schema(tool: &mut Value) {
-    let f = &mut tool["function"];
-    if matches!(f["name"].as_str(), Some("start_timer" | "desktop_timer")) {
-        // A union with no top-level required fields leads compact templates
-        // to emit {}. Advertise one required field and accept legacy seconds
-        // at the adapter boundary.
-        f["description"] = json!(
-            "Start a countdown. Copy the duration with units or H:MM:SS. For a calculation supply the result with units."
-        );
-        f["parameters"] = json!({
-            "type":"object", "additionalProperties": false,
-            "properties":{"duration":{"type":"string","minLength":1,"maxLength":96}},
-            "required":["duration"]
-        });
-    }
-}
-
-// A bare count or two clock fields are ambiguous. Accept only if the
-// user's single, explicitly unit-labelled duration independently agrees.
-fn confirmed_shorthand(prompt: &str, text: &str) -> Option<u64> {
-    let text = text.trim();
-    let seconds = if let Some((minutes, seconds)) = text.split_once(':') {
-        if minutes.is_empty()
-            || minutes.len() > 2
-            || seconds.len() != 2
-            || !minutes
-                .bytes()
-                .chain(seconds.bytes())
-                .all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        let seconds = seconds.parse::<u64>().ok().filter(|s| *s < 60)?;
-        minutes.parse::<u64>().ok()? * 60 + seconds
-    } else {
-        text.bytes()
-            .all(|b| b.is_ascii_digit())
-            .then(|| text.parse::<u64>().ok())??
-    };
-    let requested = literal_timer(prompt).or_else(|| {
-        let lower = prompt
-            .trim()
-            .trim_end_matches(['.', '!', '?'])
-            .to_ascii_lowercase();
-        let start = lower.find(|c: char| c.is_ascii_digit())?;
-        let (prefix, rest) = lower.split_at(start);
-        if !matches!(
-            prefix.split_whitespace().last()?,
-            "a" | "for" | "in" | "timer" | "timer," | "countdown" | "countdown,"
-        ) {
-            return None;
-        }
-        let rest = rest.strip_suffix(" please").unwrap_or(rest);
-        let duration = [" with a timer", " countdown", " timer"]
-            .iter()
-            .find_map(|suffix| rest.strip_suffix(suffix))
-            .unwrap_or(rest);
-        parse_duration(duration)
-    })?;
-    (seconds == requested).then_some(seconds)
-}
-
-pub(crate) fn timer_seconds(prompt: &str, args: &mut Map<String, Value>) -> Option<u64> {
-    let literal = literal_timer(prompt);
-    let numeric = match args.get("seconds") {
-        Some(n) => Some(n.as_u64().filter(|n| (1..=86400).contains(n))?),
-        None => None,
-    };
-    // A copied text argument and a computed argument must agree. For a single
-    // literal request, avoid trusting the model's arithmetic on numeric input.
-    let seconds = if let Some(value) = args.remove("duration") {
-        let text = value.as_str().filter(|s| s.len() <= 96)?;
-        let parsed = parse_duration(text).or_else(|| confirmed_shorthand(prompt, text))?;
-        if literal.is_some_and(|s| s != parsed) || numeric.is_some_and(|s| s != parsed) {
-            return None;
-        }
-        parsed
-    } else {
-        literal.or(numeric)?
-    };
-    args.insert("seconds".into(), json!(seconds));
-    Some(seconds)
+// Called only after the model selects an advertised timer. The provider may
+// have emitted invalid JSON. Never derive a default from another turn.
+pub(crate) fn timer_arguments(prompt: &str) -> Option<Value> {
+    literal_timer(prompt).map(|seconds| json!({"seconds":seconds}))
 }
 
 fn duration_unit(word: &str) -> Option<u64> {
@@ -478,51 +470,6 @@ fn duration_unit(word: &str) -> Option<u64> {
         "second" | "seconds" | "sec" | "secs" => Some(1),
         "minute" | "minutes" | "min" | "mins" => Some(60),
         "hour" | "hours" | "hr" | "hrs" => Some(3600),
-        _ => None,
-    }
-}
-
-/// The single duration stated in a request, such as "1 hour and 20 minutes".
-fn stated_seconds(prompt: &str) -> Option<u64> {
-    let mut text = String::with_capacity(prompt.len());
-    let mut previous = ' ';
-    for ch in prompt.to_lowercase().chars() {
-        if ch == '-' && previous.is_ascii_digit() {
-            text.push(' ');
-        } else {
-            text.push(ch);
-        }
-        previous = ch;
-    }
-    let tokens = text
-        .split(|c: char| !c.is_alphanumeric() && c != '.')
-        .map(|token| token.trim_end_matches('.'))
-        .filter(|token| !token.is_empty())
-        .collect::<Vec<_>>();
-    let mut spans: Vec<(usize, u64)> = Vec::new();
-    let mut i = 0;
-    while i + 1 < tokens.len() {
-        let count = match tokens[i] {
-            "a" | "an" | "one" => Some(1),
-            number if number.bytes().all(|b| b.is_ascii_digit()) => number.parse::<u64>().ok(),
-            _ => None,
-        };
-        if let (Some(count), Some(factor)) = (count, duration_unit(tokens[i + 1])) {
-            let seconds = count.checked_mul(factor)?;
-            match spans.last_mut() {
-                Some((end, total)) if i == *end || (i == *end + 1 && tokens[*end] == "and") => {
-                    *total = total.checked_add(seconds)?;
-                    *end = i + 2;
-                }
-                _ => spans.push((i + 2, seconds)),
-            }
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    match spans.as_slice() {
-        [(_, seconds)] if (1..=86_400).contains(seconds) => Some(*seconds),
         _ => None,
     }
 }
@@ -639,7 +586,7 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value]) -> String {
     let save_note =
         has(&["note", "notes"]) && has(&["save", "put", "create", "make", "write", "jot"]);
     let timer = has(&["timer", "countdown"])
-        || (has(&["time", "count"]) && stated_seconds(prompt).is_some());
+        || (has(&["time", "count"]) && literal_timer(prompt).is_some());
     let calculated = timer && has(&["start", "set"]) && has(&["that", "result", "many"]);
     if !status
         && !mail
@@ -697,12 +644,10 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value]) -> String {
         let reason = if calculated {
             "use the calculated result as seconds".to_owned()
         } else {
-            literal_timer(prompt)
-                .or_else(|| stated_seconds(prompt))
-                .map_or_else(
-                    || "copy the duration".to_owned(),
-                    |n| format!("duration: {n} seconds"),
-                )
+            literal_timer(prompt).map_or_else(
+                || "convert the requested duration to seconds".to_owned(),
+                |n| format!("countdown, seconds={n}"),
+            )
         };
         offer("start_timer", &reason);
     }
@@ -824,83 +769,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn timer_template_requires_a_text_duration() {
-        let mut tool =
-            json!({"function":{"name":"start_timer","parameters":{"required":["seconds"]}}});
-        timer_schema(&mut tool);
-        let schema = &tool["function"]["parameters"];
-        assert_eq!(schema["required"], json!(["duration"]));
-        assert_eq!(schema["properties"]["duration"]["type"], "string");
-    }
-
-    #[test]
-    fn ambiguous_timer_text_needs_independent_units() {
-        for (request, text, expected) in [
-            ("Set a timer for 12 minutes", "720", Some(720)),
-            ("Please time 1 hour and 30 minutes", "1:30", None),
-            ("Count down 90 seconds", "1:30", Some(90)),
-            ("Timer for 6 minutes please", "06:00", Some(360)),
-            ("Start a timer for half of 6 minutes", "360", None),
-            ("Start a timer for -6 minutes", "360", None),
-            ("Start a timer", "6:00", None),
-            ("Time 2 minutes", "1:60", None),
-            ("Start a 2 minute timer and a 5 minute timer", "120", None),
-        ] {
-            assert_eq!(confirmed_shorthand(request, text), expected);
-        }
-    }
-
-    #[test]
-    fn local_timer_converts_only_after_selection() {
-        for (prompt, mut args, seconds) in [
-            (
-                "Set a timer for 1 hour and 20 minutes.",
-                json!({"seconds":5400}),
-                4800,
-            ),
-            (
-                "Can you time 1 hour and 30 minutes?",
-                json!({"seconds":90}),
-                5400,
-            ),
-            (
-                "Start a timer",
-                json!({"duration":"1 hour 30 minutes"}),
-                5400,
-            ),
-            ("Start a timer", json!({"duration":"80 min"}), 4800),
-            ("Start a timer", json!({"duration":"1:30:00"}), 5400),
-            ("Start a timer", json!({"duration":"24:00:00"}), 86400),
-            (
-                "Start a timer for half of 10 minutes",
-                json!({"seconds":300}),
-                300,
-            ),
-        ] {
-            assert_eq!(
-                timer_seconds(prompt, args.as_object_mut().unwrap()),
-                Some(seconds)
-            );
-            assert_eq!(args, json!({"seconds":seconds}));
-        }
-        for mut args in [
-            json!({"duration":"1:60:00"}),
-            json!({"duration":"0:00:00"}),
-            json!({"duration":"1:30"}),
-            json!({"duration":"24:00:01"}),
-            json!({"duration":"-3 minutes"}),
-            json!({"duration":"2 mins","seconds":5}),
-            json!({"seconds":86401}),
-            json!({"duration":"3 hours later"}),
-        ] {
-            assert_eq!(
-                timer_seconds("Set a timer", args.as_object_mut().unwrap()),
-                None
-            );
-        }
-    }
-
-    #[test]
     fn compound_hints_keep_the_next_step_available() {
         let tools: Vec<_> = [
             "mail_search",
@@ -1008,7 +876,7 @@ mod tests {
             ("Set a timer for an hour", 3600),
             ("Start a timer for 24 hours", 86400),
         ] {
-            assert_eq!(stated_seconds(request), Some(seconds), "{request}");
+            assert_eq!(literal_timer(request), Some(seconds), "{request}");
         }
         for request in [
             "Start a timer for 0 seconds",
@@ -1017,7 +885,7 @@ mod tests {
             "Set a timer for 5 minutes, then another for 10 minutes",
             "What's 6 times 7? Start a timer for that many seconds.",
         ] {
-            assert_eq!(stated_seconds(request), None, "{request}");
+            assert_eq!(literal_timer(request), None, "{request}");
         }
     }
 

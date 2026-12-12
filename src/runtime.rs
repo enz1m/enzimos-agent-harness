@@ -4,7 +4,7 @@ use crate::{
     Result, ToolError, desktop, device, fail,
     local::{Profile, Task},
     local_actions::Evidence,
-    local_desktop,
+    local_desktop, local_repair,
     mcp::Mcp,
     screenshot::{self, Access},
     tools::{self, Workspace},
@@ -127,7 +127,7 @@ const TERMINAL_INSTRUCTIONS: &str = "You can run shell commands with the bash to
 const CORRECTABLE: &[(&str, &str)] = &[
     (
         "timer duration mismatch",
-        "No timer was started. Supply one duration like 80 min or 1:30:00, or seconds from 1 to 86400.",
+        "No timer was started. Supply the requested duration as integer seconds from 1 to 86400.",
     ),
     (
         "workspace-relative path required",
@@ -1287,11 +1287,7 @@ pub(crate) fn static_prefix(model: &str, center: &[Value]) -> Option<Value> {
         {"role":"user","content":""}
     ]});
     if !center.is_empty() {
-        let mut tools = center.to_vec();
-        for tool in &mut tools {
-            local_desktop::timer_schema(tool);
-        }
-        prefix["tools"] = json!(tools);
+        prefix["tools"] = json!(center);
     }
     Profile::sample(&mut prefix);
     let object = prefix.as_object_mut()?;
@@ -1454,6 +1450,7 @@ pub(crate) async fn run_configured(
         let mut used_device = false;
         let mut setting_search_incomplete = false;
         let mut evidence = Evidence::default();
+        let mut setting_call = None;
         let mut correction = None;
         let mut corrected = false;
         for step in 0..max_steps {
@@ -1463,6 +1460,7 @@ pub(crate) async fn run_configured(
                 if steered {
                     previous = None;
                     evidence = Evidence::default();
+                    setting_call = None;
                     correction = None;
                     corrected = false;
                 }
@@ -1523,11 +1521,6 @@ pub(crate) async fn run_configured(
             }
             if desktop_generation.is_some() {
                 tools.extend(desktop::schemas());
-            }
-            if known_local {
-                for tool in &mut tools {
-                    local_desktop::timer_schema(tool);
-                }
             }
             let active_user = messages.iter().rposition(|m| m["role"] == "user");
             // Keep the template's system and tool prefix reusable. Never persist hints in history.
@@ -1691,15 +1684,21 @@ pub(crate) async fn run_configured(
 
             for (call, call_id) in calls.into_iter().zip(ids) {
                 let function = &call["function"];
-                let mut result = match (
-                    function["name"].as_str(),
-                    function["arguments"]
-                        .as_str()
-                        .map(serde_json::from_str::<Value>),
-                ) {
-                    (Some(name), Some(Ok(Value::Object(mut arguments))))
-                        if tools.iter().any(|tool| tool["function"]["name"] == name) =>
-                    {
+                let name = function["name"]
+                    .as_str()
+                    .filter(|name| tools.iter().any(|tool| tool["function"]["name"] == *name));
+                // No tool is selected here. Only repair an advertised model call.
+                // Keep the original in history and pass canonical arguments through
+                // the existing duplicate, policy, approval and dispatch checks.
+                let supplied = function["arguments"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                let repaired = name.filter(|_| known_local).and_then(|name| {
+                    let prompt = messages_last_user(session)?;
+                    local_repair::arguments(name, &prompt, setting_call.as_ref())
+                });
+                let mut result = match (name, repaired.or(supplied)) {
+                    (Some(name), Some(Value::Object(mut arguments))) => {
                         if name == "file_write" && known_local {
                             arguments.entry("expected_sha256").or_insert(Value::Null);
                         }
@@ -1725,14 +1724,17 @@ pub(crate) async fn run_configured(
                             })
                         });
                         let timer = known_local && matches!(name, "start_timer" | "desktop_timer");
-                        let seconds = if timer {
-                            local_desktop::timer_seconds(
-                                &messages_last_user(session).unwrap_or_default(),
-                                &mut arguments,
-                            )
-                        } else {
-                            None
-                        };
+                        let seconds = timer
+                            .then(|| {
+                                arguments
+                                    .get("seconds")?
+                                    .as_u64()
+                                    .filter(|n| (1..=86400).contains(n))
+                            })
+                            .flatten();
+                        if name == "set_setting" || name == "search_settings" {
+                            setting_call = None;
+                        }
                         if known_local && !name.starts_with("computer_") {
                             let key = (name.to_owned(), arguments.clone());
                             if previous.as_ref() == Some(&key)
@@ -1840,8 +1842,27 @@ pub(crate) async fn run_configured(
                     };
                 }
                 let mut content = match result {
-                    Ok(result) if known_local && function["name"] == "search_settings" && tools.iter().any(|t| t["function"]["name"] == "set_setting") =>
-                        json!({"ok":true,"result":result,"hint":"Lookup only. Nothing changed. For a requested change use set_setting with this id and the requested allowed value."}).to_string(),
+                    Ok(result)
+                        if known_local
+                            && function["name"] == "search_settings"
+                            && tools.iter().any(|t| t["function"]["name"] == "set_setting") =>
+                    {
+                        let query = function["arguments"]
+                            .as_str()
+                            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                        if query
+                            .as_ref()
+                            .is_some_and(|q| q.get("offset").is_none_or(|v| v == 0))
+                        {
+                            setting_call = messages_last_user(session)
+                                .and_then(|prompt| local_repair::setting_call(&prompt, &result));
+                        }
+                        let hint = match &setting_call {
+                            Some(args) => format!("Lookup only. One editable match. To apply the requested change use set_setting({args})."),
+                            None => "Lookup only. Nothing changed. For a requested change use set_setting with the matching id and allowed value.".into(),
+                        };
+                        json!({"ok":true,"result":result,"hint":hint}).to_string()
+                    }
                     Ok(result) => json!({"ok": true, "result": result}).to_string(),
                     Err(error) => json!({"ok": false, "error": model_error(&error)}).to_string(),
                 };

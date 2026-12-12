@@ -135,9 +135,12 @@ and every 30 minutes. `command` can use the scratch directory with
   carries the whole `content`. Built-in local models buffer answer text until
   sentence boundaries to check for unconfirmed action claims. A claim without
   a successful action can cause one corrective completion within the existing
-  turn budget. This does not grant tool permissions. Local timer calls accept
-  a duration such as `80 min` or `1:30:00` and use seconds for approval,
-  dispatch and confirmation.
+  turn budget. This does not grant tool permissions. Local timers use integer
+  `seconds`. After a model selects a tool, a single explicit duration or
+  app launch can repair its arguments. A unique editable setting with a
+  confirmed target value can provide a suggested call in the lookup result
+  and repair a subsequent setting change. Approval and dispatch receive the
+  same repaired arguments. A successful timer result includes its seconds.
 - `turn.revise`: session_id, expected_revision, optional prompt, and the same
   approval and screenshot settings as `turn.start`. Use the sequence of the
   successful `turn.completed` event or the export's `last_turn_revision`.

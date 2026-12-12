@@ -20,6 +20,7 @@ parser.add_argument(
         "extra",
         "paraphrase",
         "duration",
+        "everyday",
     ],
     default="dev",
 )
