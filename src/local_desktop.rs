@@ -2,7 +2,7 @@
 //! Optional hints for on-device completions.
 
 use crate::local::Task;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 // Imperative verbs that ask for an action on the desktop or on the user's data.
 const ACTIONS: &[&str] = &[
@@ -315,28 +315,65 @@ pub(crate) fn literal_timer(prompt: &str) -> Option<u64> {
         .trim()
         .trim_end_matches(['.', '!', '?'])
         .to_ascii_lowercase();
-    let mut parts = lower.split_whitespace().peekable();
-    if matches!(parts.peek(), Some(&("can" | "could" | "would"))) {
-        parts.next();
-        if parts.next()? != "you" {
-            return None;
+    let mut text = lower.trim();
+    for prefix in ["can you ", "could you ", "would you "] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest;
+            break;
         }
     }
-    parts.next_if_eq(&"please");
-    if !matches!(parts.next()?, "set" | "start") {
-        return None;
+    text = text.strip_prefix("please ").unwrap_or(text);
+    text = text.strip_suffix(" please").unwrap_or(text);
+    text = text.strip_suffix(" for me").unwrap_or(text);
+    let duration = if let Some(duration) = text
+        .strip_prefix("time ")
+        .or_else(|| text.strip_prefix("count down "))
+    {
+        duration
+    } else {
+        let request = text
+            .strip_prefix("set ")
+            .or_else(|| text.strip_prefix("start "))?;
+        let request = request.strip_prefix("a ").unwrap_or(request);
+        let rest = request
+            .strip_prefix("timer ")
+            .or_else(|| request.strip_prefix("countdown "))?;
+        rest.strip_prefix("for ").unwrap_or(rest)
+    };
+    parse_duration(duration)
+}
+
+fn parse_duration(text: &str) -> Option<u64> {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.contains(':') {
+        let mut fields = lower.split(':');
+        let (h, m, s) = (fields.next()?, fields.next()?, fields.next()?);
+        if fields.next().is_some()
+            || !(1..=2).contains(&h.len())
+            || m.len() != 2
+            || s.len() != 2
+            || ![h, m, s]
+                .iter()
+                .all(|field| field.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
+        let (h, m, s) = (
+            h.parse::<u64>().ok()?,
+            m.parse::<u64>().ok()?,
+            s.parse::<u64>().ok()?,
+        );
+        let total = h * 3600 + m * 60 + s;
+        return (m < 60 && s < 60 && (1..=86400).contains(&total)).then_some(total);
     }
-    parts.next_if_eq(&"a");
-    if !matches!(parts.next()?, "timer" | "countdown") {
-        return None;
-    }
-    parts.next_if_eq(&"for");
+    let mut parts = lower.split_whitespace().peekable();
     let mut previous = u64::MAX;
     let mut total = 0u64;
     while let Some(number) = parts.next() {
         let count = match number {
             "a" | "an" | "one" => 1,
-            _ => number.parse::<u64>().ok()?,
+            _ if number.bytes().all(|b| b.is_ascii_digit()) => number.parse::<u64>().ok()?,
+            _ => return None,
         };
         let factor = duration_unit(parts.next()?)?;
         if factor >= previous {
@@ -349,6 +386,42 @@ pub(crate) fn literal_timer(prompt: &str) -> Option<u64> {
         }
     }
     (1..=86400).contains(&total).then_some(total)
+}
+
+// Adapt the model-facing schema only. Approval and the desktop see canonical seconds.
+pub(crate) fn timer_schema(tool: &mut Value) {
+    let f = &mut tool["function"];
+    if matches!(f["name"].as_str(), Some("start_timer" | "desktop_timer")) {
+        f["description"] = json!(
+            "Start a countdown. Copy duration verbatim (1 hour 30 minutes, 80 min, 1:30:00) or give seconds."
+        );
+        let schema = &mut f["parameters"];
+        schema["properties"]["duration"] = json!({"type":"string","minLength":1,"maxLength":96});
+        schema["required"] = json!([]);
+        schema["anyOf"] = json!([{"required":["duration"]},{"required":["seconds"]}]);
+    }
+}
+
+pub(crate) fn timer_seconds(prompt: &str, args: &mut Map<String, Value>) -> Option<u64> {
+    let literal = literal_timer(prompt);
+    let numeric = match args.get("seconds") {
+        Some(n) => Some(n.as_u64().filter(|n| (1..=86400).contains(n))?),
+        None => None,
+    };
+    // A copied text argument and a computed argument must agree. For a single
+    // literal request, avoid trusting the model's arithmetic on numeric input.
+    let seconds = if let Some(value) = args.remove("duration") {
+        let text = value.as_str().filter(|s| s.len() <= 96)?;
+        let parsed = parse_duration(text)?;
+        if literal.is_some_and(|s| s != parsed) || numeric.is_some_and(|s| s != parsed) {
+            return None;
+        }
+        parsed
+    } else {
+        literal.or(numeric)?
+    };
+    args.insert("seconds".into(), json!(seconds));
+    Some(seconds)
 }
 
 fn duration_unit(word: &str) -> Option<u64> {
@@ -459,13 +532,17 @@ fn named_read(prompt: &str) -> Option<&str> {
     {
         return None;
     }
+    paths(prompt).next()
+}
+
+fn paths(prompt: &str) -> impl Iterator<Item = &str> {
     prompt
         .split_whitespace()
         .map(|word| {
             word.trim_start_matches(['"', '\'', '`', '(', '“', '‘'])
                 .trim_end_matches(['"', '\'', '`', ')', ',', '.', '?', '!', ':', ';', '”', '’'])
         })
-        .find(|word| names_path(word))
+        .filter(|word| names_path(word))
         .filter(|path| {
             !path.contains("://")
                 && !path.contains('@')
@@ -493,10 +570,36 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value]) -> String {
     if terminal_request(prompt) {
         return "Suggested local actions (optional): Reply in plain text. The user's terminal is unavailable. The sandbox is a different environment.".into();
     }
-    if self_contained(prompt)
-        || (explanation
-            && named_read(prompt).is_none()
-            && !has(&["my", "our", "today", "tomorrow", "yesterday"]))
+    let setting = has(&[
+        "brightness",
+        "volume",
+        "theme",
+        "mode",
+        "size",
+        "light",
+        "disturb",
+        "notifications",
+    ]);
+    let status = setting
+        && has(&["enabled", "disabled", "set", "on", "off"])
+        && matches!(first, Some("is" | "are" | "what" | "what's"));
+    let mail = has(&["email", "mail", "message"])
+        && !has(&["launch", "open"])
+        && (has(&["find", "search", "read", "my", "look", "from", "says"])
+            || has(&["code", "invoice"]));
+    let save_note =
+        has(&["note", "notes"]) && has(&["save", "put", "create", "make", "write", "jot"]);
+    let timer = has(&["timer", "countdown"])
+        || (has(&["time", "count"]) && stated_seconds(prompt).is_some());
+    let calculated = timer && has(&["start", "set"]) && has(&["that", "result", "many"]);
+    if !status
+        && !mail
+        && !save_note
+        && !calculated
+        && (self_contained(prompt)
+            || (explanation
+                && named_read(prompt).is_none()
+                && !has(&["my", "our", "today", "tomorrow", "yesterday"])))
     {
         return "Suggested local actions (optional): None needed for a general question. Answer in plain text from your knowledge without calling tools unless the user needs a live result.".into();
     }
@@ -507,51 +610,102 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value]) -> String {
         }
     };
     let folder = files_folder(prompt);
-    if let Some(folder) = folder {
-        offer("open_app", &format!("Files folder {folder:?}"));
-    } else if has(&["open", "launch"]) {
-        offer("open_app", "launch an app");
+    let read = named_read(prompt).is_some()
+        || (has(&["read", "compare", "check", "look"]) && paths(prompt).next().is_some());
+    if task == Task::Rename || (has(&["change"]) && has(&["name"]) && paths(prompt).count() == 2) {
+        offer("file_rename", "rename in workspace");
+    } else if read {
+        for path in paths(prompt).filter(|p| p.len() <= 160).take(3) {
+            offer("file_read", &format!("read relative path {path:?}"));
+        }
+    } else if task == Task::Files && folder.is_none() {
+        offer("files_list", "workspace contents");
     }
-    if has(&["timer", "countdown"]) {
-        let reason = stated_seconds(prompt).map_or_else(
-            || "countdown".to_owned(),
-            |n| format!("countdown, seconds={n}"),
+    if mail {
+        offer("mail_search", "find the message by sender or subject");
+        if has(&[
+            "read",
+            "says",
+            "code",
+            "explain",
+            "amount",
+            "tell",
+            "translate",
+        ]) {
+            offer("mail_read", "read the returned message id before answering");
+        }
+    }
+    if save_note {
+        offer(
+            "notes_create",
+            "save just the requested text or translation",
         );
+    }
+    if has(&["calendar", "scheduled"]) && !has(&["launch", "open", "bring", "add", "create"]) {
+        offer("calendar_list", "use today or tomorrow for day");
+    }
+    if timer {
+        let reason = if calculated {
+            "use the calculated result as seconds".to_owned()
+        } else {
+            literal_timer(prompt)
+                .or_else(|| stated_seconds(prompt))
+                .map_or_else(
+                    || "copy the duration".to_owned(),
+                    |n| format!("countdown, seconds={n}"),
+                )
+        };
         offer("start_timer", &reason);
     }
-    if has(&[
-        "battery", "cpu", "memory", "ram", "wifi", "wi-fi", "network",
-    ]) {
-        offer("device_status", "live reading");
+    for word in &tokens {
+        let metric = match word.as_str() {
+            "battery" => "battery",
+            "cpu" => "cpu",
+            "memory" | "ram" => "memory",
+            "wifi" | "wi-fi" | "network" => "network",
+            _ => continue,
+        };
+        offer("device_status", &format!("live {metric} reading"));
+    }
+    if let Some(folder) = folder {
+        offer("open_app", &format!("app=Files, folder={folder}"));
+    } else if has(&["launch", "bring", "open"]) && (!read || has(&["launch", "app"])) {
+        offer("open_app", "launch an app");
     }
     if folder.is_none() && has(&["downloaded", "downloads"]) {
         offer("find_downloads", "download history");
     }
-    if has(&[
-        "settings",
-        "brightness",
-        "volume",
-        "theme",
-        "mode",
-        "notifications",
-        "light",
-        "disturb",
-    ]) {
-        offer("search_settings", "preference lookup");
+    if setting || has(&["settings"]) {
+        let query = if has(&["volume"]) {
+            "volume"
+        } else if has(&["brightness"]) {
+            "brightness"
+        } else if has(&["disturb"]) {
+            "do not disturb"
+        } else if has(&["size"]) && has(&["text"]) {
+            "text size"
+        } else if has(&["night"]) && has(&["light"]) {
+            "night light"
+        } else if has(&["theme", "mode"]) {
+            "theme"
+        } else {
+            "short preference name"
+        };
+        offer("search_settings", &format!("query={query}"));
+        if !status
+            && has(&[
+                "set", "turn", "switch", "change", "make", "bump", "dim", "want", "silence",
+                "back", "lower", "raise", "enable", "disable", "put", "to",
+            ])
+        {
+            offer(
+                "set_setting",
+                "apply the requested value to the returned id",
+            );
+        }
     }
     match task {
         Task::Screen => offer("screenshot", "screen capture"),
-        Task::Rename => offer("file_rename", "rename in workspace"),
-        Task::Files if folder.is_none() => {
-            if let Some(path) = named_read(prompt).filter(|path| path.len() <= 160) {
-                offer(
-                    "file_read",
-                    &format!("named file, relative path {path:?} without a workspace prefix"),
-                );
-            } else {
-                offer("files_list", "workspace contents");
-            }
-        }
         Task::Write => offer("file_write", "workspace edit"),
         Task::Device(tool) => offer(tool.name(), "desktop request"),
         _ => {}
@@ -559,7 +713,10 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value]) -> String {
     if hints.is_empty() {
         String::new()
     } else {
-        format!("Suggested local actions (optional): {}", hints.join(", "))
+        format!(
+            "Suggested local actions (optional): {}",
+            hints.join(" then ")
+        )
     }
 }
 
@@ -616,6 +773,84 @@ pub(crate) fn excerpt(text: &str, question: &str, path: &str, limit: usize) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_timer_converts_only_after_selection() {
+        for (prompt, mut args, seconds) in [
+            (
+                "Set a timer for 1 hour and 20 minutes.",
+                json!({"seconds":5400}),
+                4800,
+            ),
+            (
+                "Can you time 1 hour and 30 minutes?",
+                json!({"seconds":90}),
+                5400,
+            ),
+            (
+                "Start a timer",
+                json!({"duration":"1 hour 30 minutes"}),
+                5400,
+            ),
+            ("Start a timer", json!({"duration":"80 min"}), 4800),
+            ("Start a timer", json!({"duration":"1:30:00"}), 5400),
+            ("Start a timer", json!({"duration":"24:00:00"}), 86400),
+            (
+                "Start a timer for half of 10 minutes",
+                json!({"seconds":300}),
+                300,
+            ),
+        ] {
+            assert_eq!(
+                timer_seconds(prompt, args.as_object_mut().unwrap()),
+                Some(seconds)
+            );
+            assert_eq!(args, json!({"seconds":seconds}));
+        }
+        for mut args in [
+            json!({"duration":"1:60:00"}),
+            json!({"duration":"0:00:00"}),
+            json!({"duration":"1:30"}),
+            json!({"duration":"24:00:01"}),
+            json!({"duration":"-3 minutes"}),
+            json!({"duration":"2 mins","seconds":5}),
+            json!({"seconds":86401}),
+            json!({"duration":"3 hours later"}),
+        ] {
+            assert_eq!(
+                timer_seconds("Set a timer", args.as_object_mut().unwrap()),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn compound_hints_keep_the_next_step_available() {
+        let tools: Vec<_> = [
+            "mail_search",
+            "mail_read",
+            "notes_create",
+            "file_read",
+            "open_app",
+        ]
+        .iter()
+        .map(|name| json!({"function":{"name":name}}))
+        .collect();
+        let hints = suggestions(
+            "Read the email from Dana and save a note",
+            Task::Text,
+            &tools,
+        );
+        assert!(hints.find("mail_search").unwrap() < hints.find("mail_read").unwrap());
+        assert!(hints.find("mail_read").unwrap() < hints.find("notes_create").unwrap());
+        let hints = suggestions(
+            "Read first.txt and second.txt then launch the app",
+            Task::Files,
+            &tools,
+        );
+        assert!(hints.find("first.txt").unwrap() < hints.find("second.txt").unwrap());
+        assert!(hints.find("second.txt").unwrap() < hints.find("open_app").unwrap());
+    }
 
     #[test]
     fn general_questions_suggest_direct_answers() {

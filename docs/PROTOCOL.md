@@ -132,7 +132,12 @@ and every 30 minutes. `command` can use the scratch directory with
   local context, output, or tool-loop limit, or a malformed or empty completion.
   Replies are streamed: `reasoning.delta` and `message.delta` carry `text` as it
   arrives, `reasoning.completed` carries `duration_ms`, and `message.completed`
-  carries the whole `content`.
+  carries the whole `content`. Built-in local models buffer answer text until
+  sentence boundaries to check for unconfirmed action claims. A claim without
+  a successful action can cause one corrective completion within the existing
+  turn budget. This does not grant tool permissions. Local timer calls accept
+  a duration such as `80 min` or `1:30:00` and use seconds for approval,
+  dispatch and confirmation.
 - `turn.revise`: session_id, expected_revision, optional prompt, and the same
   approval and screenshot settings as `turn.start`. Use the sequence of the
   successful `turn.completed` event or the export's `last_turn_revision`.

@@ -3,6 +3,7 @@
 use crate::{
     Result, ToolError, desktop, device, fail,
     local::{Profile, Task},
+    local_actions::Evidence,
     local_desktop,
     mcp::Mcp,
     screenshot::{self, Access},
@@ -126,7 +127,7 @@ const TERMINAL_INSTRUCTIONS: &str = "You can run shell commands with the bash to
 const CORRECTABLE: &[(&str, &str)] = &[
     (
         "timer duration mismatch",
-        "No timer was started. Check the duration in seconds against the user's request.",
+        "No timer was started. Supply one duration like 80 min or 1:30:00, or seconds from 1 to 86400.",
     ),
     (
         "workspace-relative path required",
@@ -1286,7 +1287,11 @@ pub(crate) fn static_prefix(model: &str, center: &[Value]) -> Option<Value> {
         {"role":"user","content":""}
     ]});
     if !center.is_empty() {
-        prefix["tools"] = json!(center);
+        let mut tools = center.to_vec();
+        for tool in &mut tools {
+            local_desktop::timer_schema(tool);
+        }
+        prefix["tools"] = json!(tools);
     }
     Profile::sample(&mut prefix);
     let object = prefix.as_object_mut()?;
@@ -1448,12 +1453,18 @@ pub(crate) async fn run_configured(
         let mut previous = None;
         let mut used_device = false;
         let mut setting_search_incomplete = false;
-        for _ in 0..max_steps {
+        let mut evidence = Evidence::default();
+        let mut correction = None;
+        let mut corrected = false;
+        for step in 0..max_steps {
             let mut messages = {
                 let mut s = session.borrow_mut();
                 let steered = s.take_steers();
                 if steered {
                     previous = None;
+                    evidence = Evidence::default();
+                    correction = None;
+                    corrected = false;
                 }
                 if steered
                     && (known_local || task != Task::Full)
@@ -1513,6 +1524,11 @@ pub(crate) async fn run_configured(
             if desktop_generation.is_some() {
                 tools.extend(desktop::schemas());
             }
+            if known_local {
+                for tool in &mut tools {
+                    local_desktop::timer_schema(tool);
+                }
+            }
             let active_user = messages.iter().rposition(|m| m["role"] == "user");
             // Keep the template's system and tool prefix reusable. Never persist hints in history.
             if known_local
@@ -1523,6 +1539,13 @@ pub(crate) async fn run_configured(
                 if !hints.is_empty() {
                     messages[i]["content"] = json!(format!("{hints}\n\nUser request: {user}"));
                 }
+            }
+            if let Some(action) = correction.take() {
+                // A transient instruction, never a fabricated user or tool message.
+                system["content"] = json!(format!(
+                    "{}\nYou did not {action}. If requested, call the tool or say you did not perform the action. Do not claim success without a successful tool result.",
+                    system["content"].as_str().unwrap_or_default()
+                ));
             }
             let mut visual_content = None;
             for (index, message) in messages.iter_mut().enumerate() {
@@ -1569,6 +1592,7 @@ pub(crate) async fn run_configured(
             };
             let delta: Delta = {
                 let (session, thinking) = (session.clone(), thinking.clone());
+                let draft = known_local.then(|| (evidence.clone(), RefCell::new(String::new())));
                 Rc::new(move |kind: &str, text: &str| {
                     let mut s = session.borrow_mut();
                     if kind == "reasoning" {
@@ -1578,7 +1602,20 @@ pub(crate) async fn run_configured(
                         s.emit("reasoning.delta", json!({"text": text}));
                     } else {
                         close_thinking(&mut s, &thinking);
-                        s.emit("message.delta", json!({"text": text}));
+                        // Check whole local sentences before streaming action claims.
+                        // message.completed supplies the final unfinished sentence.
+                        if let Some((proof, pending)) = &draft {
+                            let mut pending = pending.borrow_mut();
+                            pending.push_str(text);
+                            if let Some(end) = pending.rfind(['.', '!', '?', '\n'])
+                                && proof.unconfirmed(&pending[..=end]).is_none()
+                            {
+                                let accepted: String = pending.drain(..=end).collect();
+                                s.emit("message.delta", json!({"text":accepted}));
+                            }
+                        } else {
+                            s.emit("message.delta", json!({"text": text}));
+                        }
                     }
                 })
             };
@@ -1605,6 +1642,21 @@ pub(crate) async fn run_configured(
                 Some(Value::Array(c)) if c.len() <= 8 => c.clone(),
                 _ => return fail("provider tool batch exceeds limit"),
             };
+            if known_local
+                && calls.is_empty()
+                && session.borrow().steers.is_empty()
+                && let Some(action) = message["content"]
+                    .as_str()
+                    .and_then(|text| evidence.unconfirmed(text))
+            {
+                if !corrected && step + 1 < max_steps {
+                    corrected = true;
+                    correction = Some(action);
+                    continue;
+                }
+                message["content"] =
+                    json!(format!("I couldn't confirm that I was able to {action}."));
+            }
             // Validate every call ID before recording the batch so each call can receive a result.
             let mut ids = Vec::new();
             for call in &calls {
@@ -1672,39 +1724,51 @@ pub(crate) async fn run_configured(
                                     )
                             })
                         });
-                        let duration = (known_local
-                            && matches!(name, "start_timer" | "desktop_timer"))
-                        .then(|| {
-                            messages_last_user(session)
-                                .and_then(|u| local_desktop::literal_timer(&u))
-                        })
-                        .flatten();
-                        if let Some(seconds) = duration {
-                            arguments.entry("seconds").or_insert(json!(seconds));
-                        }
+                        let timer = known_local && matches!(name, "start_timer" | "desktop_timer");
+                        let seconds = if timer {
+                            local_desktop::timer_seconds(
+                                &messages_last_user(session).unwrap_or_default(),
+                                &mut arguments,
+                            )
+                        } else {
+                            None
+                        };
                         if known_local && !name.starts_with("computer_") {
                             let key = (name.to_owned(), arguments.clone());
-                            if previous.as_ref() == Some(&key) {
+                            if previous.as_ref() == Some(&key)
+                                || (name == "search_settings"
+                                    && evidence.repeated_search(&arguments))
+                            {
                                 guidance =
                                     Some("I stopped because the same tool request was repeated.");
                                 break;
                             }
                             previous = Some(key);
                         }
-                        if duration.is_some_and(|s| arguments["seconds"].as_u64() != Some(s)) {
+                        if timer && seconds.is_none() {
                             fail("timer duration mismatch")
                         } else {
-                            invoke(
+                            let mut outcome = invoke(
                                 session,
                                 &call_id,
                                 name,
-                                Value::Object(arguments),
+                                Value::Object(arguments.clone()),
                                 mcp,
                                 &mut image,
                                 model,
                                 (generation, device_tool),
                             )
-                            .await
+                            .await;
+                            if known_local && let Ok(value) = &mut outcome {
+                                evidence.record(name, &arguments, value);
+                                if let Some(seconds) = seconds {
+                                    if !value.is_object() {
+                                        *value = json!({"result":value});
+                                    }
+                                    value["seconds"] = json!(seconds);
+                                }
+                            }
+                            outcome
                         }
                     }
                     _ => {
@@ -1776,6 +1840,8 @@ pub(crate) async fn run_configured(
                     };
                 }
                 let mut content = match result {
+                    Ok(result) if known_local && function["name"] == "search_settings" && tools.iter().any(|t| t["function"]["name"] == "set_setting") =>
+                        json!({"ok":true,"result":result,"hint":"Lookup only. Nothing changed. For a requested change use set_setting with this id and the requested allowed value."}).to_string(),
                     Ok(result) => json!({"ok": true, "result": result}).to_string(),
                     Err(error) => json!({"ok": false, "error": model_error(&error)}).to_string(),
                 };
@@ -2433,6 +2499,57 @@ mod transcript_tests {
             .collect::<Vec<_>>();
         assert_eq!(ids, ["clock"]);
         assert!(dir.path().join("draft.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn unsupported_local_claim_gets_one_retry_without_persisting_the_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = desktop_session(dir.path());
+        let attempts = Rc::new(std::cell::Cell::new(0));
+        let counter = attempts.clone();
+        let complete: Complete = Rc::new(move |body, delta| {
+            let n = counter.get();
+            counter.set(n + 1);
+            Box::pin(async move {
+                assert_eq!(
+                    body["messages"][0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("You did not start a timer"),
+                    n == 1
+                );
+                assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+                delta("content", "Timer started.");
+                Ok(assistant("Timer started.", vec![]))
+            })
+        });
+        run_configured(
+            &chat,
+            "Start a timer.",
+            &complete,
+            None,
+            4,
+            TurnProfile {
+                instructions: None,
+                model: Profile::VISION_MODEL,
+                task: Task::Text,
+                attachments: vec![],
+                replace: None,
+                verified_desktop: false,
+                context_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts.get(), 2);
+        let state = chat.borrow();
+        assert_eq!(state.messages.len(), 2);
+        assert!(
+            state.messages[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("couldn't confirm")
+        );
     }
 
     #[tokio::test]

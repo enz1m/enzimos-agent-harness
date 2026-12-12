@@ -10,6 +10,7 @@ mod device;
 mod extensions;
 pub mod http_mcp;
 mod local;
+mod local_actions;
 mod local_desktop;
 pub mod mcp;
 pub mod provider;

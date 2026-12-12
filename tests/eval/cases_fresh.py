@@ -53,7 +53,10 @@ for prompt, seconds in [
     ("Can you time 1 hour and 30 minutes?", 5400),
     ("Set a timer for 2 minutes and 30 seconds.", 150),
 ]:
-    case("f-timer", prompt, "timer|countdown|started|set",
+    answer = "timer|countdown|started|set"
+    if seconds == 45:
+        answer += r"|^45 seconds are counting down[.!]?$"
+    case("f-timer", prompt, answer,
          call("start_timer", {"seconds": seconds, "started": True}, seconds=seconds))
 case("f-launch", "Bring up the Calendar app.", "calendar",
      call("open_app", {"opened": "Calendar"}, app="Calendar"))

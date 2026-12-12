@@ -28,7 +28,9 @@ parser.add_argument(
 parser.add_argument("--paired", help="compare another cloud driver in lockstep")
 parser.add_argument("--only", type=int, nargs="+")
 parser.add_argument(
-    "--split", choices=["dev", "holdout", "fresh", "probes", "questions", "messy", "extra"], default="dev"
+    "--split",
+    choices=["dev", "holdout", "fresh", "probes", "questions", "messy", "extra", "paraphrase"],
+    default="dev",
 )
 args = parser.parse_args()
 split = importlib.import_module("cases" if args.split == "dev" else "cases_" + args.split)
