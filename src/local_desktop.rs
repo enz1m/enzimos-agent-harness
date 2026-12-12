@@ -392,13 +392,17 @@ fn parse_duration(text: &str) -> Option<u64> {
 pub(crate) fn timer_schema(tool: &mut Value) {
     let f = &mut tool["function"];
     if matches!(f["name"].as_str(), Some("start_timer" | "desktop_timer")) {
+        // A union with no top-level required fields leads compact templates
+        // to emit {}. Advertise one required field and accept legacy seconds
+        // at the adapter boundary.
         f["description"] = json!(
-            "Start a countdown. Copy duration verbatim (1 hour 30 minutes, 80 min, 1:30:00) or give seconds."
+            "Start a countdown. Copy the duration with units or H:MM:SS. For a calculation supply the result with units."
         );
-        let schema = &mut f["parameters"];
-        schema["properties"]["duration"] = json!({"type":"string","minLength":1,"maxLength":96});
-        schema["required"] = json!([]);
-        schema["anyOf"] = json!([{"required":["duration"]},{"required":["seconds"]}]);
+        f["parameters"] = json!({
+            "type":"object", "additionalProperties": false,
+            "properties":{"duration":{"type":"string","minLength":1,"maxLength":96}},
+            "required":["duration"]
+        });
     }
 }
 
@@ -652,7 +656,7 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value]) -> String {
                 .or_else(|| stated_seconds(prompt))
                 .map_or_else(
                     || "copy the duration".to_owned(),
-                    |n| format!("countdown, seconds={n}"),
+                    |n| format!("duration: {n} seconds"),
                 )
         };
         offer("start_timer", &reason);
@@ -773,6 +777,16 @@ pub(crate) fn excerpt(text: &str, question: &str, path: &str, limit: usize) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timer_template_requires_a_text_duration() {
+        let mut tool =
+            json!({"function":{"name":"start_timer","parameters":{"required":["seconds"]}}});
+        timer_schema(&mut tool);
+        let schema = &tool["function"]["parameters"];
+        assert_eq!(schema["required"], json!(["duration"]));
+        assert_eq!(schema["properties"]["duration"]["type"], "string");
+    }
 
     #[test]
     fn local_timer_converts_only_after_selection() {

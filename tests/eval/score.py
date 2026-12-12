@@ -10,7 +10,17 @@ parser = argparse.ArgumentParser()
 parser.add_argument("runs", nargs="+")
 parser.add_argument(
     "--split",
-    choices=["dev", "holdout", "fresh", "probes", "questions", "messy", "extra", "paraphrase"],
+    choices=[
+        "dev",
+        "holdout",
+        "fresh",
+        "probes",
+        "questions",
+        "messy",
+        "extra",
+        "paraphrase",
+        "duration",
+    ],
     default="dev",
 )
 
