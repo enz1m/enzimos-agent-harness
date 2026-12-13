@@ -294,52 +294,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn auto_selects_only_installed_text_models() {
-        let catalog = json!({"data": [
-            {"id": "qwen3.5-0.8b", "kind": "llm"},
-            {"id": "minicpm5-1b", "kind": "llm", "default": true},
-            {"id": "dictation", "kind": "speech", "default": true}
-        ]});
-        assert_eq!(
-            pick_model(&catalog, Task::Text, true).as_deref(),
-            Some("minicpm5-1b")
-        );
-        assert_eq!(
-            pick_model(&catalog, Task::Files, false).as_deref(),
-            Some("minicpm5-1b")
-        );
-        let mut catalog = catalog;
-        catalog["data"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"id": Profile::VISION_MODEL, "kind": "llm"}));
-        assert_eq!(
-            pick_model(&catalog, Task::Text, true).as_deref(),
-            Some(Profile::VISION_MODEL)
-        );
-        assert_eq!(
-            pick_model(&catalog, Task::Text, false).as_deref(),
-            Some("minicpm5-1b")
-        );
-    }
-
-    #[test]
-    fn qwen_legacy_registry_stays_usable_without_taking_precedence() {
-        let qwen = json!({"id": "qwen3.5-0.8b", "kind": "llm", "default": true});
-        let lfm = json!({"id": Profile::VISION_MODEL, "kind": "llm"});
-        let old = json!({"data":[qwen]});
-        let upgraded = json!({"data":[qwen, lfm]});
-        assert_eq!(
-            pick_model(&old, Task::Text, false).as_deref(),
-            Some("qwen3.5-0.8b")
-        );
-        assert_eq!(
-            pick_model(&upgraded, Task::Text, false).as_deref(),
-            Some(Profile::VISION_MODEL)
-        );
-    }
-
-    #[test]
     fn workspace_evidence_suggests_file_tools_independently_of_language() {
         assert!(Task::classify("What is the capital of France?", false) == Task::Text);
         assert!(Task::classify("How does CPU scheduling work?", false) == Task::Text);

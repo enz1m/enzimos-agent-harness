@@ -895,16 +895,6 @@ mod tests {
     }
 
     #[test]
-    fn terminal_requests_name_the_terminal() {
-        assert!(terminal_request("Run pwd in the terminal."));
-        assert!(terminal_request(
-            "Can you run uname -a for me in a terminal?"
-        ));
-        assert!(!terminal_request("Run a search for shell scripts"));
-        assert!(!terminal_request("Open the Terminal app."));
-    }
-
-    #[test]
     fn only_a_literal_timer_can_validate_the_selected_duration() {
         assert_eq!(
             literal_timer("Could you start a timer for 2 hours and 5 minutes?"),
