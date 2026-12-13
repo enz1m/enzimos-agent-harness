@@ -305,6 +305,16 @@ impl Mcp {
         self.center_routes.borrow().contains_key(alias)
     }
 
+    /// Only the system route authorizes this exact app launch. Folder opens,
+    /// custom aliases and the legacy desktop tools keep their inline review.
+    pub(crate) fn system_app_launch(&self, alias: &str, arguments: &Value) -> bool {
+        self.center_routes.borrow().get(alias) == Some(&(SETTINGS_APP, "desktop.open"))
+            && arguments.as_object().is_some_and(|args| args.len() == 1)
+            && arguments["app"]
+                .as_str()
+                .is_some_and(|app| !app.trim().is_empty())
+    }
+
     pub(crate) async fn start_center(&self, browser: bool) -> Result<()> {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR")
             .map(std::path::PathBuf::from)
@@ -711,4 +721,20 @@ async fn call_center(client: &StdioClient, app: &str, id: &str, arguments: Value
             result => return result.map(|mut value| value["result"].take()),
         }
     }
+}
+
+#[test]
+fn only_center_app_launches_share_the_system_review() {
+    let mcp = Mcp::new(json!({})).unwrap();
+    let app = json!({"app":"Calculator"});
+    assert!(!mcp.system_app_launch("open_app", &app));
+    mcp.center_routes
+        .borrow_mut()
+        .insert("open_app".into(), (SETTINGS_APP, "desktop.open"));
+    assert!(mcp.system_app_launch("open_app", &app));
+    assert!(!mcp.system_app_launch("open_app", &json!({"app":"Files","folder":"Downloads"})));
+    mcp.center_routes
+        .borrow_mut()
+        .insert("open_app".into(), (BROWSER_APP, "desktop.open"));
+    assert!(!mcp.system_app_launch("open_app", &app));
 }

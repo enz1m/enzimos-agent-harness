@@ -357,54 +357,91 @@ struct Pending {
     expires: Instant,
 }
 
-const UNTRUSTED_ACTION: &str =
-    "This conversation contains outside content. Review this action before it runs.";
-const UNTRUSTED_FETCH: &str = "This conversation contains outside content. Opening this URL can send information to the website.";
-
 #[derive(Default)]
 struct TurnTrust {
-    tainted: bool,
+    source: Option<String>,
     fetched: HashSet<String>,
 }
 
 impl TurnTrust {
+    fn label(text: &str) -> String {
+        text.chars()
+            .take(64)
+            .map(|c| {
+                if c.is_alphanumeric() || " ._-".contains(c) {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    }
+
+    fn source_name(name: &str, args: &Value, result: &Value) -> String {
+        match name {
+            "web_fetch" => {
+                if let Some(url) = result["url"].as_str().and_then(|s| url::Url::parse(s).ok())
+                    && let Some(host) = url.host_str()
+                {
+                    return format!("the page from {}", Self::label(host));
+                }
+            }
+            "file_read" => {
+                if let Some(file) = args["path"].as_str().and_then(|s| s.rsplit('/').next()) {
+                    return format!("the file “{}”", Self::label(file));
+                }
+            }
+            "start_timer" => return "the timer result".into(),
+            "open_app" => return "the app launch result".into(),
+            _ => {}
+        }
+        format!("the result of “{}”", Self::label(name))
+    }
+
+    fn reason(&self, detail: &str) -> String {
+        format!(
+            "This conversation includes outside content from {}. {detail}",
+            self.source.as_deref().unwrap_or("a tool")
+        )
+    }
+
     fn from_history(messages: &[Value]) -> Self {
+        let mut trust = Self::default();
         let mut calls = None;
         for message in messages {
             match message["role"].as_str() {
-                Some("user")
-                    if message["attachments"]
-                        .as_array()
-                        .is_some_and(|a| !a.is_empty()) =>
-                {
-                    return Self {
-                        tainted: true,
-                        ..Self::default()
-                    };
+                Some("user") => {
+                    if let Some(file) = message["attachments"].as_array().and_then(|a| a.first()) {
+                        trust.source = Some(format!(
+                            "the attachment “{}”",
+                            Self::label(file["name"].as_str().unwrap_or("unnamed"))
+                        ));
+                    }
                 }
                 Some("assistant") => calls = message["tool_calls"].as_array(),
                 Some("tool") => {
-                    let name = calls
+                    if let Some(call) = calls
                         .into_iter()
                         .flatten()
                         .find(|call| call["id"] == message["tool_call_id"])
-                        .and_then(|call| call["function"]["name"].as_str());
-                    if name.is_some_and(Self::untrusted_result)
-                        && message["content"].as_str().is_some_and(|text| {
-                            serde_json::from_str::<Value>(text)
-                                .is_ok_and(|result| result["ok"] == true)
-                        })
+                        && let Some(name) = call["function"]["name"].as_str()
+                        && Self::untrusted_result(name)
+                        && let Some(result) = message["content"]
+                            .as_str()
+                            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                        && result["ok"] == true
                     {
-                        return Self {
-                            tainted: true,
-                            ..Self::default()
-                        };
+                        let args = call["function"]["arguments"]
+                            .as_str()
+                            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                            .unwrap_or_default();
+                        trust.source = Some(Self::source_name(name, &args, &result["result"]));
                     }
                 }
                 _ => {}
             }
         }
-        Self::default()
+        trust
     }
 
     fn untrusted_result(name: &str) -> bool {
@@ -415,8 +452,10 @@ impl TurnTrust {
         )
     }
 
-    fn observe(&mut self, name: &str, result: &Value) {
-        self.tainted |= Self::untrusted_result(name);
+    fn observe(&mut self, name: &str, args: &Value, result: &Value) {
+        if Self::untrusted_result(name) {
+            self.source = Some(Self::source_name(name, args, result));
+        }
         if name == "web_fetch"
             && let Some(url) = result["url"].as_str()
         {
@@ -426,11 +465,11 @@ impl TurnTrust {
 
     fn review_fetch(&self, url: &url::Url) -> bool {
         // URL paths can carry data too. Only query-free rereads are exempt.
-        self.tainted && (url.query().is_some() || !self.fetched.contains(url.as_str()))
+        self.source.is_some() && (url.query().is_some() || !self.fetched.contains(url.as_str()))
     }
 
     fn review_action(&self, name: &str, desktop_or_external: bool) -> bool {
-        self.tainted
+        self.source.is_some()
             && (desktop_or_external
                 || matches!(
                     name,
@@ -453,6 +492,8 @@ pub struct Session {
     screenshot_granted: bool,
     workspace_changes: usize,
     turn_trust: TurnTrust,
+    approval_ms: u64,
+    inference_ms: u64,
     text_only_models: HashSet<String>,
     pub(crate) title: Option<String>,
     pub(crate) desktop: Option<desktop::Control>,
@@ -500,6 +541,8 @@ impl Session {
             screenshot_granted: false,
             workspace_changes: 0,
             turn_trust: TurnTrust::default(),
+            approval_ms: 0,
+            inference_ms: 0,
             text_only_models: HashSet::new(),
             title: None,
             desktop: None,
@@ -668,14 +711,17 @@ struct ApprovalGuard {
     session: Shared,
     request_id: String,
     allow: Option<bool>,
+    since: Instant,
 }
 impl Drop for ApprovalGuard {
     fn drop(&mut self) {
         if let Ok(mut session) = self.session.try_borrow_mut() {
+            let wait_ms = self.since.elapsed().as_millis() as u64;
+            session.approval_ms += wait_ms;
             session.pending.remove(&self.request_id);
             session.emit(
                 "approval.resolved",
-                json!({"request_id": self.request_id, "allow": self.allow}),
+                json!({"request_id": self.request_id, "allow": self.allow, "wait_ms": wait_ms}),
             );
         }
     }
@@ -721,6 +767,7 @@ async fn approval(
         session: session.clone(),
         request_id,
         allow: None,
+        since: Instant::now(),
     };
     let allowed = match tokio::time::timeout(timeout, receiver).await {
         Ok(Ok(ApprovalDecision::Session)) => {
@@ -920,13 +967,16 @@ async fn invoke(
         }
         _ => None,
     };
-    let review_reason = review_reason.or_else(|| {
-        session
-            .borrow()
-            .turn_trust
-            .review_action(name, desktop_tool || device_tool.is_some() || center_tool)
-            .then_some(UNTRUSTED_ACTION)
-    });
+    let outside = {
+        let state = session.borrow();
+        let trust = &state.turn_trust;
+        let system_launch =
+            builtin.is_none() && mcp.is_some_and(|m| m.system_app_launch(name, &arguments_value));
+        (!system_launch
+            && trust.review_action(name, desktop_tool || device_tool.is_some() || center_tool))
+        .then(|| trust.reason("Review this action before it runs."))
+    };
+    let review_reason = review_reason.or(outside.as_deref());
     // A flagged terminal command asks even when every action is allowed, and
     // its request lapses into a refusal.
     let flagged = match name {
@@ -1034,9 +1084,10 @@ async fn invoke(
                     }
                     let mut request = arguments_value.clone();
                     request["url"] = json!(url.as_str());
+                    let reason = session.borrow().turn_trust.reason("Opening this URL can send information to the website.");
                     if approval(
                         session, call_id, name, &request, &grant,
-                        (false, Some(UNTRUSTED_FETCH), Some(url.as_str())),
+                        (false, Some(&reason), Some(url.as_str())),
                         None,
                     ).await {
                         Ok(())
@@ -1161,7 +1212,7 @@ async fn invoke(
     let duration_ms = started.elapsed().as_millis() as u64;
     let mut state = session.borrow_mut();
     if let Ok(result) = &outcome {
-        state.turn_trust.observe(name, result);
+        state.turn_trust.observe(name, &arguments_value, result);
     }
     state.emit("tool.completed", json!({"call_id": call_id, "tool": name, "status": status, "duration_ms": duration_ms, "output": output}));
     outcome
@@ -1404,6 +1455,8 @@ pub(crate) async fn run_configured(
         if s.title.is_none() {
             s.title = crate::service::headline(&messages).0;
         }
+        s.approval_ms = 0;
+        s.inference_ms = 0;
         s.turn_trust = TurnTrust::from_history(&messages);
         s.messages = messages;
         s.last_turn_revision = None;
@@ -1619,8 +1672,10 @@ pub(crate) async fn run_configured(
                 request["conversation_id"] = json!(session.borrow().id);
                 Profile::sample(&mut request);
             }
+            let inference = Instant::now();
             let message =
                 complete_step(session, model, complete, request, image.take(), delta).await;
+            session.borrow_mut().inference_ms += inference.elapsed().as_millis() as u64;
             close_thinking(&mut session.borrow_mut(), &thinking);
             let mut message = message?;
             incomplete |= message
@@ -1923,9 +1978,15 @@ pub(crate) async fn run_configured(
     if known_local && incomplete {
         s.emit("turn.local_limit", json!({}));
     }
+    let duration_ms = guard.started.elapsed().as_millis() as u64;
+    let inference_ms = s.inference_ms;
+    let inline_approval_wait_ms = s.approval_ms;
+    eprintln!(
+        "assistant duration_ms={duration_ms} inference_ms={inference_ms} inline_approval_wait_ms={inline_approval_wait_ms}"
+    );
     let completed = s.emit(
         "turn.completed",
-        json!({"status": status, "duration_ms": guard.started.elapsed().as_millis() as u64}),
+        json!({"status": status, "duration_ms": duration_ms, "inference_ms": inference_ms, "inline_approval_wait_ms": inline_approval_wait_ms}),
     );
     s.last_turn_revision = completed["sequence"].as_u64().filter(|_| result.is_ok());
     drop(s);
@@ -1970,8 +2031,10 @@ mod transcript_tests {
 
         trust.observe(
             "web_fetch",
+            &Value::Null,
             &json!({"url": page.as_str(), "text": "Page content"}),
         );
+        assert!(trust.reason("").contains("docs.example"));
         assert!(!trust.review_fetch(&page));
         for destination in [
             "https://docs.example/page?view=full",
@@ -2001,10 +2064,13 @@ mod transcript_tests {
         assert!(trust.review_fetch(&url::Url::parse("https://docs.example/page").unwrap()));
         assert!(
             TurnTrust::from_history(&[json!({"role":"user","attachments":[{"name":"notes.txt"}]})])
-                .tainted
+                .source
+                .is_some()
         );
         assert!(
-            !TurnTrust::from_history(&[json!({"role":"user","content":"Read my notes."})]).tainted
+            !TurnTrust::from_history(&[json!({"role":"user","content":"Read my notes."})])
+                .source
+                .is_some()
         );
     }
 
@@ -2015,7 +2081,7 @@ mod transcript_tests {
         let target = "https://docs.example/page?view=full";
         {
             let mut state = chat.borrow_mut();
-            state.turn_trust.tainted = true;
+            state.turn_trust.source = Some("the attachment “notes.txt”".into());
             state.allowed_tools.insert("builtin:web_fetch".into());
         }
         let mut image = None;
@@ -2039,6 +2105,7 @@ mod transcript_tests {
             let mut state = chat.borrow_mut();
             let event = state.events.back().unwrap().clone();
             assert_eq!(event["type"], "approval.requested");
+            assert!(event["reason"].as_str().unwrap().contains("notes.txt"));
             assert_eq!(event["target"], target);
             assert_eq!(event["arguments"]["url"], target);
             assert_eq!(event["once_only"], true);
