@@ -16,7 +16,7 @@
   "tools": [
     {
       "name": "files_list",
-      "description": "List a folder. Omit path for the workspace root.",
+      "description": "List directory entries when asked for a listing or when the filename is unknown. Omit path for the root.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -30,7 +30,7 @@
     },
     {
       "name": "file_read",
-      "description": "Read a text file in the workspace.",
+      "description": "Read a named workspace file directly by relative path. No directory listing needed.",
       "parameters": {
         "type": "object",
         "properties": {

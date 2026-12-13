@@ -25,6 +25,9 @@ fn request(prompt: &str) -> String {
 }
 
 fn app(prompt: &str) -> Option<Value> {
+    if let Some(folder) = local_desktop::files_folder(prompt) {
+        return Some(json!({"app":"Files","folder":folder}));
+    }
     let text = request(prompt);
     let name = ["open up ", "open ", "launch ", "bring up ", "start "]
         .iter()
@@ -176,6 +179,21 @@ pub(crate) fn setting_call(prompt: &str, result: &Value) -> Option<Value> {
     valid.then(|| json!({"id":item["id"],"value":value}))
 }
 
+// The sender belongs to the lookup. Words about what to extract belong to
+// the read step. Preserve pagination and independently chosen search terms.
+pub(crate) fn sender_query(prompt: &str, supplied: &Value) -> Option<Value> {
+    let sender = local_desktop::mail_sender(prompt)?;
+    let mut terms = supplied["query"].as_str()?.split_whitespace();
+    let first = terms.next()?;
+    if supplied.as_object()?.len() != 1
+        || !first.eq_ignore_ascii_case(&sender)
+        || terms.next().is_none()
+    {
+        return None;
+    }
+    Some(json!({"query":first}))
+}
+
 pub(crate) fn arguments(name: &str, prompt: &str, setting: Option<&Value>) -> Option<Value> {
     match name {
         "start_timer" | "desktop_timer" => local_desktop::timer_arguments(prompt),
@@ -188,6 +206,38 @@ pub(crate) fn arguments(name: &str, prompt: &str, setting: Option<&Value>) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separate_sender_from_the_following_read_instruction() {
+        let prompt = "Search for the message from Mira then extract the reference.";
+        assert_eq!(
+            sender_query(prompt, &json!({"query":"Mira reference"})),
+            Some(json!({"query":"Mira"}))
+        );
+        for query in [
+            json!({"query":"reference"}),
+            json!({"query":"Mira reference","offset":3}),
+        ] {
+            assert!(sender_query(prompt, &query).is_none());
+        }
+        for prompt in [
+            "Find mail from Robin West and read it",
+            "Show the email from Kim about the budget",
+            "Mail from Bert or Tess and read it",
+        ] {
+            assert!(local_desktop::mail_sender(prompt).is_none());
+        }
+    }
+
+    #[test]
+    fn folder_repair_is_limited_to_an_explicit_files_launch() {
+        assert_eq!(
+            app("Open Files in Pictures"),
+            Some(json!({"app":"Files","folder":"Pictures"}))
+        );
+        assert!(app("Open Files in Pictures and Music").is_none());
+        assert!(app("Open photos from my folder").is_none());
+    }
 
     #[test]
     fn only_a_single_direct_app_name_can_repair_a_launch() {

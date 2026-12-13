@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 const EXAMPLES: &str = r#"Examples using available tools
 What is autosave? → It saves work automatically. (No tool.)
 Which time zone is this computer using? → local_time({}), then answer from the result.
-Quote the first line of the only file in poems. → files_list({"path":"poems"}), then file_read with the returned file path, then quote the line."#;
+Quote the opening of the chapter named in index.txt. → file_read({"path":"index.txt"}), then file_read with the chapter path from the result."#;
 
 const LOCAL_CONTEXT: &str = "This computer runs enzimOS, an Arch Linux desktop. Use Store or flatpak for apps, pacman for system packages and Settings for preferences. Answer general questions directly. Only act when requested. You may ignore suggestions and choose any available tools. Report actions only from successful results. The command sandbox cannot run in the user's terminal.";
 

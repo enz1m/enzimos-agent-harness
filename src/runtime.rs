@@ -1695,6 +1695,9 @@ pub(crate) async fn run_configured(
                     .and_then(|s| serde_json::from_str::<Value>(s).ok());
                 let repaired = name.filter(|_| known_local).and_then(|name| {
                     let prompt = messages_last_user(session)?;
+                    if name == "mail_search" {
+                        return local_repair::sender_query(&prompt, supplied.as_ref()?);
+                    }
                     local_repair::arguments(name, &prompt, setting_call.as_ref())
                 });
                 let mut result = match (name, repaired.or(supplied)) {
@@ -1859,7 +1862,9 @@ pub(crate) async fn run_configured(
                         }
                         let hint = match &setting_call {
                             Some(args) => format!("Lookup only. One editable match. To apply the requested change use set_setting({args})."),
-                            None => "Lookup only. Nothing changed. For a requested change use set_setting with the matching id and allowed value.".into(),
+                            None if result["settings"].as_array().is_some_and(|items| !items.is_empty() && items.iter().all(|item| !item["value"].is_null())) =>
+                                "Current values are included. For a question, answer from value (false means off). Nothing changed.".into(),
+                            None => "Lookup only. Nothing changed. Use get_setting only for a missing value.".into(),
                         };
                         json!({"ok":true,"result":result,"hint":hint}).to_string()
                     }

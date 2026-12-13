@@ -29,7 +29,8 @@ and multi-step tasks. The independent `--split extra` mixes both groups with
 the stock catalog. Use `--split paraphrase` for the later frozen mix of direct
 answers, countdowns, settings and multi-step tasks. The frozen `--split duration`
 checks natural timer arguments and direct answers. Use `--split everyday`
-for the later frozen mix of questions, actions and compound tasks. After inspecting a split,
+for the later frozen mix of questions, actions and compound tasks. Use
+`--split daily` for the fourth comparison with new questions and file requests. After inspecting a split,
 treat it as diagnostic for subsequent revisions and freeze a new set. Count unwanted
 calls independently of answer quality on the questions split. Report gains on
 the held-out splits and treat a dev-only gain as unconfirmed.

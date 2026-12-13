@@ -475,7 +475,7 @@ fn duration_unit(word: &str) -> Option<u64> {
 }
 
 /// "Open Files in Downloads" style requests for one standard folder of the Files app.
-fn files_folder(prompt: &str) -> Option<&'static str> {
+pub(crate) fn files_folder(prompt: &str) -> Option<&'static str> {
     if !prompt
         .split_whitespace()
         .skip(1)
@@ -547,6 +547,38 @@ fn paths(prompt: &str) -> impl Iterator<Item = &str> {
         })
 }
 
+// An explicit sender followed by a separate request about the contents.
+// Leave multi-word names, filters and alternative senders to the model.
+pub(crate) fn mail_sender(prompt: &str) -> Option<String> {
+    if unquoted(prompt) != prompt {
+        return None;
+    }
+    let words = words(prompt);
+    let words = words.iter().map(String::as_str).collect::<Vec<_>>();
+    let from = words.iter().position(|w| *w == "from")?;
+    if !matches!(
+        words.get(from.checked_sub(1)?)?,
+        &("mail" | "email" | "message")
+    ) {
+        return None;
+    }
+    let rest = &words[from + 1..];
+    let rest = rest.strip_prefix(&["the"]).unwrap_or(rest);
+    match rest {
+        [
+            name,
+            "and" | "then",
+            "tell" | "read" | "give" | "summarize" | "summarise" | "show" | "extract",
+            ..,
+        ] if name.chars().all(char::is_alphabetic)
+            && !matches!(*name, "my" | "our" | "me" | "them" | "him" | "her") =>
+        {
+            Some((*name).to_owned())
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value]) -> String {
     let tokens = words(&unquoted(prompt));
     let has = |choices: &[&str]| tokens.iter().any(|word| choices.contains(&word.as_str()));
@@ -612,13 +644,17 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value]) -> String {
         offer("file_rename", "rename in workspace");
     } else if read {
         for path in paths(prompt).filter(|p| p.len() <= 160).take(3) {
-            offer("file_read", &format!("read relative path {path:?}"));
+            offer("file_read", &format!("path={path:?}, read directly"));
         }
     } else if task == Task::Files && folder.is_none() {
         offer("files_list", "workspace contents");
     }
     if mail {
-        offer("mail_search", "find the message by sender or subject");
+        let query = mail_sender(prompt).map(|name| format!("query={name:?}, sender only"));
+        offer(
+            "mail_search",
+            query.as_deref().unwrap_or("search by sender or subject"),
+        );
         if has(&[
             "read",
             "says",
@@ -632,10 +668,12 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value]) -> String {
         }
     }
     if save_note {
-        offer(
-            "notes_create",
-            "save just the requested text or translation",
-        );
+        let reason = if has(&["translate", "translation"]) {
+            "translate first, save only the translated words without a label or source text"
+        } else {
+            "save only the requested content without a label"
+        };
+        offer("notes_create", reason);
     }
     if has(&["calendar", "scheduled"]) && !has(&["launch", "open", "bring", "add", "create"]) {
         offer("calendar_list", "use today or tomorrow for day");
@@ -663,7 +701,9 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value]) -> String {
     }
     if let Some(folder) = folder {
         offer("open_app", &format!("app=Files, folder={folder}"));
-    } else if has(&["launch", "bring", "open"]) && (!read || has(&["launch", "app"])) {
+    } else if has(&["launch", "bring", "open"])
+        && (!read || has(&["launch", "app", "application", "program"]))
+    {
         offer("open_app", "launch an app");
     }
     if folder.is_none() && has(&["downloaded", "downloads"]) {
@@ -685,7 +725,12 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value]) -> String {
         } else {
             "short preference name"
         };
-        offer("search_settings", &format!("query={query}"));
+        let reason = if status {
+            format!("query={query}, answer from the returned value")
+        } else {
+            format!("query={query}")
+        };
+        offer("search_settings", &reason);
         if !status
             && has(&[
                 "set", "turn", "switch", "change", "make", "bump", "dim", "want", "silence",
@@ -767,6 +812,16 @@ pub(crate) fn excerpt(text: &str, question: &str, path: &str, limit: usize) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_paths_are_direct_reads_in_request_order() {
+        let tools = ["file_read", "files_list"].map(|name| json!({"function":{"name":name}}));
+        let hints = suggestions("Read one.md and two.md", Task::Files, &tools);
+        assert!(hints.find("one.md").unwrap() < hints.find("two.md").unwrap());
+        assert_eq!(hints.matches("file_read").count(), 2);
+        assert!(!hints.contains("files_list"));
+        assert!(suggestions("List the workspace", Task::Files, &tools).contains("files_list"));
+    }
 
     #[test]
     fn compound_hints_keep_the_next_step_available() {
