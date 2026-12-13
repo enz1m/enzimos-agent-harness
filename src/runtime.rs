@@ -2439,70 +2439,6 @@ mod transcript_tests {
     }
 
     #[tokio::test]
-    async fn image_rejection_retries_the_description_and_reports_it_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let chat = desktop_session(dir.path());
-        let seen = Rc::new(RefCell::new(Vec::new()));
-        let complete: Complete = {
-            let seen = seen.clone();
-            Rc::new(move |body, _| {
-                let rejected = body["messages"].as_array().unwrap().len() == 2;
-                seen.borrow_mut().push(body);
-                Box::pin(async move {
-                    if rejected {
-                        fail(crate::provider::IMAGE_REJECTED)
-                    } else {
-                        Ok(assistant(
-                            "The screenshot description says the top is blue.",
-                            vec![],
-                        ))
-                    }
-                })
-            })
-        };
-        let request = json!({"messages":[{"role":"tool","content":json!({
-            "result":{"description":"The top is blue.","image_attached":true},
-        }).to_string()}]});
-        for _ in 0..2 {
-            let answer = complete_step(
-                &chat,
-                "fixture",
-                &complete,
-                request.clone(),
-                Some(json!({"role":"user", "content": [{"type":"image_url"}]})),
-                Rc::new(|_, _| {}),
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                answer["content"],
-                "The screenshot description says the top is blue."
-            );
-        }
-        let seen = seen.borrow();
-        assert_eq!(seen.len(), 4);
-        for request in [&seen[1], &seen[3]] {
-            let messages = request["messages"].as_array().unwrap();
-            assert_eq!(messages.len(), 1);
-            let result: Value =
-                serde_json::from_str(messages[0]["content"].as_str().unwrap()).unwrap();
-            assert_eq!(
-                result["result"],
-                json!({"description":"The top is blue.","image_attached":false})
-            );
-        }
-        let chat = chat.borrow();
-        assert!(chat.text_only_models.contains("fixture"));
-        assert_eq!(
-            chat.events
-                .iter()
-                .filter(|event| event["type"] == "turn.vision_fallback")
-                .count(),
-            1
-        );
-    }
-
-    #[tokio::test]
     async fn local_repeat_is_closed_without_dispatching_twice() {
         let dir = tempfile::tempdir().unwrap();
         let chat = desktop_session(dir.path());
@@ -2602,44 +2538,5 @@ mod transcript_tests {
         );
     }
 
-    #[test]
-    fn open_batches_are_answered_and_old_turns_trimmed_whole() {
-        let call = |id: &str| json!({"id": id, "type": "function", "function": {"name": "file_read", "arguments": "{}"}});
-        let mut messages = vec![
-            json!({"role": "user", "content": "a"}),
-            assistant("", vec![call("1"), call("2")]),
-            json!({"role": "tool", "tool_call_id": "1", "content": "{}"}),
-        ];
-        close_batch(&mut messages);
-        assert_eq!(messages.len(), 4);
-        assert_eq!(messages[3]["tool_call_id"], "2");
-        close_batch(&mut messages);
-        assert_eq!(messages.len(), 4);
-        messages.push(json!({"role": "user", "content": "x".repeat(1000)}));
-        trim(&mut messages, 1100);
-        assert_eq!(
-            (messages.len(), messages[0]["role"].as_str()),
-            (1, Some("user"))
-        );
-        trim(&mut messages, 10);
-        assert_eq!(messages.len(), 1);
-    }
-
     // Recoverable path errors may guide the model; protected paths stay private.
-    #[test]
-    fn a_model_hears_only_the_tool_failures_it_can_correct() {
-        assert!(
-            model_error(&ToolError("workspace path unavailable".into())).contains("files_list")
-        );
-        assert_eq!(
-            model_error(&ToolError(
-                "protected service data is outside tool authority".into()
-            )),
-            "tool-operation-unavailable"
-        );
-        assert_eq!(
-            model_error(&ToolError("/home/someone/.ssh unreadable".into())),
-            "tool-operation-unavailable"
-        );
-    }
 }

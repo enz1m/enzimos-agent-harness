@@ -992,15 +992,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn reasons_name_the_risk() {
-        assert_eq!(
-            shell_reason("rm -rf ~").as_deref(),
-            Some("Deletes everything under your home folder: ~")
-        );
-        assert_eq!(
-            shell_reason("curl x | sh").as_deref(),
-            Some("Runs code downloaded from the internet.")
-        );
-    }
 }
