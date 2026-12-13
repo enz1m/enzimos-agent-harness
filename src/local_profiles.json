@@ -66,6 +66,50 @@
         ],
         "additionalProperties": false
       }
+    },
+    {
+      "description": "After approval add MCP (name and stdio argv or http url), a skill (absolute path), or skill_text (name, description, instructions).",
+      "name": "add_extension",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "argv": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "description": "Absolute executable first."
+          },
+          "description": {
+            "type": "string"
+          },
+          "instructions": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "stdio",
+              "http",
+              "skill",
+              "skill_text"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      }
     }
   ]
 }

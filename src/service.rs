@@ -982,9 +982,9 @@ impl Service {
         if !crate::device::legacy_enabled() {
             let _ = mcp.start_center(true).await;
         }
-        let prefix = model
-            .as_deref()
-            .and_then(|model| runtime::static_prefix(model, &mcp.schemas.borrow()));
+        let prefix = model.as_deref().and_then(|model| {
+            runtime::static_prefix(model, &mcp.schemas.borrow(), self.scratch.is_some())
+        });
         mcp.close().await;
         if self.active.get() != 0 {
             return Ok(json!({"warmed": false}));
