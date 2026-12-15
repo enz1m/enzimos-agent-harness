@@ -326,7 +326,7 @@ impl Mcp {
             .filter(|path| path.is_absolute())
             .or_else(|| home.map(|path| path.join(".local/state")))
             .ok_or_else(|| ToolError(CENTER_UNAVAILABLE.into()))?;
-        let credential = state.join("enzui/agents/dev.enzui.Assistant.credential.json");
+        let credential = state.join("enzui/agents/dev.enzim.Assistant.credential.json");
         let socket = runtime.join("enzui/center.sock");
         if !credential.is_file() || !socket.exists() {
             return fail(CENTER_UNAVAILABLE);
@@ -621,7 +621,7 @@ impl Mcp {
     }
 }
 
-const SETTINGS_APP: &str = "dev.enzui.Settings";
+const SETTINGS_APP: &str = "dev.enzim.Settings";
 pub(crate) const CENTER_UNAVAILABLE: &str = "The desktop MCP Center is unavailable.";
 const BROWSER_APP: &str = "dev.enzim.Browser";
 const CENTER_TOOLS: &[(&str, &str, &str)] = &[

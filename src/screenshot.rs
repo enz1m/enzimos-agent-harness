@@ -118,7 +118,7 @@ async fn screenshot_uri(target: &str) -> Result<String> {
             PATH,
             Some("org.freedesktop.host.portal.Registry"),
             "Register",
-            &("dev.enzui.Assistant", HashMap::<&str, Variant<'_>>::new()),
+            &("dev.enzim.Assistant", HashMap::<&str, Variant<'_>>::new()),
         )
         .await;
     let screenshot = Proxy::new(
