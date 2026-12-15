@@ -623,7 +623,7 @@ impl Mcp {
 
 const SETTINGS_APP: &str = "dev.enzui.Settings";
 pub(crate) const CENTER_UNAVAILABLE: &str = "The desktop MCP Center is unavailable.";
-const BROWSER_APP: &str = "org.enzim.Browser";
+const BROWSER_APP: &str = "dev.enzim.Browser";
 const CENTER_TOOLS: &[(&str, &str, &str)] = &[
     (
         "search_settings",
