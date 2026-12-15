@@ -144,7 +144,7 @@ impl ShellPeer {
         let peer = Self(unsafe { OwnedFd::from_raw_fd(raw) });
         let preview = std::env::var_os("ENZUI_DESKTOP_CONTROL_SHELL_EXE");
         let expected = preview.as_ref().map_or_else(
-            || PathBuf::from("/usr/lib/enzui/bin/enzimos-shell"),
+            || PathBuf::from("/usr/lib/enzimos-desktop/bin/enzimos-shell"),
             PathBuf::from,
         );
         let proc = PathBuf::from(format!("/proc/{pid}"));
@@ -186,7 +186,7 @@ fn clean_environment(proc: &Path, preview: bool) -> bool {
     let library_path = if preview {
         std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default()
     } else {
-        std::ffi::OsString::from("/usr/lib/enzui/compositor/prefix/lib")
+        std::ffi::OsString::from("/usr/lib/enzimos-desktop/compositor/prefix/lib")
     };
     env.split(|byte| *byte == 0).all(|entry| {
         !entry
