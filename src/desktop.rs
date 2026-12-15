@@ -144,7 +144,7 @@ impl ShellPeer {
         let peer = Self(unsafe { OwnedFd::from_raw_fd(raw) });
         let preview = std::env::var_os("ENZUI_DESKTOP_CONTROL_SHELL_EXE");
         let expected = preview.as_ref().map_or_else(
-            || PathBuf::from("/usr/lib/enzui/bin/enzui-shell"),
+            || PathBuf::from("/usr/lib/enzui/bin/enzimos-shell"),
             PathBuf::from,
         );
         let proc = PathBuf::from(format!("/proc/{pid}"));
