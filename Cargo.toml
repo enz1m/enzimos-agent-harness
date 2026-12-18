@@ -7,7 +7,6 @@ license = "MIT"
 publish = false
 
 [dependencies]
-listenfd = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 iana-time-zone = "0.1"
 html5ever = "0.39"

@@ -1524,15 +1524,6 @@ impl Service {
     }
 
     pub async fn serve(self: Rc<Self>, listener: UnixListener) {
-        self.serve_until_idle(listener, None).await;
-    }
-
-    /// Keep live sessions in memory until their clients explicitly close them.
-    pub async fn serve_until_idle(
-        self: Rc<Self>,
-        listener: UnixListener,
-        timeout: Option<Duration>,
-    ) {
         if self.gateway.is_some() {
             let service = Rc::clone(&self);
             tokio::task::spawn_local(async move {
@@ -1543,15 +1534,7 @@ impl Service {
         let mut sweep = tokio::time::interval(Duration::from_secs(30 * 60));
         loop {
             let accepted = tokio::select! {
-                biased;
                 accepted = listener.accept() => accepted,
-                _ = tokio::time::sleep(timeout.unwrap_or_default()), if timeout.is_some() => {
-                    if self.clients.get() == 0 && self.sessions.borrow().is_empty()
-                        && self.busy.borrow().is_empty() && self.active.get() == 0 {
-                        return;
-                    }
-                    continue;
-                }
                 _ = sweep.tick(), if self.scratch.is_some() => {
                     if let Some(scratch) = &self.scratch {
                         crate::tools::sweep_scratch(scratch);
