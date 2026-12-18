@@ -762,3 +762,28 @@ async fn an_interrupted_turn_recovers_its_prompt_and_bounded_stream_and_can_retr
         })
         .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn idle_timeout_preserves_connected_clients_and_the_activation_socket() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let state = private();
+            let socket = state.path().join("service.sock");
+            let listener = bind(&socket).unwrap();
+            let (complete, _) = scripted(Vec::new());
+            let service = Service::new(json!({}), state.path(), Some(complete), &[]).unwrap();
+            let client = UnixStream::connect(&socket).await.unwrap();
+            let task = tokio::task::spawn_local(
+                service.serve_until_idle(listener, Some(Duration::from_millis(20))),
+            );
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(!task.is_finished());
+            drop(client);
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(socket.exists());
+        })
+        .await;
+}
