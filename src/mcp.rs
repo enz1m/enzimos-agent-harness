@@ -308,16 +308,6 @@ impl Mcp {
             || (self.center.borrow().is_some() && APP_TOOLS.contains(&alias))
     }
 
-    /// Only the system route authorizes this exact app launch. Folder opens,
-    /// custom aliases and the legacy desktop tools keep their inline review.
-    pub(crate) fn system_app_launch(&self, alias: &str, arguments: &Value) -> bool {
-        self.center_routes.borrow().get(alias) == Some(&(SETTINGS_APP, "desktop.open"))
-            && arguments.as_object().is_some_and(|args| args.len() == 1)
-            && arguments["app"]
-                .as_str()
-                .is_some_and(|app| !app.trim().is_empty())
-    }
-
     pub(crate) fn take_center(&self) -> Option<Rc<StdioClient>> {
         self.center
             .take()
@@ -641,6 +631,15 @@ impl Mcp {
     /// # Errors
     /// Returns an error for an unknown tool, a refused call or transport failure.
     pub async fn call(&self, alias: &str, arguments: Value) -> Result<Value> {
+        self.call_with_review(alias, arguments, false).await
+    }
+
+    pub(crate) async fn call_with_review(
+        &self,
+        alias: &str,
+        arguments: Value,
+        require_once: bool,
+    ) -> Result<Value> {
         if APP_TOOLS.contains(&alias) {
             let client = self
                 .center
@@ -655,6 +654,7 @@ impl Mcp {
                     &id,
                     arguments["arguments"].clone(),
                     Some(&manifest),
+                    require_once,
                 )
                 .await;
             }
@@ -677,7 +677,7 @@ impl Mcp {
                 .borrow()
                 .clone()
                 .ok_or_else(|| ToolError(CENTER_UNAVAILABLE.into()))?;
-            return call_center(&client, app, id, arguments, None).await;
+            return call_center(&client, app, id, arguments, None, require_once).await;
         }
         let route = self.routes.borrow().get(alias).cloned();
         let (client, name) = route.ok_or_else(|| ToolError("unknown MCP tool".into()))?;
@@ -705,10 +705,6 @@ impl Mcp {
 
 pub(crate) const INSPECT_FIRST: &str =
     "Inspect this app function with enzui_function before calling it.";
-pub(crate) fn is_discovery(name: &str) -> bool {
-    matches!(name, "enzui_apps" | "enzui_functions" | "enzui_function")
-}
-
 const APP_TOOLS: [&str; 4] = [
     "enzui_apps",
     "enzui_functions",
@@ -852,10 +848,14 @@ async fn call_center(
     id: &str,
     arguments: Value,
     manifest: Option<&str>,
+    require_once: bool,
 ) -> Result<Value> {
     let mut request = json!({"name":"enzui_call","arguments":{
         "app_id":app, "function_id":id, "arguments":arguments,
     }});
+    if require_once {
+        request["arguments"]["require_once"] = json!(true);
+    }
     if let Some(manifest) = manifest {
         request["arguments"]["expected_manifest"] = json!(manifest);
     }
@@ -876,19 +876,15 @@ async fn call_center(
 }
 
 #[test]
-fn only_center_app_launches_share_the_system_review() {
+fn only_authenticated_center_routes_use_system_consent() {
     let mcp = Mcp::new(json!({})).unwrap();
-    let app = json!({"app":"Calculator"});
-    assert!(!mcp.system_app_launch("open_app", &app));
+    assert!(!mcp.uses_center("open_app"));
+    assert!(!mcp.uses_center("enzui_call"));
     mcp.center_routes
         .borrow_mut()
         .insert("open_app".into(), (SETTINGS_APP, "desktop.open"));
-    assert!(mcp.system_app_launch("open_app", &app));
-    assert!(!mcp.system_app_launch("open_app", &json!({"app":"Files","folder":"Downloads"})));
-    mcp.center_routes
-        .borrow_mut()
-        .insert("open_app".into(), (BROWSER_APP, "desktop.open"));
-    assert!(!mcp.system_app_launch("open_app", &app));
+    assert!(mcp.uses_center("open_app"));
+    assert!(!mcp.uses_center("custom_action"));
 }
 
 #[test]

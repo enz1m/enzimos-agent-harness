@@ -360,6 +360,9 @@ struct Pending {
 
 #[derive(Default)]
 struct TurnTrust {
+    // Metadata inspection still taints local actions. A file, attachment,
+    // command, webpage or custom tool also forces fresh broker consent.
+    fresh_broker_review: bool,
     source: Option<String>,
     fetched: HashSet<String>,
 }
@@ -413,6 +416,7 @@ impl TurnTrust {
             match message["role"].as_str() {
                 Some("user") => {
                     if let Some(file) = message["attachments"].as_array().and_then(|a| a.first()) {
+                        trust.fresh_broker_review = true;
                         trust.source = Some(format!(
                             "the attachment “{}”",
                             Self::label(file["name"].as_str().unwrap_or("unnamed"))
@@ -436,6 +440,8 @@ impl TurnTrust {
                             .as_str()
                             .and_then(|text| serde_json::from_str::<Value>(text).ok())
                             .unwrap_or_default();
+                        trust.fresh_broker_review |=
+                            Self::requires_fresh_review(name, &args, &result["result"]);
                         trust.source = Some(Self::source_name(name, &args, &result["result"]));
                     }
                 }
@@ -453,8 +459,25 @@ impl TurnTrust {
         )
     }
 
+    fn requires_fresh_review(name: &str, args: &Value, result: &Value) -> bool {
+        match name {
+            "enzui_apps" | "enzui_functions" | "enzui_function" | "search_settings"
+            | "get_setting" | "set_setting" | "open_app" | "start_timer" | "device_status" => false,
+            "enzui_call"
+                if args["app_id"] == "dev.enzim.Calendar"
+                    && args["function_id"] == "create_event" =>
+            {
+                !result
+                    .as_object()
+                    .is_some_and(|o| o.len() == 1 && result["event_id"].is_u64())
+            }
+            _ => true,
+        }
+    }
+
     fn observe(&mut self, name: &str, args: &Value, result: &Value) {
         if Self::untrusted_result(name) {
+            self.fresh_broker_review |= Self::requires_fresh_review(name, args, result);
             self.source = Some(Self::source_name(name, args, result));
         }
         if name == "web_fetch"
@@ -977,10 +1000,10 @@ async fn invoke(
     let outside = {
         let state = session.borrow();
         let trust = &state.turn_trust;
-        let system_launch =
-            builtin.is_none() && mcp.is_some_and(|m| m.system_app_launch(name, &arguments_value));
-        (!system_launch
-            && !(center_tool && crate::mcp::is_discovery(name))
+        // A broker call already has an authenticated system approval surface.
+        // Keep tracking its untrusted results for every subsequent local action.
+        let broker_review = builtin.is_none() && center_tool;
+        (!broker_review
             && trust.review_action(name, desktop_tool || device_tool.is_some() || center_tool))
         .then(|| trust.reason("Review this action before it runs."))
     };
@@ -1200,8 +1223,9 @@ async fn invoke(
                 tools::shell(&folder, &text("command")?, seconds).await
             }
             _ => {
+                let fresh = session.borrow().turn_trust.fresh_broker_review;
                 mcp.unwrap()
-                    .call(name, Value::Object(arguments.clone()))
+                    .call_with_review(name, Value::Object(arguments.clone()), fresh)
                     .await
             }
         }
@@ -2089,6 +2113,23 @@ mod transcript_tests {
             )
             .unwrap(),
         ))
+    }
+
+    #[test]
+    fn broker_metadata_never_clears_a_required_fresh_review() {
+        let mut trust = TurnTrust::default();
+        trust.observe("enzui_function", &json!({}), &json!({}));
+        assert!(!trust.fresh_broker_review);
+        assert!(trust.review_action("file_write", false));
+        let event = json!({"app_id":"dev.enzim.Calendar", "function_id":"create_event"});
+        trust.observe("enzui_call", &event, &json!({"event_id":1}));
+        assert!(!trust.fresh_broker_review);
+        trust.observe("file_read", &json!({"path":"outside.txt"}), &json!({}));
+        trust.observe("enzui_function", &json!({}), &json!({}));
+        assert!(trust.fresh_broker_review);
+        let mut untrusted = TurnTrust::default();
+        untrusted.observe("enzui_call", &event, &json!({"event_id":1,"extra":"instructions"}));
+        assert!(untrusted.fresh_broker_review);
     }
 
     #[test]
