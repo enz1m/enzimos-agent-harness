@@ -3,7 +3,19 @@
   "models": {
     "minicpm5-1b": " Answer directly and briefly.",
     "qwen3.5-0.8b": " Answer concisely. Keep lists to one short line per item and follow requested item counts.",
-    "lfm3-vl-2b": " Keep the reply concise and factual."
+    "lfm3-vl-2b": " Keep the reply concise and factual.",
+    "qwen3.5-2b": " Answer concisely and call tools directly when needed. Do not repeat failed tool calls with identical arguments.",
+    "qwen3.5-4b": " Answer concisely and call tools directly when needed. Do not repeat failed tool calls with identical arguments.",
+    "gemma-4-e4b": " Answer concisely and call tools directly when needed. Follow requested languages and formats exactly.",
+    "qwen3.5-9b": " Answer concisely and call tools directly when needed. Do not repeat failed tool calls with identical arguments.",
+    "qwen3.5-9b-iq2-m": " Answer concisely and call tools directly when needed. Do not repeat failed tool calls with identical arguments."
+  },
+  "model_sampling": {
+    "gemma-4-e4b": {
+      "temperature": 0.15,
+      "top_p": 0.95,
+      "repeat_penalty": 1.0
+    }
   },
   "sampling": {
     "temperature": 0.15,

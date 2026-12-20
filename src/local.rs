@@ -247,10 +247,18 @@ impl Profile {
     }
 
     pub(crate) fn sample(body: &mut Value) {
+        let model = body["model"].as_str().map(str::to_owned);
         if let (Some(request), Some(sampling)) =
             (body.as_object_mut(), PROFILES["sampling"].as_object())
         {
             request.extend(sampling.clone());
+            if let Some(override_sampling) = model
+                .as_deref()
+                .and_then(|id| PROFILES["model_sampling"].get(id))
+                .and_then(Value::as_object)
+            {
+                request.extend(override_sampling.clone());
+            }
         }
     }
 }
