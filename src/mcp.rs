@@ -828,6 +828,7 @@ fn center_result(reply: &Value) -> Result<Value> {
             Some("invalid_arguments" | "invalid_value" | "invalid") => {
                 "Invalid setting or tool arguments."
             }
+            Some("unavailable") => crate::device::UNAVAILABLE,
             Some("locked") => crate::device::LOCKED,
             Some("no_backlight") => crate::device::NO_BACKLIGHT,
             Some("app") => crate::device::APP_UNAVAILABLE,
@@ -911,5 +912,14 @@ fn app_calls_require_matching_inspection_in_the_current_turn() {
             .map(|s| s["function"]["name"].as_str().unwrap())
             .collect::<Vec<_>>(),
         APP_TOOLS
+    );
+}
+
+#[test]
+fn unavailable_settings_are_not_broker_outages() {
+    let reply = json!({"isError":true,"content":[{"text":r#"{"code":"unavailable"}"#}]});
+    assert_eq!(
+        center_result(&reply).unwrap_err().0,
+        crate::device::UNAVAILABLE
     );
 }
