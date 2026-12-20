@@ -255,6 +255,14 @@ impl Client {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CenterRoute {
+    app_id: String,
+    function_id: String,
+    manifest: Option<String>,
+    one_of_required: Vec<Vec<String>>,
+}
+
 /// Explicitly enabled servers for one turn; every call needs harness approval.
 pub struct Mcp {
     servers: Value,
@@ -262,7 +270,8 @@ pub struct Mcp {
     routes: RefCell<BTreeMap<String, (Rc<Client>, String)>>,
     pub schemas: RefCell<Vec<Value>>,
     center: RefCell<Option<Rc<StdioClient>>>,
-    center_routes: RefCell<BTreeMap<String, (&'static str, &'static str)>>,
+    center_routes: RefCell<BTreeMap<String, CenterRoute>>,
+    center_overflow: Cell<bool>,
     inspected: RefCell<BTreeMap<(String, String), String>>,
     approval_identities: RefCell<BTreeMap<String, String>>,
 }
@@ -294,6 +303,7 @@ impl Mcp {
             schemas: RefCell::new(vec![]),
             center: RefCell::default(),
             center_routes: RefCell::default(),
+            center_overflow: Cell::new(false),
             inspected: RefCell::default(),
             approval_identities: RefCell::default(),
         })
@@ -306,6 +316,17 @@ impl Mcp {
     pub(crate) fn uses_center(&self, alias: &str) -> bool {
         self.center_routes.borrow().contains_key(alias)
             || (self.center.borrow().is_some() && APP_TOOLS.contains(&alias))
+    }
+
+    pub(crate) fn has_center_overflow(&self) -> bool {
+        self.center_overflow.get()
+    }
+
+    pub(crate) fn center_route_target(&self, alias: &str) -> Option<(String, String)> {
+        self.center_routes
+            .borrow()
+            .get(alias)
+            .map(|route| (route.app_id.clone(), route.function_id.clone()))
     }
 
     pub(crate) fn take_center(&self) -> Option<Rc<StdioClient>> {
@@ -382,18 +403,171 @@ impl Mcp {
                 if function["id"] != *id || function["input_schema"]["type"] != "object" {
                     continue;
                 }
-                if self.has(alias) {
+                if self.has(alias) || routes.contains_key(*alias) {
                     return fail("duplicate MCP tool alias");
                 }
+                let manifest = result["manifest"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 256)
+                    .map(str::to_owned);
+                let (parameters, one_of_required) = simplify_tool_schema(&function["input_schema"]);
                 schemas.push(json!({"type":"function","function":{
-                    "name":alias,"description":description,"parameters":function["input_schema"]
+                    "name":alias,"description":description,"parameters":parameters
                 }}));
-                routes.insert((*alias).to_owned(), (app, *id));
+                routes.insert(
+                    (*alias).to_owned(),
+                    CenterRoute {
+                        app_id: app.to_owned(),
+                        function_id: (*id).to_owned(),
+                        manifest,
+                        one_of_required,
+                    },
+                );
+            }
+        }
+        // Dynamically discover all other installed/connected MCP Center apps so
+        // models can call their functions directly without multi-step meta-tool chains.
+        let mut overflow = false;
+        let mut app_ids = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..4 {
+            let mut arguments = json!({});
+            if let Some(next) = cursor.as_deref() {
+                arguments["cursor"] = json!(next);
+            }
+            let reply = client
+                .request(
+                    "tools/call",
+                    json!({"name": "enzui_apps", "arguments": arguments}),
+                )
+                .await;
+            let Ok(result) = reply.and_then(|reply| center_result(&reply)) else {
+                break;
+            };
+            if let Some(list) = result["apps"].as_array() {
+                for entry in list {
+                    if let Some(id) = entry["id"].as_str().filter(|id| !id.is_empty())
+                        && id != SETTINGS_APP
+                        && id != BROWSER_APP
+                    {
+                        app_ids.push(id.to_owned());
+                    }
+                }
+            }
+            cursor = result["next_cursor"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        if cursor.is_some() {
+            overflow = true;
+        }
+        app_ids.sort();
+        app_ids.dedup();
+
+        let mut direct_app_functions = 0usize;
+        for app_id in app_ids {
+            if direct_app_functions >= MAX_DIRECT_APP_FUNCTIONS {
+                overflow = true;
+                break;
+            }
+            let reply = client
+                .request(
+                    "tools/call",
+                    json!({"name": "enzui_functions", "arguments": {"app_id": app_id}}),
+                )
+                .await;
+            let Ok(result) = reply.and_then(|reply| center_result(&reply)) else {
+                continue;
+            };
+            if result["next_cursor"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+            {
+                overflow = true;
+            }
+            let mut func_ids: Vec<String> = result["functions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f["id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned))
+                .collect();
+            func_ids.sort();
+            func_ids.dedup();
+            if func_ids.len() > MAX_FUNCTIONS_PER_APP {
+                overflow = true;
+            }
+            for func_id in func_ids.into_iter().take(MAX_FUNCTIONS_PER_APP) {
+                if direct_app_functions >= MAX_DIRECT_APP_FUNCTIONS {
+                    overflow = true;
+                    break;
+                }
+                let reply = client
+                    .request(
+                        "tools/call",
+                        json!({
+                            "name": "enzui_function",
+                            "arguments": {"app_id": app_id, "function_id": func_id}
+                        }),
+                    )
+                    .await;
+                let Ok(result) = reply.and_then(|reply| center_result(&reply)) else {
+                    continue;
+                };
+                let function = &result["function"];
+                if function["id"] != func_id || function["input_schema"]["type"] != "object" {
+                    continue;
+                }
+                let Some(manifest) = result["manifest"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 256)
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                let Some(alias) = app_tool_alias(&app_id, &func_id) else {
+                    overflow = true;
+                    continue;
+                };
+                if self.has(&alias)
+                    || routes.contains_key(&alias)
+                    || APP_TOOLS.contains(&alias.as_str())
+                    || RESERVED_BUILTIN_TOOLS.contains(&alias.as_str())
+                {
+                    overflow = true;
+                    continue;
+                }
+                let raw_desc = function["description"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| function["title"].as_str())
+                    .unwrap_or("");
+                let description = sanitize_description(raw_desc, 300);
+                let (parameters, one_of_required) = simplify_tool_schema(&function["input_schema"]);
+                schemas.push(json!({"type": "function", "function": {
+                    "name": alias,
+                    "description": description,
+                    "parameters": parameters,
+                }}));
+                routes.insert(
+                    alias,
+                    CenterRoute {
+                        app_id: app_id.clone(),
+                        function_id: func_id,
+                        manifest: Some(manifest),
+                        one_of_required,
+                    },
+                );
+                direct_app_functions += 1;
             }
         }
         schemas.extend(app_schemas());
         self.schemas.borrow_mut().extend(schemas);
         self.center_routes.replace(routes);
+        self.center_overflow.set(overflow);
         self.center.replace(Some(client));
         Ok(())
     }
@@ -670,14 +844,36 @@ impl Mcp {
             }
             return Ok(result);
         }
-        let center_route = self.center_routes.borrow().get(alias).copied();
-        if let Some((app, id)) = center_route {
+        let center_route = self.center_routes.borrow().get(alias).cloned();
+        if let Some(route) = center_route {
             let client = self
                 .center
                 .borrow()
                 .clone()
                 .ok_or_else(|| ToolError(CENTER_UNAVAILABLE.into()))?;
-            return call_center(&client, app, id, arguments, None, require_once).await;
+            let mut arguments = arguments;
+            if route.app_id == SETTINGS_APP
+                && route.function_id == "desktop.open"
+                && let Some(obj) = arguments.as_object_mut()
+                && obj
+                    .get("folder")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.trim().is_empty())
+            {
+                obj.remove("folder");
+            }
+            if let Some(msg) = check_one_of_required(&route.one_of_required, &arguments) {
+                return Err(ToolError(msg));
+            }
+            return call_center(
+                &client,
+                &route.app_id,
+                &route.function_id,
+                arguments,
+                route.manifest.as_deref(),
+                require_once,
+            )
+            .await;
         }
         let route = self.routes.borrow().get(alias).cloned();
         let (client, name) = route.ok_or_else(|| ToolError("unknown MCP tool".into()))?;
@@ -696,11 +892,183 @@ impl Mcp {
             center.close_center().await;
         }
         self.center_routes.borrow_mut().clear();
+        self.center_overflow.set(false);
         self.inspected.borrow_mut().clear();
         self.routes.borrow_mut().clear();
         self.schemas.borrow_mut().clear();
         self.approval_identities.borrow_mut().clear();
     }
+}
+
+const MAX_DIRECT_APP_FUNCTIONS: usize = 16;
+const MAX_FUNCTIONS_PER_APP: usize = 8;
+
+const RESERVED_BUILTIN_TOOLS: &[&str] = &[
+    "web_fetch",
+    "local_time",
+    "files_list",
+    "file_read",
+    "file_write",
+    "file_rename",
+    "command",
+    "bash",
+    "add_extension",
+    "scratch_list",
+    "scratch_read",
+    "scratch_write",
+    "screenshot",
+];
+
+pub(crate) fn is_app_meta_tool(name: &str) -> bool {
+    APP_TOOLS.contains(&name)
+}
+
+fn app_slug(app_id: &str) -> String {
+    let segment = app_id.rsplit('.').next().unwrap_or(app_id);
+    let mut out = String::with_capacity(segment.len() + 4);
+    let mut prev_lower_or_digit = false;
+    for ch in segment.chars() {
+        if ch.is_ascii_uppercase() {
+            if prev_lower_or_digit && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+            prev_lower_or_digit = false;
+        } else if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            out.push(ch);
+            prev_lower_or_digit = true;
+        } else if !out.is_empty() && !out.ends_with('_') {
+            out.push('_');
+            prev_lower_or_digit = false;
+        }
+    }
+    out.trim_matches('_').to_owned()
+}
+
+fn sanitize_ident(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    out.trim_matches('_').to_owned()
+}
+
+pub(crate) fn app_tool_alias(app_id: &str, function_id: &str) -> Option<String> {
+    let slug = app_slug(app_id);
+    let func = sanitize_ident(function_id);
+    if func.is_empty() {
+        return None;
+    }
+    let combined = if slug.is_empty() || func == slug || func.starts_with(&format!("{slug}_")) {
+        func
+    } else {
+        format!("{slug}_{func}")
+    };
+    let mut alias = combined;
+    if alias.len() > 64 {
+        alias.truncate(64);
+        alias = alias.trim_end_matches('_').to_owned();
+    }
+    (!alias.is_empty()).then_some(alias)
+}
+
+fn sanitize_description(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_owned();
+    }
+    let mut end = trimmed.floor_char_boundary(max_bytes);
+    if let Some(space) = trimmed[..end].rfind(' ')
+        && space > max_bytes / 2
+    {
+        end = space;
+    }
+    trimmed[..end].trim_end().to_owned()
+}
+
+pub(crate) const INVALID_ONE_OF_PREFIX: &str = "Invalid arguments: provide exactly one of ";
+
+/// Removes top-level JSON Schema combinators (`oneOf`/`anyOf`/`allOf`) that
+/// break local model tool-call grammars, while extracting simple `oneOf`
+/// required-field alternatives so callers still receive exact feedback.
+fn simplify_tool_schema(schema: &Value) -> (Value, Vec<Vec<String>>) {
+    let mut cleaned = schema.clone();
+    let mut one_of_required = Vec::new();
+    if let Some(obj) = cleaned.as_object_mut() {
+        if let Some(branches) = obj.remove("oneOf").and_then(|v| v.as_array().cloned()) {
+            let mut parsed = Vec::new();
+            let mut valid = !branches.is_empty();
+            for branch in &branches {
+                if let Some(req) = branch.get("required").and_then(Value::as_array) {
+                    let fields: Vec<String> = req
+                        .iter()
+                        .filter_map(|v| {
+                            v.as_str()
+                                .filter(|s| {
+                                    !s.is_empty()
+                                        && s.len() <= 64
+                                        && s.bytes()
+                                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                                })
+                                .map(str::to_owned)
+                        })
+                        .collect();
+                    if fields.len() == req.len() && !fields.is_empty() {
+                        parsed.push(fields);
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid {
+                one_of_required = parsed;
+            }
+        }
+        obj.remove("anyOf");
+        obj.remove("allOf");
+    }
+    (cleaned, one_of_required)
+}
+
+fn check_one_of_required(groups: &[Vec<String>], arguments: &Value) -> Option<String> {
+    if groups.is_empty() {
+        return None;
+    }
+    let obj = arguments.as_object()?;
+    let matched = groups
+        .iter()
+        .filter(|fields| {
+            fields
+                .iter()
+                .all(|f| obj.get(f).is_some_and(|v| !v.is_null()))
+        })
+        .count();
+    if matched == 1 {
+        return None;
+    }
+    let labels: Vec<String> = groups.iter().map(|fields| fields.join("+")).collect();
+    Some(format!("{INVALID_ONE_OF_PREFIX}{}.", labels.join(" or ")))
 }
 
 pub(crate) const INSPECT_FIRST: &str =
@@ -884,11 +1252,37 @@ fn only_authenticated_center_routes_use_system_consent() {
     let mcp = Mcp::new(json!({})).unwrap();
     assert!(!mcp.uses_center("open_app"));
     assert!(!mcp.uses_center("enzui_call"));
-    mcp.center_routes
-        .borrow_mut()
-        .insert("open_app".into(), (SETTINGS_APP, "desktop.open"));
+    mcp.center_routes.borrow_mut().insert(
+        "open_app".into(),
+        CenterRoute {
+            app_id: SETTINGS_APP.into(),
+            function_id: "desktop.open".into(),
+            manifest: None,
+            one_of_required: Vec::new(),
+        },
+    );
     assert!(mcp.uses_center("open_app"));
     assert!(!mcp.uses_center("custom_action"));
+}
+
+#[test]
+fn app_tool_aliases_are_clean_and_non_stuttering() {
+    assert_eq!(
+        app_tool_alias("dev.enzim.Calendar", "create_event").as_deref(),
+        Some("calendar_create_event")
+    );
+    assert_eq!(
+        app_tool_alias("dev.enzim.Calendar", "calendar.list_events").as_deref(),
+        Some("calendar_list_events")
+    );
+    assert_eq!(
+        app_tool_alias("dev.enzim.TaskManager", "processes.list").as_deref(),
+        Some("task_manager_processes_list")
+    );
+    assert_eq!(
+        app_tool_alias("dev.enzim.Mail", "mail_search").as_deref(),
+        Some("mail_search")
+    );
 }
 
 #[test]
@@ -921,5 +1315,47 @@ fn unavailable_settings_are_not_broker_outages() {
     assert_eq!(
         center_result(&reply).unwrap_err().0,
         crate::device::UNAVAILABLE
+    );
+}
+
+#[test]
+fn simplify_tool_schema_strips_one_of_and_validates_alternatives() {
+    let raw = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "date", "start"],
+        "oneOf": [{"required": ["end"]}, {"required": ["duration_minutes"]}],
+        "properties": {
+            "title": {"type": "string"},
+            "date": {"type": "string"},
+            "start": {"type": "string"},
+            "end": {"type": "string"},
+            "duration_minutes": {"type": "integer"}
+        }
+    });
+    let (cleaned, one_of) = simplify_tool_schema(&raw);
+    assert!(cleaned.get("oneOf").is_none());
+    assert_eq!(one_of, vec![vec!["end"], vec!["duration_minutes"]]);
+    assert_eq!(
+        check_one_of_required(
+            &one_of,
+            &json!({"title": "Josh", "date": "2026-12-21", "start": "17:00"})
+        )
+        .as_deref(),
+        Some("Invalid arguments: provide exactly one of end or duration_minutes.")
+    );
+    assert!(
+        check_one_of_required(
+            &one_of,
+            &json!({"title": "Josh", "date": "2026-12-21", "start": "17:00", "duration_minutes": 60})
+        )
+        .is_none()
+    );
+    assert!(
+        check_one_of_required(
+            &one_of,
+            &json!({"title": "Josh", "date": "2026-12-21", "start": "17:00", "end": "18:00", "duration_minutes": 60})
+        )
+        .is_some()
     );
 }

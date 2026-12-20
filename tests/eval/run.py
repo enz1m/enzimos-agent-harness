@@ -41,6 +41,7 @@ parser.add_argument(
         "duration",
         "everyday",
         "daily",
+        "apps_everyday",
     ],
     default="dev",
 )
@@ -99,8 +100,26 @@ def matches(name, actual, expected):
         if "extension" in actual:
             actual["extension"] = actual["extension"].lower()
     if name == "open_app":
-        actual = {k: str(v).lower() for k, v in actual.items()}
+        actual = {k: str(v).lower() for k, v in actual.items() if not (k == "folder" and str(v).strip() == "")}
         expected = {k: v.lower() for k, v in expected.items()}
+    if name == "calendar_create_event":
+        if actual.get("date") != expected.get("date") or actual.get("start") != expected.get("start"):
+            return False
+        if expected["title"].lower() not in str(actual.get("title", "")).lower():
+            return False
+        has_end = isinstance(actual.get("end"), str) and bool(re.match(r"^([01][0-9]|2[0-3]):[0-5][0-9]$", actual["end"]))
+        has_dur = isinstance(actual.get("duration_minutes"), int) and 15 <= actual["duration_minutes"] <= 1440
+        if has_end == has_dur:
+            return False
+        if "duration_minutes" in expected:
+            if has_dur:
+                return actual["duration_minutes"] == expected["duration_minutes"]
+            sh, sm = map(int, actual["start"].split(":"))
+            eh, em = map(int, actual["end"].split(":"))
+            return (eh * 60 + em) - (sh * 60 + sm) == expected["duration_minutes"]
+        if "end" in expected:
+            return has_end and actual["end"] == expected["end"]
+        return True
     return actual == expected
 
 

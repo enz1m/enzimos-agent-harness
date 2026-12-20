@@ -22,6 +22,7 @@ parser.add_argument(
         "duration",
         "everyday",
         "daily",
+        "apps_everyday",
     ],
     default="dev",
 )

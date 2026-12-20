@@ -20,8 +20,21 @@ with tempfile.TemporaryDirectory() as tmp:
     text = runtime.read_text()
     start = text.index("    let arguments = match arguments {", text.index("async fn invoke("))
     end = text.index("\n}", start)
+    mcp_src = (root / "src/mcp.rs").read_text()
+    has_center_route = "struct CenterRoute" in mcp_src
+    one_of_guard = (
+        """
+    if let Some(mcp) = mcp
+        && let Some(msg) = mcp.check_fixture_one_of(name, &arguments)
+    {
+        return Err(ToolError(msg));
+    }"""
+        if has_center_route
+        else ""
+    )
     text = (
         text[:start]
+        + one_of_guard
         + """
     let reply = exchange(json!({"invoke":name,"args":arguments}));
     if reply["declined"] == true { return fail(ACTION_DECLINED); }
@@ -31,7 +44,39 @@ with tempfile.TemporaryDirectory() as tmp:
     )
     runtime.write_text(text + (here / "driver.rs").read_text())
     with (root / "src/mcp.rs").open("a") as out:
-        out.write("""
+        if has_center_route:
+            out.write("""
+impl Mcp {
+    pub(crate) fn fixture_tools(&self, tools: &Value) {
+        for tool in tools.as_array().unwrap() {
+            let mut tool = tool.clone();
+            let name = tool["function"]["name"].as_str().unwrap().to_owned();
+            if let Some((_, _, description)) = CENTER_TOOLS.iter().find(|t| t.0 == name) {
+                tool["function"]["description"] = json!(description);
+            }
+            let (params, one_of_required) = simplify_tool_schema(&tool["function"]["parameters"]);
+            tool["function"]["parameters"] = params;
+            self.center_routes.borrow_mut().insert(
+                name,
+                CenterRoute {
+                    app_id: "fixture".into(),
+                    function_id: "fixture".into(),
+                    manifest: None,
+                    one_of_required,
+                },
+            );
+            self.schemas.borrow_mut().push(tool);
+        }
+    }
+
+    pub(crate) fn check_fixture_one_of(&self, alias: &str, arguments: &Value) -> Option<String> {
+        let route = self.center_routes.borrow().get(alias).cloned()?;
+        check_one_of_required(&route.one_of_required, arguments)
+    }
+}
+""")
+        else:
+            out.write("""
 impl Mcp {
     pub(crate) fn fixture_tools(&self, tools: &Value) {
         for tool in tools.as_array().unwrap() {

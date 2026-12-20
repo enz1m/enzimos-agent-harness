@@ -1018,7 +1018,12 @@ impl Service {
             let _ = mcp.start_center(true, None).await;
         }
         let prefix = model.as_deref().and_then(|model| {
-            runtime::static_prefix(model, &mcp.schemas.borrow(), self.scratch.is_some())
+            runtime::static_prefix(
+                model,
+                &mcp.schemas.borrow(),
+                mcp.has_center_overflow(),
+                self.scratch.is_some(),
+            )
         });
         mcp.close().await;
         if self.active.get() != 0 {
