@@ -1015,7 +1015,7 @@ impl Service {
         };
         let mcp = Mcp::new(json!({}))?;
         if !crate::device::legacy_enabled() {
-            let _ = mcp.start_center(true).await;
+            let _ = mcp.start_center(true, None).await;
         }
         let prefix = model.as_deref().and_then(|model| {
             runtime::static_prefix(model, &mcp.schemas.borrow(), self.scratch.is_some())
@@ -1194,8 +1194,12 @@ impl Service {
                     mcp.start().await?;
                     let configured = !mcp.schemas.borrow().is_empty();
                     if verified_desktop && !crate::device::legacy_enabled() {
+                        let previous = session.borrow_mut().center_client.take();
                         let _ = mcp
-                            .start_center(local || crate::local::Task::uses_browser(&prompt))
+                            .start_center(
+                                local || crate::local::Task::uses_browser(&prompt),
+                                previous,
+                            )
                             .await;
                     }
                     let active = (!mcp.schemas.borrow().is_empty()).then_some(&*mcp);
@@ -1372,6 +1376,11 @@ impl Service {
             if outcome.is_some() {
                 let _ = Self::send(writer, &json!({"event": event})).await;
             }
+        }
+        // The broker binds chat grants to the stdio process. Cancelled turns
+        // must close it so outstanding consent requests are withdrawn.
+        if verified_desktop && matches!(&outcome, Some(Ok(Ok(())))) {
+            session.borrow_mut().center_client = mcp.take_center();
         }
         mcp.close().await;
         {

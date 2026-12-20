@@ -263,6 +263,7 @@ pub struct Mcp {
     pub schemas: RefCell<Vec<Value>>,
     center: RefCell<Option<Rc<StdioClient>>>,
     center_routes: RefCell<BTreeMap<String, (&'static str, &'static str)>>,
+    inspected: RefCell<BTreeMap<(String, String), String>>,
     approval_identities: RefCell<BTreeMap<String, String>>,
 }
 
@@ -293,6 +294,7 @@ impl Mcp {
             schemas: RefCell::new(vec![]),
             center: RefCell::default(),
             center_routes: RefCell::default(),
+            inspected: RefCell::default(),
             approval_identities: RefCell::default(),
         })
     }
@@ -303,6 +305,7 @@ impl Mcp {
 
     pub(crate) fn uses_center(&self, alias: &str) -> bool {
         self.center_routes.borrow().contains_key(alias)
+            || (self.center.borrow().is_some() && APP_TOOLS.contains(&alias))
     }
 
     /// Only the system route authorizes this exact app launch. Folder opens,
@@ -315,7 +318,25 @@ impl Mcp {
                 .is_some_and(|app| !app.trim().is_empty())
     }
 
-    pub(crate) async fn start_center(&self, browser: bool) -> Result<()> {
+    pub(crate) fn take_center(&self) -> Option<Rc<StdioClient>> {
+        self.center
+            .take()
+            .filter(|client| client.group.get().is_some())
+    }
+
+    pub(crate) async fn start_center(
+        &self,
+        browser: bool,
+        previous: Option<Rc<StdioClient>>,
+    ) -> Result<()> {
+        let client = match previous {
+            Some(client) => client,
+            None => Self::connect_center().await?,
+        };
+        self.discover_center(client, browser).await
+    }
+
+    async fn connect_center() -> Result<Rc<StdioClient>> {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR")
             .map(std::path::PathBuf::from)
             .filter(|path| path.is_absolute())
@@ -341,6 +362,10 @@ impl Mcp {
             &Value::Null,
         )?;
         client.start().await?;
+        Ok(client)
+    }
+
+    async fn discover_center(&self, client: Rc<StdioClient>, browser: bool) -> Result<()> {
         let mut schemas = Vec::new();
         let mut routes = BTreeMap::new();
         // Inspection is independent of the prompt and preserves the order of the model prefix.
@@ -361,17 +386,11 @@ impl Mcp {
                     .await;
                 let result = reply.and_then(|reply| center_result(&reply));
                 let Ok(result) = result else {
-                    if app == SETTINGS_APP {
-                        return fail(CENTER_UNAVAILABLE);
-                    }
-                    break;
+                    continue;
                 };
                 let function = &result["function"];
                 if function["id"] != *id || function["input_schema"]["type"] != "object" {
-                    if app == SETTINGS_APP {
-                        return fail(CENTER_UNAVAILABLE);
-                    }
-                    break;
+                    continue;
                 }
                 if self.has(alias) {
                     return fail("duplicate MCP tool alias");
@@ -382,6 +401,7 @@ impl Mcp {
                 routes.insert((*alias).to_owned(), (app, *id));
             }
         }
+        schemas.extend(app_schemas());
         self.schemas.borrow_mut().extend(schemas);
         self.center_routes.replace(routes);
         self.center.replace(Some(client));
@@ -584,11 +604,72 @@ impl Mcp {
         Ok(())
     }
 
+    fn remember_function(&self, args: &Value, result: &Value) -> Result<()> {
+        let (app, id) = app_target(args)?;
+        if result["app_id"] != app
+            || result["function"]["id"] != id
+            || result["function"]["input_schema"]["type"] != "object"
+        {
+            return fail("invalid app function");
+        }
+        let manifest = result["manifest"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .ok_or_else(|| ToolError("invalid app manifest".into()))?;
+        self.inspected
+            .borrow_mut()
+            .insert((app, id), manifest.to_owned());
+        Ok(())
+    }
+
+    fn inspected_route(&self, args: &Value) -> Result<(String, String, String)> {
+        let key = app_target(args)?;
+        if !args["arguments"].is_object() {
+            return fail("invalid app arguments");
+        }
+        let manifest = self
+            .inspected
+            .borrow()
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| ToolError(INSPECT_FIRST.into()))?;
+        Ok((key.0, key.1, manifest))
+    }
+
     /// Calls one discovered tool.
     ///
     /// # Errors
     /// Returns an error for an unknown tool, a refused call or transport failure.
     pub async fn call(&self, alias: &str, arguments: Value) -> Result<Value> {
+        if APP_TOOLS.contains(&alias) {
+            let client = self
+                .center
+                .borrow()
+                .clone()
+                .ok_or_else(|| ToolError(CENTER_UNAVAILABLE.into()))?;
+            if alias == "enzui_call" {
+                let (app, id, manifest) = self.inspected_route(&arguments)?;
+                return call_center(
+                    &client,
+                    &app,
+                    &id,
+                    arguments["arguments"].clone(),
+                    Some(&manifest),
+                )
+                .await;
+            }
+            if arguments.get("commit_reports").is_some() {
+                return fail("invalid app discovery arguments");
+            }
+            let reply = client
+                .request("tools/call", json!({"name":alias,"arguments":arguments}))
+                .await?;
+            let result = center_result(&reply)?;
+            if alias == "enzui_function" {
+                self.remember_function(&arguments, &result)?;
+            }
+            return Ok(result);
+        }
         let center_route = self.center_routes.borrow().get(alias).copied();
         if let Some((app, id)) = center_route {
             let client = self
@@ -596,7 +677,7 @@ impl Mcp {
                 .borrow()
                 .clone()
                 .ok_or_else(|| ToolError(CENTER_UNAVAILABLE.into()))?;
-            return call_center(&client, app, id, arguments).await;
+            return call_center(&client, app, id, arguments, None).await;
         }
         let route = self.routes.borrow().get(alias).cloned();
         let (client, name) = route.ok_or_else(|| ToolError("unknown MCP tool".into()))?;
@@ -615,10 +696,71 @@ impl Mcp {
             center.close_center().await;
         }
         self.center_routes.borrow_mut().clear();
+        self.inspected.borrow_mut().clear();
         self.routes.borrow_mut().clear();
         self.schemas.borrow_mut().clear();
         self.approval_identities.borrow_mut().clear();
     }
+}
+
+pub(crate) const INSPECT_FIRST: &str =
+    "Inspect this app function with enzui_function before calling it.";
+pub(crate) fn is_discovery(name: &str) -> bool {
+    matches!(name, "enzui_apps" | "enzui_functions" | "enzui_function")
+}
+
+const APP_TOOLS: [&str; 4] = [
+    "enzui_apps",
+    "enzui_functions",
+    "enzui_function",
+    "enzui_call",
+];
+
+fn app_target(args: &Value) -> Result<(String, String)> {
+    let field = |key: &str| {
+        args[key]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| ToolError("invalid app target".into()))
+    };
+    Ok((field("app_id")?, field("function_id")?))
+}
+
+fn app_schemas() -> Vec<Value> {
+    let text = json!({"type":"string"});
+    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
+        json!({
+            "type":"function","function":{"name":name,"description":description,
+            "parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}
+        })
+    };
+    vec![
+        tool(
+            "enzui_apps",
+            "Discover available apps. Use next_cursor for more.",
+            json!({"query":text,"cursor":text}),
+            &[],
+        ),
+        tool(
+            "enzui_functions",
+            "List an app's functions. Use next_cursor for more.",
+            json!({"app_id":text,"query":text,"cursor":text}),
+            &["app_id"],
+        ),
+        tool(
+            "enzui_function",
+            "Inspect a function's input schema before calling it.",
+            json!({"app_id":text,"function_id":text}),
+            &["app_id", "function_id"],
+        ),
+        tool(
+            "enzui_call",
+            "Call an inspected app function with its required arguments.",
+            json!({"app_id":text,"function_id":text,"arguments":{"type":"object"}}),
+            &["app_id", "function_id", "arguments"],
+        ),
+    ]
 }
 
 const SETTINGS_APP: &str = "dev.enzim.Settings";
@@ -703,10 +845,19 @@ fn center_result(reply: &Value) -> Result<Value> {
         .ok_or_else(|| ToolError(CENTER_UNAVAILABLE.into()))
 }
 
-async fn call_center(client: &StdioClient, app: &str, id: &str, arguments: Value) -> Result<Value> {
-    let request = json!({"name":"enzui_call","arguments":{
+async fn call_center(
+    client: &StdioClient,
+    app: &str,
+    id: &str,
+    arguments: Value,
+    manifest: Option<&str>,
+) -> Result<Value> {
+    let mut request = json!({"name":"enzui_call","arguments":{
         "app_id":app, "function_id":id, "arguments":arguments,
     }});
+    if let Some(manifest) = manifest {
+        request["arguments"]["expected_manifest"] = json!(manifest);
+    }
     // Matches the MCP Center's longest call so the user has time to read the consent dialog.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     loop {
@@ -737,4 +888,28 @@ fn only_center_app_launches_share_the_system_review() {
         .borrow_mut()
         .insert("open_app".into(), (BROWSER_APP, "desktop.open"));
     assert!(!mcp.system_app_launch("open_app", &app));
+}
+
+#[test]
+fn app_calls_require_matching_inspection_in_the_current_turn() {
+    let mcp = Mcp::new(json!({})).unwrap();
+    let mut args =
+        json!({"app_id":"dev.enzim.Calendar","function_id":"create_event","arguments":{}});
+    let mut reply = json!({"app_id":"dev.enzim.Calendar","function":{"id":"list_events","input_schema":{"type":"object"}},"manifest":"version1"});
+    assert!(mcp.remember_function(&args, &reply).is_err());
+    assert!(mcp.inspected_route(&args).is_err());
+    reply["function"]["id"] = json!("create_event");
+    mcp.remember_function(&args, &reply).unwrap();
+    args["expected_manifest"] = json!("forged");
+    assert_eq!(mcp.inspected_route(&args).unwrap().2, "version1");
+    args["app_id"] = json!("dev.enzim.Mail");
+    assert!(mcp.inspected_route(&args).is_err());
+    assert!(!mcp.has("enzui_call"));
+    assert_eq!(
+        app_schemas()
+            .iter()
+            .map(|s| s["function"]["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        APP_TOOLS
+    );
 }
