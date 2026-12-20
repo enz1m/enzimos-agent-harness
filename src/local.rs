@@ -202,7 +202,7 @@ pub(crate) struct Profile {
 
 impl Profile {
     // Leave room for template framing and output in the runtime’s 4,608-token default context.
-    pub(crate) const MESSAGE_BYTES: usize = 10 * 1024;
+    pub(crate) const MESSAGE_BYTES: usize = 11 * 1024;
     pub(crate) const RESULT_BYTES: usize = 3 * 1024;
     pub(crate) const VISION_MODEL: &str = "lfm3-vl-2b";
 

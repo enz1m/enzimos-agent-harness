@@ -263,6 +263,21 @@ struct CenterRoute {
     one_of_required: Vec<Vec<String>>,
 }
 
+#[derive(Clone, Debug)]
+struct OverflowTool {
+    slug: String,
+    schema: Value,
+}
+
+#[derive(Clone, Debug)]
+struct DiscoveredFunction {
+    id: String,
+    title: String,
+    description: String,
+    input_schema: Value,
+    manifest: Option<String>,
+}
+
 /// Explicitly enabled servers for one turn; every call needs harness approval.
 pub struct Mcp {
     servers: Value,
@@ -271,6 +286,7 @@ pub struct Mcp {
     pub schemas: RefCell<Vec<Value>>,
     center: RefCell<Option<Rc<StdioClient>>>,
     center_routes: RefCell<BTreeMap<String, CenterRoute>>,
+    center_overflow_tools: RefCell<Vec<OverflowTool>>,
     center_overflow: Cell<bool>,
     inspected: RefCell<BTreeMap<(String, String), String>>,
     approval_identities: RefCell<BTreeMap<String, String>>,
@@ -303,6 +319,7 @@ impl Mcp {
             schemas: RefCell::new(vec![]),
             center: RefCell::default(),
             center_routes: RefCell::default(),
+            center_overflow_tools: RefCell::default(),
             center_overflow: Cell::new(false),
             inspected: RefCell::default(),
             approval_identities: RefCell::default(),
@@ -320,6 +337,23 @@ impl Mcp {
 
     pub(crate) fn has_center_overflow(&self) -> bool {
         self.center_overflow.get()
+    }
+
+    pub(crate) fn boosted_center_schemas(&self, prompt: &str) -> Vec<Value> {
+        let overflow = self.center_overflow_tools.borrow();
+        if overflow.is_empty() {
+            return Vec::new();
+        }
+        let words = prompt_words(prompt);
+        if words.is_empty() {
+            return Vec::new();
+        }
+        overflow
+            .iter()
+            .filter(|tool| prompt_matches_app_slug(&tool.slug, &words))
+            .take(MAX_BOOST_APP_FUNCTIONS)
+            .map(|tool| tool.schema.clone())
+            .collect()
     }
 
     pub(crate) fn center_route_target(&self, alias: &str) -> Option<(String, String)> {
@@ -474,15 +508,9 @@ impl Mcp {
                 .then_with(|| a.cmp(b))
         });
         app_ids.dedup();
-        let slugs = resolve_app_slugs(&app_ids);
 
-        let mut direct_app_functions = 0usize;
+        let mut app_catalog: Vec<(String, Vec<DiscoveredFunction>)> = Vec::new();
         for app_id in app_ids {
-            if direct_app_functions >= MAX_DIRECT_APP_FUNCTIONS {
-                overflow = true;
-                break;
-            }
-            let slug = slugs.get(&app_id).map_or("", String::as_str);
             let reply = client
                 .request(
                     "tools/call",
@@ -498,22 +526,20 @@ impl Mcp {
             {
                 overflow = true;
             }
-            let mut func_ids: Vec<String> = result["functions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|f| f["id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned))
-                .collect();
-            func_ids.sort();
-            func_ids.dedup();
+            let mut seen_ids = HashSet::new();
+            let mut func_ids = Vec::new();
+            for f in result["functions"].as_array().into_iter().flatten() {
+                if let Some(id) = f["id"].as_str().filter(|id| !id.is_empty())
+                    && seen_ids.insert(id.to_owned())
+                {
+                    func_ids.push(id.to_owned());
+                }
+            }
             if func_ids.len() > MAX_FUNCTIONS_PER_APP {
                 overflow = true;
             }
+            let mut functions = Vec::new();
             for func_id in func_ids.into_iter().take(MAX_FUNCTIONS_PER_APP) {
-                if direct_app_functions >= MAX_DIRECT_APP_FUNCTIONS {
-                    overflow = true;
-                    break;
-                }
                 let reply = client
                     .request(
                         "tools/call",
@@ -540,44 +566,37 @@ impl Mcp {
                 else {
                     continue;
                 };
-                let Some(alias) = app_tool_alias_for_slug(slug, &func_id) else {
-                    overflow = true;
-                    continue;
-                };
-                if self.has(&alias)
-                    || routes.contains_key(&alias)
-                    || is_reserved_tool_alias(&alias)
-                {
-                    overflow = true;
-                    continue;
-                }
-                let raw_desc = function["description"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| function["title"].as_str())
-                    .unwrap_or("");
-                let description = sanitize_description(raw_desc, 300);
-                let (parameters, one_of_required) = simplify_tool_schema(&function["input_schema"]);
-                schemas.push(json!({"type": "function", "function": {
-                    "name": alias,
-                    "description": description,
-                    "parameters": parameters,
-                }}));
-                routes.insert(
-                    alias,
-                    CenterRoute {
-                        app_id: app_id.clone(),
-                        function_id: func_id,
-                        manifest: Some(manifest),
-                        one_of_required,
-                    },
-                );
-                direct_app_functions += 1;
+                functions.push(DiscoveredFunction {
+                    id: func_id,
+                    title: function["title"].as_str().unwrap_or_default().to_owned(),
+                    description: function["description"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    input_schema: function["input_schema"].clone(),
+                    manifest: Some(manifest),
+                });
+            }
+            if !functions.is_empty() {
+                app_catalog.push((app_id, functions));
             }
         }
+        let existing: HashSet<String> = self
+            .routes
+            .borrow()
+            .keys()
+            .chain(routes.keys())
+            .cloned()
+            .collect();
+        let (direct_schemas, overflow_tools, app_routes, app_overflow) =
+            select_app_tools(&app_catalog, &existing);
+        overflow |= app_overflow;
+        schemas.extend(direct_schemas);
+        routes.extend(app_routes);
         schemas.extend(app_schemas());
         self.schemas.borrow_mut().extend(schemas);
         self.center_routes.replace(routes);
+        self.center_overflow_tools.replace(overflow_tools);
         self.center_overflow.set(overflow);
         self.center.replace(Some(client));
         Ok(())
@@ -903,6 +922,7 @@ impl Mcp {
             center.close_center().await;
         }
         self.center_routes.borrow_mut().clear();
+        self.center_overflow_tools.borrow_mut().clear();
         self.center_overflow.set(false);
         self.inspected.borrow_mut().clear();
         self.routes.borrow_mut().clear();
@@ -911,9 +931,164 @@ impl Mcp {
     }
 }
 
-const MAX_DIRECT_APP_FUNCTIONS: usize = 16;
+const MAX_DIRECT_APP_FUNCTIONS: usize = 32;
 const MAX_FUNCTIONS_PER_APP: usize = 8;
+const MAX_BOOST_APP_FUNCTIONS: usize = 8;
+const MAX_TOOL_DESCRIPTION_BYTES: usize = 96;
+const MAX_PARAM_DESCRIPTION_BYTES: usize = 64;
 const FIRST_PARTY_PREFIX: &str = "dev.enzim.";
+
+fn prompt_words(prompt: &str) -> HashSet<String> {
+    let mut words = HashSet::new();
+    let mut current = String::new();
+    for ch in prompt.chars() {
+        if ch.is_ascii_alphanumeric() {
+            current.push(ch.to_ascii_lowercase());
+        } else if !current.is_empty() {
+            words.insert(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        words.insert(current);
+    }
+    words
+}
+
+fn app_boost_keywords(slug: &str) -> &'static [&'static str] {
+    match slug {
+        "calendar" => &[
+            "calendar", "event", "events", "meeting", "meetings", "appointment", "appointments",
+            "schedule", "reschedule", "agenda",
+        ],
+        "clock" => &[
+            "clock", "timer", "timers", "alarm", "alarms", "countdown", "stopwatch",
+        ],
+        "files" => &[
+            "file", "files", "folder", "folders", "directory", "trash", "rename", "downloads",
+            "documents",
+        ],
+        "mail" => &[
+            "mail", "email", "emails", "inbox", "mailbox", "mailboxes", "unread", "draft",
+            "reply", "subject", "archive",
+        ],
+        "maps" => &[
+            "map", "maps", "directions", "route", "navigate", "navigation", "address", "nearby",
+            "place", "places",
+        ],
+        "messages" => &[
+            "message", "messages", "chat", "chats", "sms", "dm", "conversation", "conversations",
+            "room", "rooms", "texting",
+        ],
+        "music" => &[
+            "music", "song", "songs", "track", "tracks", "playlist", "playlists", "queue",
+            "pause", "skip", "playback", "artist", "album",
+        ],
+        "photos" => &[
+            "photo", "photos", "picture", "pictures", "image", "images", "gallery", "album",
+            "albums",
+        ],
+        "text" => &["note", "notes", "text", "document", "documents", "append", "editor"],
+        "weather" => &["weather", "forecast", "temperature", "rain", "humidity", "wind"],
+        "calculator" => &["calculator", "calculate", "compute", "math", "equation"],
+        _ => &[],
+    }
+}
+
+fn prompt_matches_app_slug(slug: &str, words: &HashSet<String>) -> bool {
+    if slug.split('_').any(|part| part.len() >= 3 && words.contains(part)) {
+        return true;
+    }
+    app_boost_keywords(slug)
+        .iter()
+        .any(|kw| words.contains(*kw))
+}
+
+/// Fills up to `MAX_DIRECT_APP_FUNCTIONS` slots round-robin across installed apps
+/// so every app gets its core tools in the baseline prompt; remaining tools are
+/// kept in `OverflowTool` order for additive keyword boosting.
+fn select_app_tools(
+    catalog: &[(String, Vec<DiscoveredFunction>)],
+    existing: &HashSet<String>,
+) -> (
+    Vec<Value>,
+    Vec<OverflowTool>,
+    BTreeMap<String, CenterRoute>,
+    bool,
+) {
+    let mut apps: Vec<(&String, &Vec<DiscoveredFunction>)> =
+        catalog.iter().map(|(id, funcs)| (id, funcs)).collect();
+    apps.sort_by(|(a, _), (b, _)| {
+        (!a.starts_with(FIRST_PARTY_PREFIX))
+            .cmp(&(!b.starts_with(FIRST_PARTY_PREFIX)))
+            .then_with(|| a.cmp(b))
+    });
+    let app_ids: Vec<String> = apps.iter().map(|(id, _)| (*id).clone()).collect();
+    let slugs = resolve_app_slugs(&app_ids);
+
+    let mut direct_schemas = Vec::new();
+    let mut overflow_tools = Vec::new();
+    let mut routes = BTreeMap::new();
+    let mut overflow = false;
+
+    for round in 0..MAX_FUNCTIONS_PER_APP {
+        let mut any_in_round = false;
+        for (app_id, funcs) in &apps {
+            if funcs.len() > MAX_FUNCTIONS_PER_APP {
+                overflow = true;
+            }
+            let Some(func) = funcs.get(round) else {
+                continue;
+            };
+            any_in_round = true;
+            let slug = slugs.get(*app_id).map_or("", String::as_str);
+            let Some(alias) = app_tool_alias_for_slug(slug, &func.id) else {
+                overflow = true;
+                continue;
+            };
+            if existing.contains(&alias)
+                || routes.contains_key(&alias)
+                || is_reserved_tool_alias(&alias)
+            {
+                overflow = true;
+                continue;
+            }
+            let raw_desc = if !func.description.trim().is_empty() {
+                func.description.as_str()
+            } else {
+                func.title.as_str()
+            };
+            let description = sanitize_description(raw_desc, MAX_TOOL_DESCRIPTION_BYTES);
+            let (parameters, one_of_required) = simplify_tool_schema(&func.input_schema);
+            let schema = json!({"type": "function", "function": {
+                "name": alias,
+                "description": description,
+                "parameters": parameters,
+            }});
+            routes.insert(
+                alias,
+                CenterRoute {
+                    app_id: (*app_id).clone(),
+                    function_id: func.id.clone(),
+                    manifest: func.manifest.clone(),
+                    one_of_required,
+                },
+            );
+            if direct_schemas.len() < MAX_DIRECT_APP_FUNCTIONS {
+                direct_schemas.push(schema);
+            } else {
+                overflow = true;
+                overflow_tools.push(OverflowTool {
+                    slug: slug.to_owned(),
+                    schema,
+                });
+            }
+        }
+        if !any_in_round {
+            break;
+        }
+    }
+    (direct_schemas, overflow_tools, routes, overflow)
+}
 
 const RESERVED_BUILTIN_TOOLS: &[&str] = &[
     "web_fetch",
@@ -1074,9 +1249,65 @@ fn sanitize_description(raw: &str, max_bytes: usize) -> String {
 
 pub(crate) const INVALID_ONE_OF_PREFIX: &str = "Invalid arguments: provide exactly one of ";
 
+fn compact_schema_value(value: &mut Value, depth: usize) {
+    if depth > 6 {
+        return;
+    }
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "additionalProperties",
+        "minLength",
+        "maxLength",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "pattern",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        "format",
+        "title",
+        "$schema",
+        "default",
+        "examples",
+    ] {
+        obj.remove(key);
+    }
+    if obj
+        .get("required")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        obj.remove("required");
+    }
+    if depth > 0
+        && let Some(desc) = obj.get("description").and_then(Value::as_str)
+    {
+        let compact = sanitize_description(desc, MAX_PARAM_DESCRIPTION_BYTES);
+        if compact.is_empty() {
+            obj.remove("description");
+        } else {
+            obj.insert("description".to_owned(), Value::String(compact));
+        }
+    }
+    if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
+        for prop in props.values_mut() {
+            compact_schema_value(prop, depth + 1);
+        }
+    }
+    if let Some(items) = obj.get_mut("items") {
+        compact_schema_value(items, depth + 1);
+    }
+}
+
 /// Removes top-level JSON Schema combinators (`oneOf`/`anyOf`/`allOf`) that
-/// break local model tool-call grammars, while extracting simple `oneOf`
-/// required-field alternatives so callers still receive exact feedback.
+/// break local model tool-call grammars, strips non-essential validation
+/// metadata from model-facing schemas (the broker still validates the full
+/// manifest schema), and extracts simple `oneOf` required-field alternatives
+/// so callers still receive exact feedback.
 fn simplify_tool_schema(schema: &Value) -> (Value, Vec<Vec<String>>) {
     let mut cleaned = schema.clone();
     let mut one_of_required = Vec::new();
@@ -1117,6 +1348,7 @@ fn simplify_tool_schema(schema: &Value) -> (Value, Vec<Vec<String>>) {
         obj.remove("anyOf");
         obj.remove("allOf");
     }
+    compact_schema_value(&mut cleaned, 0);
     (cleaned, one_of_required)
 }
 
@@ -1478,4 +1710,113 @@ fn simplify_tool_schema_strips_one_of_and_validates_alternatives() {
         )
         .is_some()
     );
+    assert!(cleaned.get("additionalProperties").is_none());
+}
+
+#[test]
+fn simplify_tool_schema_strips_validation_metadata_and_compacts_descriptions() {
+    let raw = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "title": "CreateEventArgs",
+        "required": ["title"],
+        "properties": {
+            "title": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "pattern": "^.+$",
+                "description": "A very long parameter description that explains way more than sixty four bytes of detail for the model"
+            },
+            "duration_minutes": {
+                "type": "integer",
+                "minimum": 15,
+                "maximum": 1440,
+                "default": 60
+            }
+        }
+    });
+    let (cleaned, _) = simplify_tool_schema(&raw);
+    assert!(cleaned.get("additionalProperties").is_none());
+    assert!(cleaned.get("title").is_none());
+    let title = &cleaned["properties"]["title"];
+    assert_eq!(title["type"], "string");
+    assert!(title.get("minLength").is_none());
+    assert!(title.get("maxLength").is_none());
+    assert!(title.get("pattern").is_none());
+    assert!(
+        title["description"].as_str().unwrap().len() <= MAX_PARAM_DESCRIPTION_BYTES
+    );
+    let dur = &cleaned["properties"]["duration_minutes"];
+    assert_eq!(dur["type"], "integer");
+    assert!(dur.get("minimum").is_none());
+    assert!(dur.get("maximum").is_none());
+    assert!(dur.get("default").is_none());
+}
+
+#[test]
+fn round_robin_selection_gives_every_app_core_tools_and_boost_is_additive() {
+    let make_func = |id: &str| DiscoveredFunction {
+        id: id.to_owned(),
+        title: id.to_owned(),
+        description: format!("Function {id} with a reasonably descriptive sentence that is well under or over the ninety six byte compaction threshold for testing."),
+        input_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
+        manifest: Some("v1".to_owned()),
+    };
+    // 10 apps x 5 functions = 50 total (> MAX_DIRECT_APP_FUNCTIONS = 32).
+    let apps = [
+        "dev.enzim.Calendar",
+        "dev.enzim.Clock",
+        "dev.enzim.Files",
+        "dev.enzim.Mail",
+        "dev.enzim.Maps",
+        "dev.enzim.Messages",
+        "dev.enzim.Music",
+        "dev.enzim.Photos",
+        "dev.enzim.Text",
+        "dev.enzim.Weather",
+    ];
+    let catalog: Vec<(String, Vec<DiscoveredFunction>)> = apps
+        .iter()
+        .map(|app| {
+            (
+                (*app).to_owned(),
+                (1..=5).map(|i| make_func(&format!("fn_{i}"))).collect(),
+            )
+        })
+        .collect();
+    let (direct, overflow_tools, routes, overflow) = select_app_tools(&catalog, &HashSet::new());
+    assert!(overflow);
+    assert_eq!(direct.len(), MAX_DIRECT_APP_FUNCTIONS);
+    assert_eq!(overflow_tools.len(), 50 - MAX_DIRECT_APP_FUNCTIONS);
+    assert_eq!(routes.len(), 50);
+    // Every app must have at least 3 direct functions in round-robin order.
+    for slug in [
+        "calendar", "clock", "files", "mail", "maps", "messages", "music", "photos", "text",
+        "weather",
+    ] {
+        let count = direct
+            .iter()
+            .filter(|s| s["function"]["name"].as_str().unwrap().starts_with(slug))
+            .count();
+        assert!(count >= 3, "app {slug} only got {count} direct tools");
+    }
+    // Every advertised description is compacted to <= MAX_TOOL_DESCRIPTION_BYTES.
+    for schema in &direct {
+        assert!(
+            schema["function"]["description"].as_str().unwrap().len() <= MAX_TOOL_DESCRIPTION_BYTES
+        );
+    }
+    // Additive keyword boost adds matching app's overflow tools without removing baseline tools.
+    let mcp = Mcp::new(json!({})).unwrap();
+    mcp.center_overflow_tools.replace(overflow_tools);
+    let weather_boost = mcp.boosted_center_schemas("What is the weather forecast tomorrow?");
+    assert!(!weather_boost.is_empty());
+    assert!(weather_boost.len() <= MAX_BOOST_APP_FUNCTIONS);
+    assert!(
+        weather_boost
+            .iter()
+            .all(|s| s["function"]["name"].as_str().unwrap().starts_with("weather_"))
+    );
+    assert!(mcp.boosted_center_schemas("Hello there!").is_empty());
 }

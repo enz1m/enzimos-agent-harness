@@ -260,7 +260,7 @@
         {
           "id": "update_event",
           "title": "Update an event",
-          "description": "Modify an existing calendar event (rename, move date, change start/end/duration, or update location). Identify the event by event_id from list_events/create_event, or by match_title (with optional match_date YYYY-MM-DD when unambiguous).",
+          "description": "Update a calendar event by event_id or match_title+match_date (rename, move, time, location).",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
@@ -311,7 +311,7 @@
         {
           "id": "delete_event",
           "title": "Delete an event",
-          "description": "Delete an existing calendar event. Identify the event by event_id from list_events/create_event, or by match_title (with optional match_date YYYY-MM-DD when unambiguous).",
+          "description": "Delete a calendar event by event_id or match_title+match_date.",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
@@ -605,8 +605,8 @@
         },
         {
           "id": "search_messages",
-          "title": "List or search messages",
-          "description": "Lists newest message headers or searches by sender/subject across mailboxes or within one mailbox, returning message_ids.",
+          "title": "Search or list emails",
+          "description": "Search emails by sender or subject in Mail (optional mailbox filter), returning message_ids.",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
@@ -942,6 +942,29 @@
       "app_id": "dev.enzim.Music",
       "functions": [
         {
+          "id": "playback_control",
+          "title": "Control playback",
+          "description": "Controls Music playback: play, pause, next, or previous track.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "enum": [
+                  "play",
+                  "pause",
+                  "next",
+                  "previous"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object"
+          }
+        },
+        {
           "id": "search_tracks",
           "title": "List or search tracks",
           "description": "Lists library tracks or searches by title, artist, or album, returning track_ids.",
@@ -987,29 +1010,6 @@
             },
             "required": [
               "track_id"
-            ],
-            "type": "object"
-          }
-        },
-        {
-          "id": "playback_control",
-          "title": "Control playback",
-          "description": "Controls Music playback: play, pause, next, or previous track.",
-          "input_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "action": {
-                "enum": [
-                  "play",
-                  "pause",
-                  "next",
-                  "previous"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "action"
             ],
             "type": "object"
           }

@@ -1569,6 +1569,7 @@ pub(crate) async fn run_configured(
                 tools.push(tool.clone());
             }
         }
+        center_schemas.extend(mcp.boosted_center_schemas(prompt));
     }
     retain_available_tools(
         &mut tools,
@@ -1750,9 +1751,9 @@ pub(crate) async fn run_configured(
                 }
             }
             if local.is_some() {
-                // The template renders schemas more compactly than free text per input byte.
+                // Compact JSON tool schemas tokenize at ~4.3 bytes/token vs ~2.8 bytes/token for free text.
                 let overhead =
-                    system["content"].as_str().map_or(0, str::len) + size(&tools) * 3 / 4;
+                    system["content"].as_str().map_or(0, str::len) + size(&tools) * 5 / 9;
                 let budget = context_tokens
                     .filter(|tokens| (4096..=8192).contains(tokens))
                     .and_then(|tokens| usize::try_from(tokens).ok())

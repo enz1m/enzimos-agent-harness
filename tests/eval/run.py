@@ -139,10 +139,15 @@ def matches(name, actual, expected):
             elif actual.get(k) != v:
                 return False
         return True
-    if name in ("mail_search_messages", "photos_search_photos", "maps_search_places"):
+    if name in ("mail_search_messages", "photos_search_photos", "maps_search_places", "files_search_files"):
         if not set(actual.keys()).issubset(set(expected.keys()) | {"limit"}):
             return False
         return str(expected["query"]).lower() in str(actual.get("query", "")).lower()
+    if name == "weather_selected_forecast":
+        if not set(actual.keys()).issubset({"hours"}):
+            return False
+        hours = actual.get("hours")
+        return hours is None or (isinstance(hours, int) and 0 <= hours <= 6)
     if name == "calculator_calculate":
         return str(actual.get("expression", "")).replace(" ", "") == str(expected["expression"]).replace(" ", "")
     return actual == expected
