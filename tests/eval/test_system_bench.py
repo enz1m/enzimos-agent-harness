@@ -33,3 +33,28 @@ class StateChecks(unittest.TestCase):
         for path in ("east.txt", "north.txt"):
             desk.apply("file_read", {"path": path})
         self.assertTrue(desk.passed())
+
+    def test_context_limit_finishes_the_turn(self):
+        import io
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from urllib.error import HTTPError
+
+        from system_bench import turn
+
+        driver = SimpleNamespace(
+            stdin=io.StringIO(),
+            stdout=iter([
+                'EVAL {"next":true}',
+                'EVAL {"request":{}}',
+                'EVAL {"messages":[{"role":"user"}],"error":"provider error"}',
+            ]),
+        )
+        error = HTTPError("", 400, "", {}, io.BytesIO(b"exceeds the available context size"))
+        with patch("system_bench.infer", side_effect=error), patch("sys.stdout", new=io.StringIO()) as out:
+            turn(driver, ("limit", "long", "Read the archive.", set()), SimpleNamespace(model="", url=""))
+            result = json.loads(out.getvalue())
+        self.assertFalse(result["success"])
+        self.assertIn("context_error", result)
+        self.assertEqual(driver.stdin.getvalue().splitlines()[-2:], ["null", "null"])

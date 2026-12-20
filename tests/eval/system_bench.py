@@ -5,6 +5,7 @@ import datetime
 import json
 import subprocess
 import time
+import urllib.error
 import urllib.request
 
 import jsonschema
@@ -182,7 +183,17 @@ def turn(proc, case, args):
         elif "request" in data:
             body = data["request"]
             menu = {t["function"]["name"]: t["function"]["parameters"] for t in body.get("tools", [])}
-            reply, stats = infer(body, args.url)
+            try:
+                reply, stats = infer(body, args.url)
+            except urllib.error.HTTPError as error:
+                if error.code != 400:
+                    raise
+                detail = error.read().decode(errors="replace")
+                if "exceeds the available context size" not in detail and "exceed_context_size" not in detail:
+                    raise
+                row["context_error"] = detail
+                print("null", file=proc.stdin, flush=True)
+                continue
             row["requests"].append(dict(menu=list(menu), stats=stats))
             row["responses"].append(reply)
             for call in reply.get("tool_calls", []):
@@ -210,7 +221,7 @@ def turn(proc, case, args):
             reply = None
             final = data["messages"][-1]
             row.update(seconds=time.monotonic() - start, error=data["error"], state=sorted(desk.state),
-                       effects=desk.effects, approvals=desk.approvals, success=desk.passed(),
+                       effects=desk.effects, approvals=desk.approvals, success=desk.passed() and "context_error" not in row,
                        answer=final.get("content") if final.get("role") == "assistant" else None)
             print(json.dumps(row, ensure_ascii=False), flush=True)
         print(json.dumps(reply), file=proc.stdin, flush=True)
