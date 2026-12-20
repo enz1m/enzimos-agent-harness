@@ -400,7 +400,10 @@ impl Mcp {
                     continue;
                 };
                 let function = &result["function"];
-                if function["id"] != *id || function["input_schema"]["type"] != "object" {
+                if result["app_id"] != app
+                    || function["id"] != *id
+                    || function["input_schema"]["type"] != "object"
+                {
                     continue;
                 }
                 if self.has(alias) || routes.contains_key(*alias) {
@@ -465,8 +468,13 @@ impl Mcp {
         if cursor.is_some() {
             overflow = true;
         }
-        app_ids.sort();
+        app_ids.sort_by(|a, b| {
+            (!a.starts_with(FIRST_PARTY_PREFIX))
+                .cmp(&(!b.starts_with(FIRST_PARTY_PREFIX)))
+                .then_with(|| a.cmp(b))
+        });
         app_ids.dedup();
+        let slugs = resolve_app_slugs(&app_ids);
 
         let mut direct_app_functions = 0usize;
         for app_id in app_ids {
@@ -474,6 +482,7 @@ impl Mcp {
                 overflow = true;
                 break;
             }
+            let slug = slugs.get(&app_id).map_or("", String::as_str);
             let reply = client
                 .request(
                     "tools/call",
@@ -518,7 +527,10 @@ impl Mcp {
                     continue;
                 };
                 let function = &result["function"];
-                if function["id"] != func_id || function["input_schema"]["type"] != "object" {
+                if result["app_id"] != app_id
+                    || function["id"] != func_id
+                    || function["input_schema"]["type"] != "object"
+                {
                     continue;
                 }
                 let Some(manifest) = result["manifest"]
@@ -528,14 +540,13 @@ impl Mcp {
                 else {
                     continue;
                 };
-                let Some(alias) = app_tool_alias(&app_id, &func_id) else {
+                let Some(alias) = app_tool_alias_for_slug(slug, &func_id) else {
                     overflow = true;
                     continue;
                 };
                 if self.has(&alias)
                     || routes.contains_key(&alias)
-                    || APP_TOOLS.contains(&alias.as_str())
-                    || RESERVED_BUILTIN_TOOLS.contains(&alias.as_str())
+                    || is_reserved_tool_alias(&alias)
                 {
                     overflow = true;
                     continue;
@@ -902,6 +913,7 @@ impl Mcp {
 
 const MAX_DIRECT_APP_FUNCTIONS: usize = 16;
 const MAX_FUNCTIONS_PER_APP: usize = 8;
+const FIRST_PARTY_PREFIX: &str = "dev.enzim.";
 
 const RESERVED_BUILTIN_TOOLS: &[&str] = &[
     "web_fetch",
@@ -919,12 +931,21 @@ const RESERVED_BUILTIN_TOOLS: &[&str] = &[
     "screenshot",
 ];
 
+const RESERVED_TOOL_PREFIXES: &[&str] = &["computer_", "mcp_", "desktop_", "enzui_"];
+
 pub(crate) fn is_app_meta_tool(name: &str) -> bool {
     APP_TOOLS.contains(&name)
 }
 
-fn app_slug(app_id: &str) -> String {
-    let segment = app_id.rsplit('.').next().unwrap_or(app_id);
+fn is_reserved_tool_alias(alias: &str) -> bool {
+    APP_TOOLS.contains(&alias)
+        || RESERVED_BUILTIN_TOOLS.contains(&alias)
+        || RESERVED_TOOL_PREFIXES
+            .iter()
+            .any(|prefix| alias.starts_with(prefix))
+}
+
+fn camel_to_snake(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len() + 4);
     let mut prev_lower_or_digit = false;
     for ch in segment.chars() {
@@ -945,6 +966,50 @@ fn app_slug(app_id: &str) -> String {
     out.trim_matches('_').to_owned()
 }
 
+fn app_slug(app_id: &str) -> String {
+    camel_to_snake(app_id.rsplit('.').next().unwrap_or(app_id))
+}
+
+fn qualified_app_slug(app_id: &str) -> String {
+    app_id
+        .split('.')
+        .map(camel_to_snake)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
+/// Resolves deterministic per-app tool prefixes. When multiple discovered apps
+/// share the same trailing slug (e.g. `com.acme.Calendar` and `dev.enzim.Calendar`),
+/// a unique first-party `dev.enzim.*` app keeps the short slug and colliding
+/// third-party apps receive a qualified slug; otherwise all colliding apps are qualified.
+fn resolve_app_slugs(app_ids: &[String]) -> BTreeMap<String, String> {
+    let mut groups: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for app_id in app_ids {
+        groups.entry(app_slug(app_id)).or_default().push(app_id);
+    }
+    let mut resolved = BTreeMap::new();
+    for (short, ids) in groups {
+        if ids.len() == 1 {
+            resolved.insert(ids[0].to_owned(), short);
+            continue;
+        }
+        let first_party_count = ids
+            .iter()
+            .filter(|id| id.starts_with(FIRST_PARTY_PREFIX))
+            .count();
+        for id in ids {
+            let slug = if first_party_count == 1 && id.starts_with(FIRST_PARTY_PREFIX) {
+                short.clone()
+            } else {
+                qualified_app_slug(id)
+            };
+            resolved.insert(id.to_owned(), slug);
+        }
+    }
+    resolved
+}
+
 fn sanitize_ident(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -957,8 +1022,7 @@ fn sanitize_ident(raw: &str) -> String {
     out.trim_matches('_').to_owned()
 }
 
-pub(crate) fn app_tool_alias(app_id: &str, function_id: &str) -> Option<String> {
-    let slug = app_slug(app_id);
+fn app_tool_alias_for_slug(slug: &str, function_id: &str) -> Option<String> {
     let func = sanitize_ident(function_id);
     if func.is_empty() {
         return None;
@@ -974,6 +1038,11 @@ pub(crate) fn app_tool_alias(app_id: &str, function_id: &str) -> Option<String> 
         alias = alias.trim_end_matches('_').to_owned();
     }
     (!alias.is_empty()).then_some(alias)
+}
+
+#[cfg(test)]
+pub(crate) fn app_tool_alias(app_id: &str, function_id: &str) -> Option<String> {
+    app_tool_alias_for_slug(&app_slug(app_id), function_id)
 }
 
 fn sanitize_description(raw: &str, max_bytes: usize) -> String {
@@ -1282,6 +1351,57 @@ fn app_tool_aliases_are_clean_and_non_stuttering() {
     assert_eq!(
         app_tool_alias("dev.enzim.Mail", "mail_search").as_deref(),
         Some("mail_search")
+    );
+}
+
+#[test]
+fn reserved_prefixes_and_builtins_cannot_be_claimed_by_app_tools() {
+    for alias in [
+        "computer_click",
+        "computer_move",
+        "computer_scroll",
+        "computer_key",
+        "computer_type",
+        "mcp_custom_tool",
+        "desktop_status",
+        "enzui_call",
+        "file_read",
+        "bash",
+        "screenshot",
+    ] {
+        assert!(is_reserved_tool_alias(alias), "expected {alias} reserved");
+    }
+    assert!(!is_reserved_tool_alias("calendar_create_event"));
+    assert!(!is_reserved_tool_alias("com_acme_calendar_create_event"));
+    // An app ending in ".Computer" with function "click" yields a reserved alias.
+    let computer_alias = app_tool_alias("com.acme.Computer", "click").unwrap();
+    assert_eq!(computer_alias, "computer_click");
+    assert!(is_reserved_tool_alias(&computer_alias));
+}
+
+#[test]
+fn slug_collisions_preserve_first_party_and_qualify_conflicting_apps() {
+    let apps = vec![
+        "com.acme.Calendar".to_owned(),
+        "dev.enzim.Calendar".to_owned(),
+        "com.acme.Notes".to_owned(),
+        "org.other.Notes".to_owned(),
+        "com.unique.Weather".to_owned(),
+    ];
+    let slugs = resolve_app_slugs(&apps);
+    assert_eq!(slugs["dev.enzim.Calendar"], "calendar");
+    assert_eq!(slugs["com.acme.Calendar"], "com_acme_calendar");
+    assert_eq!(slugs["com.acme.Notes"], "com_acme_notes");
+    assert_eq!(slugs["org.other.Notes"], "org_other_notes");
+    assert_eq!(slugs["com.unique.Weather"], "weather");
+
+    assert_eq!(
+        app_tool_alias_for_slug(&slugs["dev.enzim.Calendar"], "create_event").as_deref(),
+        Some("calendar_create_event")
+    );
+    assert_eq!(
+        app_tool_alias_for_slug(&slugs["com.acme.Calendar"], "create_event").as_deref(),
+        Some("com_acme_calendar_create_event")
     );
 }
 
