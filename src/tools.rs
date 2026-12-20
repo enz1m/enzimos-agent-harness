@@ -211,8 +211,7 @@ impl Workspace {
         })
     }
 
-    /// The parent directory descriptor and final name of a workspace-relative path.
-    fn parent(&self, relative: &str) -> Result<(OwnedFd, String)> {
+    pub(crate) fn check_write_path<'a>(&self, relative: &'a str) -> Result<Vec<&'a str>> {
         if relative.len() > 4096 || relative.contains('\0') {
             return fail("invalid workspace path");
         }
@@ -223,6 +222,12 @@ impl Workspace {
         if relative.starts_with('/') || pieces.iter().any(|p| ["", ".", ".."].contains(p)) {
             return fail("workspace-relative path required");
         }
+        Ok(pieces)
+    }
+
+    /// The parent directory descriptor and final name of a workspace-relative path.
+    fn parent(&self, relative: &str) -> Result<(OwnedFd, String)> {
+        let pieces = self.check_write_path(relative)?;
         let mut current = dup(&self.fd)?;
         for part in &pieces[..pieces.len() - 1] {
             current = openat(

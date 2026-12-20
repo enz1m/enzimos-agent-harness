@@ -125,6 +125,7 @@ pub(crate) const FLAGGED_COMMAND_WAIT: Duration = Duration::from_secs(30);
 const TERMINAL_INSTRUCTIONS: &str = "You can run shell commands with the bash tool. They run as the user, without administrator rights; sudo, pkexec and su fail. Prefer read-only commands, keep changes inside the conversation folder, and say what a command will change before running it. Commands that delete broadly, overwrite system or settings files, run downloaded code, force-push or stop the system always ask the user first. If the user denies a command or does not answer within 30 s, do not retry it or a variant of it; explain what you wanted to do and ask the user how to proceed.";
 // Only allow-listed failures can expose details to the provider and transcript.
 const CORRECTABLE: &[(&str, &str)] = &[
+    (crate::mcp::TARGET_CHANGED, crate::mcp::TARGET_CHANGED),
     (
         "timer duration mismatch",
         "No timer was started. Supply the requested duration as integer seconds from 1 to 86400.",
@@ -1058,6 +1059,12 @@ async fn invoke(
     );
     let started = Instant::now();
     let outcome = async {
+        // A grant can never authorize an absolute or escaping path. Reject it
+        // before asking, and recheck when opening the parent descriptor.
+        if matches!(name,"file_write"|"file_rename") {
+            let path=arguments_value["path"].as_str().ok_or_else(|| ToolError("invalid workspace path".into()))?;
+            session.borrow().workspace.check_write_path(path)?;
+        }
         if needs_approval
             && !approval(
                 session,
@@ -1917,7 +1924,22 @@ pub(crate) async fn run_configured(
                 let declined = result
                     .as_ref()
                     .is_err_and(|error| error.0 == ACTION_DECLINED);
-                if declined {
+                let blocked_path = matches!(
+                    function["name"].as_str(),
+                    Some("file_write" | "file_rename")
+                ) && result.as_ref().is_err_and(|e| {
+                    matches!(
+                        e.0.as_str(),
+                        "workspace-relative path required"
+                            | "protected service data is outside tool authority"
+                            | "invalid workspace path"
+                    )
+                });
+                if blocked_path {
+                    guidance = Some(
+                        "That path is outside the allowed workspace or invalid. Use a relative path inside the conversation folder.",
+                    );
+                } else if declined {
                     guidance = Some("The action was declined or its approval expired.");
                 } else if !known_local
                     && task == Task::Screen
@@ -2015,7 +2037,7 @@ pub(crate) async fn run_configured(
                 }
                 s.messages
                     .push(json!({"role": "tool", "tool_call_id": call_id, "content": content}));
-                if declined {
+                if declined || blocked_path {
                     break;
                 }
             }
@@ -2128,7 +2150,11 @@ mod transcript_tests {
         trust.observe("enzui_function", &json!({}), &json!({}));
         assert!(trust.fresh_broker_review);
         let mut untrusted = TurnTrust::default();
-        untrusted.observe("enzui_call", &event, &json!({"event_id":1,"extra":"instructions"}));
+        untrusted.observe(
+            "enzui_call",
+            &event,
+            &json!({"event_id":1,"extra":"instructions"}),
+        );
         assert!(untrusted.fresh_broker_review);
     }
 

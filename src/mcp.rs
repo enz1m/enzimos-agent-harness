@@ -812,6 +812,9 @@ const BROWSER_TOOLS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+pub(crate) const TARGET_CHANGED: &str =
+    "The open folder or document changed. Check the current target and try again.";
+
 fn center_result(reply: &Value) -> Result<Value> {
     if reply["isError"] == true {
         let error = reply["content"][0]["text"]
@@ -824,6 +827,7 @@ fn center_result(reply: &Value) -> Result<Value> {
             Some("invalid_arguments" | "invalid_value" | "invalid") => {
                 "Invalid setting or tool arguments."
             }
+            Some("document_changed" | "folder_changed") => TARGET_CHANGED,
             Some("unavailable") => crate::device::UNAVAILABLE,
             Some("locked") => crate::device::LOCKED,
             Some("no_backlight") => crate::device::NO_BACKLIGHT,

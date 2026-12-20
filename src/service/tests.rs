@@ -404,12 +404,10 @@ async fn broad_approvals_require_live_consent_and_keep_workspace_boundaries() {
                 "model":"minicpm5-1b", "approval_mode":"workspace_edits"})).await;
             let edited = edited[0]["result"]["session_id"].as_str().unwrap();
             let turn = turn_request(edited, "workspace_edits");
-            let pending = tokio::time::timeout(Duration::from_secs(3), approval_requested(&fixture, edited)).await.unwrap();
-            assert_eq!(pending["call_id"], "w4");
+            let frames = tokio::time::timeout(Duration::from_secs(3),turn).await.unwrap().unwrap();
+            assert!(!frames.iter().any(|f| f["event"]["type"]=="approval.requested"));
+            assert!(frames.iter().any(|f| f["event"]["call_id"]=="w4" && f["event"]["status"]=="failed"));
             assert_eq!(std::fs::read_to_string(fixture.workspace.path().join("auto-edit")).unwrap(), "w3");
-            send(json!({"method":"approval.resolve", "session_id":edited,
-                "request_id":pending["request_id"], "binding":pending["binding"], "allow":false})).await;
-            let frames = turn.await.unwrap();
             assert_eq!(frames.last().unwrap()["turn_finished"], true);
             assert!(!frames.iter().any(|f| f["event"]["call_id"] == "w4b"));
             assert!(!fixture.workspace.path().join("skipped").exists());
