@@ -53,12 +53,17 @@ and every 30 minutes. `command` can use the scratch directory with
 
 ## Sessions and turns
 
-- `session.create`: workspace, model, optional provider, profile, approval_mode
-  and screenshots.
+- `session.create`: workspace, model, optional provider, profile, approval_mode,
+  screenshots and reasoning_effort. The optional effort is a level advertised
+  for this model. Omit it to use the provider default.
   The local provider accepts an omitted or empty model. Automatic selection
   uses the inference default for chat and prefers the evaluated local tool
   model for workspace requests. An explicit model pins the session.
   Returns the session ID and active settings. At most 16 sessions can be open.
+- `session.set_reasoning_effort` takes session_id, provider, model and
+  reasoning_effort. The chat must be idle and its provider and model must
+  match. Send null to restore the provider default. The value survives
+  resume and appears in `session.export`.
 - `session.set_approval_mode`: session_id, approval_mode, and
   `confirm_full_send: true` for Allow all (wire value `full_send`, the mode's
   earlier name). Only idle sessions can change mode.

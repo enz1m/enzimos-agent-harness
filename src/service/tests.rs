@@ -37,11 +37,15 @@ async fn start(profile: Value, replies: Vec<Value>) -> (Fixture, Rc<RefCell<Vec<
 }
 
 async fn start_with(profile: Value, complete: Complete) -> Fixture {
+    start_with_models(profile, complete, None).await
+}
+
+async fn start_with_models(profile: Value, complete: Complete, gateway: Option<&Path>) -> Fixture {
     let (state, run, workspace) = (private(), private(), tempfile::tempdir().unwrap());
     let mut profile = profile;
     profile["workspace_roots"] = json!([workspace.path()]);
     let approval_default = profile.as_object_mut().unwrap().remove("approval_default");
-    let config = json!({"providers": ["local", "online-fixture"], "profiles": {"default": profile},
+    let config = json!({"gateway_socket":gateway,"providers": ["local", "online-fixture"], "profiles": {"default": profile},
         "enzui": {"approval_default": approval_default}});
     let service = Service::new(config, state.path(), Some(complete), &[]).unwrap();
     let socket = run.path().join("harness.sock");
@@ -761,4 +765,65 @@ async fn an_interrupted_turn_recovers_its_prompt_and_bounded_stream_and_can_retr
             assert!(!turn.is_finished());
         })
         .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn effort_follows_the_saved_chat_and_reaches_the_provider() {
+    tokio::task::LocalSet::new().run_until(async {
+        let directory=private();
+        let socket=directory.path().join("gateway.sock");
+        let listener=bind(&socket).unwrap();
+        let levels=Rc::new(RefCell::new(json!(["low",{"effort":"high"}])));
+        let advertised=levels.clone();
+        let server=tokio::task::spawn_local(async move{
+            loop {
+                let (stream,_)=listener.accept().await.unwrap();
+                let (read,mut write)=stream.into_split();
+                let mut lines=BufReader::new(read).lines();
+                assert_eq!(lines.next_line().await.unwrap().unwrap(),"GET /v1/models?provider=online-fixture HTTP/1.1");
+                while lines.next_line().await.unwrap().unwrap()!="" {}
+                let data=json!({"data":[{"id":"other","supported_reasoning_levels":["high"]},{"id":"m","supported_reasoning_levels":*advertised.borrow()}]}).to_string();
+                write.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{data}",data.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let (complete,seen)=scripted(vec![runtime::assistant("done",vec![]);4]);
+        let fixture=start_with_models(json!({}),complete,Some(&socket)).await;
+        let send = |body| request(&fixture.socket,body);
+        let created = send(json!({"method":"session.create","workspace":fixture.workspace.path(),"provider":"online-fixture","model":"m","reasoning_effort":"low"})).await;
+        let id = &created[0]["result"]["session_id"];
+        let export = || send(json!({"method":"session.export","session_id":id}));
+        assert_eq!(export().await[0]["result"]["reasoning_effort"],"low");
+        let change = |model,level| send(json!({"method":"session.set_reasoning_effort","session_id":id,"provider":"online-fixture","model":model,"reasoning_effort":level}));
+        assert_eq!(change("other","high").await[0]["ok"],false);
+        assert_eq!(change("m","bad level").await[0]["ok"],false);
+        assert_eq!(change("m","high").await[0]["ok"],true);
+        for method in ["session.close","session.resume"] {
+            assert_eq!(send(json!({"method":method,"session_id":id})).await[0]["ok"],true);
+        }
+        assert_eq!(export().await[0]["result"]["reasoning_effort"],"high");
+        send(json!({"method":"turn.start","session_id":id,"prompt":"hello"})).await;
+        assert_eq!(seen.borrow()[0]["reasoning_effort"],"high");
+        *levels.borrow_mut()=json!(["low"]);
+        let turn=||send(json!({"method":"turn.start","session_id":id,"prompt":"again"}));
+        let result=turn().await;
+        assert!(result.iter().any(|r|r["event"]["type"]=="session.effort_cleared"));
+        assert!(seen.borrow()[1].get("reasoning_effort").is_none());
+        assert!(export().await[0]["result"]["reasoning_effort"].is_null());
+        assert_eq!(change("m","low").await[0]["ok"],true);
+        for method in ["session.close","session.resume"] {
+            assert_eq!(send(json!({"method":method,"session_id":id})).await[0]["ok"],true);
+        }
+        *levels.borrow_mut()=Value::Null;
+        turn().await;
+        assert!(seen.borrow()[2].get("reasoning_effort").is_none());
+        assert!(export().await[0]["result"]["reasoning_effort"].is_null());
+        server.abort();
+        let _=server.await;
+        assert_eq!(change("m","low").await[0]["ok"],true);
+        turn().await;
+        assert!(seen.borrow()[3].get("reasoning_effort").is_none());
+        assert_eq!(export().await[0]["result"]["reasoning_effort"],"low");
+        let other = session(&fixture).await;
+        assert_eq!(send(json!({"method":"session.export","session_id":other})).await[0]["result"]["reasoning_effort"],Value::Null);
+    }).await;
 }

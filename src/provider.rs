@@ -57,6 +57,7 @@ fn image_error(error: &Value) -> bool {
     mentions_images && rejects
 }
 
+#[derive(Clone)]
 pub struct Gateway {
     pub path: PathBuf,
 }
@@ -346,9 +347,39 @@ impl Gateway {
     }
 
     pub(crate) async fn local_models(&self) -> Result<Value> {
+        self.models("local").await
+    }
+
+    pub(crate) async fn supports_effort(
+        &self,
+        provider: &str,
+        model: &str,
+        level: &str,
+    ) -> Result<bool> {
+        let catalogue = self.models(provider).await?;
+        let rows = catalogue["data"]
+            .as_array()
+            .ok_or_else(|| ToolError("invalid model list".into()))?;
+        Ok(rows
+            .iter()
+            .find(|row| row["id"] == model && row["kind"] != "speech")
+            .and_then(|row| row["supported_reasoning_levels"].as_array())
+            .is_some_and(|levels| {
+                levels
+                    .iter()
+                    .any(|entry| entry == level || entry["effort"] == level)
+            }))
+    }
+
+    async fn models(&self, provider: &str) -> Result<Value> {
         let exchange = async {
             let (reader, mut writer) = self.connect().await?.into_split();
-            writer.write_all(b"GET /v1/models?provider=local HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            let query: String = url::form_urlencoded::byte_serialize(provider.as_bytes()).collect();
+            let request = format!(
+                "GET /v1/models?provider={query} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            );
+            writer
+                .write_all(request.as_bytes())
                 .await
                 .map_err(|_| ToolError(GATEWAY_UNAVAILABLE.into()))?;
             let mut reader = BufReader::new(reader);

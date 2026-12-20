@@ -460,8 +460,21 @@ impl Service {
         }))
     }
 
+    fn effort(request: &Value) -> Result<Option<String>> {
+        match &request["reasoning_effort"] {
+            Value::Null => Ok(None),
+            Value::String(level)
+                if (1..=32).contains(&level.len())
+                    && level.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') =>
+            {
+                Ok(Some(level.clone()))
+            }
+            _ => fail("invalid reasoning effort"),
+        }
+    }
+
     fn saved_body(session: &Session) -> Value {
-        json!({"schema_version": 1, "id": session.id, "workspace": session.workspace.path, "provider": session.provider, "model": session.model,
+        json!({"schema_version": 1, "id": session.id, "workspace": session.workspace.path, "provider": session.provider, "model": session.model, "reasoning_effort": session.reasoning_effort,
             "approval_mode": session.approval_mode.saved(), "title": session.title, "messages": session.messages, "last_turn_revision": session.last_turn_revision, "last_sequence": session.sequence, "profile": session.profile,
             "interrupted_turn": session.interrupted.as_ref().map(InterruptedTurn::saved)})
     }
@@ -580,7 +593,7 @@ impl Service {
             return fail("set full send on an open session with explicit confirmation");
         }
         let screenshots = Access::parse(request.get("screenshots"))?;
-        let session = Session::new(
+        let mut session = Session::new(
             Workspace::new(&workspace, &self.protected)?,
             &provider,
             model,
@@ -588,6 +601,10 @@ impl Service {
             screenshots,
             &profile_name,
         )?;
+        session.reasoning_effort = Self::effort(request)?;
+        session.model_gateway = self.config["gateway_socket"]
+            .as_str()
+            .map(|path| Gateway { path: path.into() });
         self.save(&session)?;
         let id = session.id.clone();
         self.sessions
@@ -730,7 +747,7 @@ impl Service {
                 boundary = complete.len();
             }
         }
-        let created = self.create(&json!({"workspace": body["workspace"], "provider": body["provider"], "model": body["model"], "profile": body["profile"],
+        let created = self.create(&json!({"reasoning_effort":body["reasoning_effort"], "workspace": body["workspace"], "provider": body["provider"], "model": body["model"], "profile": body["profile"],
             "approval_mode": ApprovalMode::parse(&body["approval_mode"]).unwrap_or_default().saved()}))?;
         let temporary_id = created["session_id"].as_str().unwrap().to_owned();
         let session = self.sessions.borrow_mut().remove(&temporary_id).unwrap();
@@ -788,6 +805,24 @@ impl Service {
                 }
                 body["title"] = json!(saved_title(&body).or(title));
                 return Ok(body);
+            }
+            "session.set_reasoning_effort" => {
+                let id = session_id(&request["session_id"])?;
+                if self.busy.borrow().contains(&id) {
+                    return fail("stop the turn before changing effort");
+                }
+                let level = Self::effort(request)?;
+                let mut body = self.stored(&request["session_id"])?;
+                if body["provider"] != request["provider"] || body["model"] != request["model"] {
+                    return fail("model changed");
+                }
+                // Persist first, including for chats evicted from the live session map.
+                body["reasoning_effort"] = json!(level);
+                self.write_saved(&id, &body)?;
+                if let Some(session) = self.sessions.borrow().get(&id) {
+                    session.borrow_mut().reasoning_effort = level;
+                }
+                return Ok(json!({"reasoning_effort": body["reasoning_effort"]}));
             }
             "session.rename" => {
                 let id = session_id(&request["session_id"])?;

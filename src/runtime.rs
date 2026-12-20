@@ -482,6 +482,8 @@ pub struct Session {
     pub id: String,
     pub provider: String,
     pub model: String,
+    pub(crate) reasoning_effort: Option<String>,
+    pub(crate) model_gateway: Option<crate::provider::Gateway>,
     pub(crate) approval_mode: ApprovalMode,
     pub(crate) screenshots: Access,
     /// The user turned on terminal commands in Settings.
@@ -553,6 +555,8 @@ impl Session {
             scratch: None,
             extensions: None,
             messages: vec![],
+            reasoning_effort: None,
+            model_gateway: None,
             last_turn_revision: None,
             interrupted: None,
             events: VecDeque::new(),
@@ -1269,6 +1273,34 @@ pub async fn run(
     .await
 }
 
+// Validate each outbound call, including tool continuations and image retries.
+// An unavailable catalogue cannot establish support or revoke a saved choice.
+async fn infer(
+    session: &Shared,
+    complete: &Complete,
+    mut request: Value,
+    delta: Delta,
+) -> Result<Value> {
+    let choice = {
+        let s = session.borrow();
+        s.reasoning_effort.clone().zip(s.model_gateway.clone())
+    };
+    if let Some((level, gateway)) = choice {
+        let provider = request["provider"].as_str().unwrap_or_default();
+        let model = request["model"].as_str().unwrap_or_default();
+        match Box::pin(gateway.supports_effort(provider, model, &level)).await {
+            Ok(true) => request["reasoning_effort"] = json!(level),
+            Ok(false) => {
+                let mut s = session.borrow_mut();
+                s.reasoning_effort = None;
+                s.emit("session.effort_cleared", json!({}));
+            }
+            Err(_) => {}
+        }
+    }
+    complete(request, delta).await
+}
+
 async fn complete_step(
     session: &Shared,
     model: &str,
@@ -1278,7 +1310,7 @@ async fn complete_step(
     delta: Delta,
 ) -> Result<Value> {
     let Some(visual) = visual else {
-        return complete(request, delta).await;
+        return infer(session, complete, request, delta).await;
     };
     let mut with_image = request.clone();
     with_image["messages"].as_array_mut().unwrap().push(visual);
@@ -1290,7 +1322,7 @@ async fn complete_step(
             delta(kind, text);
         })
     };
-    match complete(with_image, observed_delta).await {
+    match infer(session, complete, with_image, observed_delta).await {
         Err(error) if error.0 == crate::provider::IMAGE_REJECTED && !streamed.get() => {
             let mut state = session.borrow_mut();
             if state.text_only_models.insert(model.to_owned()) {
@@ -1310,7 +1342,7 @@ async fn complete_step(
             message["content"] = json!(result.to_string());
         }
     }
-    complete(request, delta).await
+    infer(session, complete, request, delta).await
 }
 
 pub(crate) struct TurnProfile<'a> {
