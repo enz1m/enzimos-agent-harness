@@ -80,3 +80,37 @@ of advertised argument schemas in model output. A valid but incorrect value
 fails the task separately. Loop counts a repeated dispatch with identical
 arguments. Each rate counts affected tasks once. Latency spans the whole
 turn, including fixture IPC and any prompt processing, with no human wait.
+
+## Stateful desktop benchmark
+
+Build the fixture driver as above and serve a local llama.cpp model with
+one slot, Jinja templates, streaming and a 4,608 token context. Set the model
+alias to the registered model ID to exercise its normal local profile.
+Unregistered IDs take the general harness path.
+
+```sh
+python3 -m unittest discover -s tests/eval -p test_system_bench.py
+python3 tests/eval/system_bench.py ./before --model "$MODEL" --split dev
+python3 tests/eval/system_bench.py ./before --model "$MODEL" --split frozen > turns.jsonl
+python3 tests/eval/system_score.py turns.jsonl
+```
+
+Keep the frozen prompts and checks unchanged throughout a comparison.
+Use dev for warmup. The driver allows 16 steps, uses greedy decoding with
+thinking disabled, and caps each completion at 256 tokens. Each line contains
+the offered tools, model responses, llama.cpp timings, elapsed time to first
+streamed content or tool delta, dispatched arguments and resulting state.
+The server may buffer tool deltas. Measure server memory separately.
+
+The fixtures replace dispatch before any real command, network access or
+desktop action. Settings and Browser use Center descriptions. Mail, Calendar,
+notes and the download move are simulated app extensions. The terminal and
+desktop control are enabled only for their respective tasks. The harness
+can substitute its sandboxed command runner for terminal access.
+Approval outcomes are scripted at dispatch, not interactive UI tests.
+
+Success requires all requested observations and effects, without duplicate
+or unrelated writes. A declined change must be attempted exactly once and
+leave state unchanged. Read tasks check evidence acquisition, not answer
+wording or accuracy. Extra reads can succeed but do not advance the goal.
+Compare raw model arguments with dispatched arguments to identify repairs.

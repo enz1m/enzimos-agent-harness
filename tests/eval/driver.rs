@@ -30,6 +30,15 @@ async fn fixture_turns() {
             )
             .unwrap(),
         ));
+        session.borrow_mut().terminal = case["terminal"] == true;
+        let (commands, _receiver) = mpsc::channel(1);
+        if case["desktop"] == true {
+            session.borrow_mut().desktop = Some(desktop::Control {
+                generation: "fixture".into(),
+                active: true,
+                commands,
+            });
+        }
         let complete: Complete = Rc::new(|body, _| {
             Box::pin(async move {
                 let response = exchange(json!({"request":body}));
@@ -44,7 +53,7 @@ async fn fixture_turns() {
             prompt,
             &complete,
             Some(&mcp),
-            6,
+            case["steps"].as_u64().unwrap_or(6) as _,
             TurnProfile {
                 instructions: None,
                 model,

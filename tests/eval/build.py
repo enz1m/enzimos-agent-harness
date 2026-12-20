@@ -37,7 +37,7 @@ impl Mcp {
         for tool in tools.as_array().unwrap() {
             let mut tool = tool.clone();
             let name = tool["function"]["name"].as_str().unwrap().to_owned();
-            if let Some((_, _, description)) = CENTER_TOOLS.iter().find(|t| t.0 == name) {
+            if let Some((_, _, description)) = CENTER_TOOLS.iter().chain(BROWSER_TOOLS).find(|t| t.0 == name) {
                 tool["function"]["description"] = json!(description);
             }
             self.center_routes.borrow_mut().insert(name, ("fixture", "fixture"));
