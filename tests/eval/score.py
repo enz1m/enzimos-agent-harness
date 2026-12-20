@@ -23,6 +23,8 @@ parser.add_argument(
         "everyday",
         "daily",
         "apps_everyday",
+        "app_controls_dev",
+        "app_controls_fresh",
     ],
     default="dev",
 )

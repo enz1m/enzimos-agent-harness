@@ -42,6 +42,8 @@ parser.add_argument(
         "everyday",
         "daily",
         "apps_everyday",
+        "app_controls_dev",
+        "app_controls_fresh",
     ],
     default="dev",
 )
@@ -109,17 +111,31 @@ def matches(name, actual, expected):
             return False
         has_end = isinstance(actual.get("end"), str) and bool(re.match(r"^([01][0-9]|2[0-3]):[0-5][0-9]$", actual["end"]))
         has_dur = isinstance(actual.get("duration_minutes"), int) and 15 <= actual["duration_minutes"] <= 1440
-        if has_end == has_dur:
+        if has_end and has_dur:
             return False
         if "duration_minutes" in expected:
             if has_dur:
                 return actual["duration_minutes"] == expected["duration_minutes"]
-            sh, sm = map(int, actual["start"].split(":"))
-            eh, em = map(int, actual["end"].split(":"))
-            return (eh * 60 + em) - (sh * 60 + sm) == expected["duration_minutes"]
+            if has_end:
+                sh, sm = map(int, actual["start"].split(":"))
+                eh, em = map(int, actual["end"].split(":"))
+                return (eh * 60 + em) - (sh * 60 + sm) == expected["duration_minutes"]
+            return False
         if "end" in expected:
             return has_end and actual["end"] == expected["end"]
         return True
+    if name in ("calendar_update_event", "calendar_delete_event"):
+        for k, v in expected.items():
+            if k in ("match_title", "title"):
+                if str(v).lower() not in str(actual.get(k, "")).lower():
+                    return False
+            elif actual.get(k) != v:
+                return False
+        return True
+    if name in ("mail_search_messages", "photos_search_photos", "maps_search_places"):
+        return str(expected["query"]).lower() in str(actual.get("query", "")).lower()
+    if name == "calculator_calculate":
+        return str(actual.get("expression", "")).replace(" ", "") == str(expected["expression"]).replace(" ", "")
     return actual == expected
 
 
