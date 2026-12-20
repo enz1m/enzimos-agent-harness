@@ -44,12 +44,14 @@ parser.add_argument(
         "apps_everyday",
         "app_controls_dev",
         "app_controls_fresh",
+        "app_controls_v2_fresh",
     ],
     default="dev",
 )
 args = parser.parse_args()
 split = importlib.import_module("cases" if args.split == "dev" else "cases_" + args.split)
 cases, stock_start, tools = split.cases, split.stock_start, split.tools
+catalog = getattr(split, "catalog", None)
 archive = {}
 if args.replay:
     if not args.paired:
@@ -73,12 +75,14 @@ def infer(body):
         body.update(seed=42)
     req = urllib.request.Request(args.url, json.dumps(body).encode(), headers)
     with urllib.request.urlopen(req, timeout=300) as response:
-        choice = json.load(response)["choices"][0]
+        payload = json.load(response)
+    choice = payload["choices"][0]
+    usage = payload.get("usage") or {}
     message = choice["message"]
     if not message.get("tool_calls"):
         message.pop("tool_calls", None)
     message["finish_reason"] = choice["finish_reason"]
-    return message
+    return message, usage.get("prompt_tokens")
 
 
 def matches(name, actual, expected):
@@ -125,6 +129,9 @@ def matches(name, actual, expected):
             return has_end and actual["end"] == expected["end"]
         return True
     if name in ("calendar_update_event", "calendar_delete_event"):
+        # Reject extra hallucinated fields not present in expected arguments.
+        if set(actual.keys()) != set(expected.keys()):
+            return False
         for k, v in expected.items():
             if k in ("match_title", "title"):
                 if str(v).lower() not in str(actual.get(k, "")).lower():
@@ -133,6 +140,8 @@ def matches(name, actual, expected):
                 return False
         return True
     if name in ("mail_search_messages", "photos_search_photos", "maps_search_places"):
+        if not set(actual.keys()).issubset(set(expected.keys()) | {"limit"}):
+            return False
         return str(expected["query"]).lower() in str(actual.get("query", "")).lower()
     if name == "calculator_calculate":
         return str(actual.get("expression", "")).replace(" ", "") == str(expected["expression"]).replace(" ", "")
@@ -158,6 +167,7 @@ def run(drivers, index):
         "calls": [],
         "menus": [],
         "responses": [],
+        "prompt_tokens": [],
     }
     start = time.monotonic()
     position = 0
@@ -183,6 +193,8 @@ def run(drivers, index):
                 "provider": "cloud" if args.cloud_model or args.contract else "local",
                 "model": args.cloud_model or ("fixture" if args.contract else "lfm3-vl-2b"),
             }
+            if catalog is not None and index < stock_start:
+                reply["catalog"] = catalog
         elif "request" in data:
             body = data["request"]
             schemas = {
@@ -206,7 +218,9 @@ def run(drivers, index):
             elif args.replay:
                 reply = archive[index]["responses"][len(log["responses"])]
             else:
-                reply = infer(body)
+                reply, prompt_toks = infer(body)
+                if prompt_toks is not None:
+                    log["prompt_tokens"].append(prompt_toks)
             log["responses"].append(reply)
             for c in reply.get("tool_calls", []):
                 f = c["function"]

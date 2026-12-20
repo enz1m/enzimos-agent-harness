@@ -1,0 +1,1256 @@
+{
+  "settings": [
+    {
+      "type": "function",
+      "function": {
+        "name": "search_settings",
+        "description": "",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "offset": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "query": {
+              "maxLength": 160,
+              "type": "string"
+            }
+          },
+          "required": [
+            "query"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "get_setting",
+        "description": "",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "set_setting",
+        "description": "",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "value": {
+              "type": [
+                "string",
+                "boolean",
+                "number"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "value"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "open_app",
+        "description": "",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "app": {
+              "type": "string"
+            },
+            "folder": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "app"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "start_timer",
+        "description": "",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "seconds": {
+              "maximum": 86400,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "seconds"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "device_status",
+        "description": "",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "metric": {
+              "enum": [
+                "battery",
+                "cpu",
+                "memory",
+                "network"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "metric"
+          ],
+          "type": "object"
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "find_downloads",
+        "description": "",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "date": {
+              "type": "string"
+            },
+            "extension": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "date"
+          ],
+          "type": "object"
+        }
+      }
+    }
+  ],
+  "apps": [
+    {
+      "app_id": "dev.enzim.Calculator",
+      "functions": [
+        {
+          "id": "calculate",
+          "title": "Calculate an expression",
+          "description": "Evaluates a mathematical expression (arithmetic, powers, roots, percentages, trig) and returns the exact or formatted result.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "degrees": {
+                "type": "boolean"
+              },
+              "expression": {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "expression"
+            ],
+            "type": "object"
+          }
+        }
+      ]
+    },
+    {
+      "app_id": "dev.enzim.Calendar",
+      "functions": [
+        {
+          "id": "list_events",
+          "title": "List events",
+          "description": "Lists event occurrences on visible calendars between two dates (inclusive, at most 62 days), in start order.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "from": {
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                "type": "string"
+              },
+              "to": {
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "to"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "id": "create_event",
+          "title": "Create an event",
+          "description": "Create an event on the default calendar. Use local 24-hour HH:MM for start. Optional end (same-day HH:MM) or duration_minutes (15\u20131440; defaults to 60 if omitted).",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "date": {
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                "type": "string"
+              },
+              "duration_minutes": {
+                "maximum": 1440,
+                "minimum": 15,
+                "type": "integer"
+              },
+              "end": {
+                "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+                "type": "string"
+              },
+              "location": {
+                "maxLength": 500,
+                "type": "string"
+              },
+              "start": {
+                "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+                "type": "string"
+              },
+              "title": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "title",
+              "date",
+              "start"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "id": "update_event",
+          "title": "Update an event",
+          "description": "Modify an existing calendar event (rename, move date, change start/end/duration, or update location). Identify the event by event_id from list_events/create_event, or by match_title (with optional match_date YYYY-MM-DD when unambiguous).",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "date": {
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                "type": "string"
+              },
+              "duration_minutes": {
+                "maximum": 1440,
+                "minimum": 15,
+                "type": "integer"
+              },
+              "end": {
+                "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+                "type": "string"
+              },
+              "event_id": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "location": {
+                "maxLength": 500,
+                "type": "string"
+              },
+              "match_date": {
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                "type": "string"
+              },
+              "match_title": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "start": {
+                "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$",
+                "type": "string"
+              },
+              "title": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [],
+            "type": "object"
+          }
+        },
+        {
+          "id": "delete_event",
+          "title": "Delete an event",
+          "description": "Delete an existing calendar event. Identify the event by event_id from list_events/create_event, or by match_title (with optional match_date YYYY-MM-DD when unambiguous).",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "event_id": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "match_date": {
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                "type": "string"
+              },
+              "match_title": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [],
+            "type": "object"
+          }
+        },
+        {
+          "id": "go_to_date",
+          "title": "Go to a date",
+          "description": "Moves the calendar view to this date.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "date": {
+                "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "date"
+            ],
+            "type": "object"
+          }
+        }
+      ]
+    },
+    {
+      "app_id": "dev.enzim.Clock",
+      "functions": [
+        {
+          "id": "start_timer",
+          "title": "Start a timer",
+          "description": "Start a countdown in Clock and return its private timer ID. Never replaces a running or paused timer.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "seconds": {
+                "maximum": 359999,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "seconds"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "id": "timer_status",
+          "title": "Check a timer",
+          "description": "Read your latest Clock timer. With wait=true, return on change or finish if at most 20 seconds remain and the call deadline allows. Otherwise return current state.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "timer_id": {
+                "maxLength": 36,
+                "minLength": 36,
+                "type": "string"
+              },
+              "wait": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "timer_id"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "id": "list_timers",
+          "title": "List timers",
+          "description": "Lists the current Clock countdown timer (if any) with its timer_id, state, and remaining milliseconds.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {},
+            "required": [],
+            "type": "object"
+          }
+        },
+        {
+          "id": "cancel_timer",
+          "title": "Cancel a timer",
+          "description": "Cancels and resets the active Clock countdown timer owned by this caller. Pass timer_id from list_timers or start_timer.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "timer_id": {
+                "maxLength": 36,
+                "minLength": 36,
+                "type": "string"
+              }
+            },
+            "required": [
+              "timer_id"
+            ],
+            "type": "object"
+          }
+        }
+      ]
+    },
+    {
+      "app_id": "dev.enzim.Files",
+      "functions": [
+        {
+          "id": "current_folder",
+          "title": "Current folder",
+          "description": "Lists the folder the window shows, as the view orders and filters it: name, kind and size of each entry. Optional offset and limit page through the current ordered view; next_offset is null at the end. Changes to the view may reorder pages.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "limit": {
+                "maximum": 200,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "offset": {
+                "maximum": 4294967295,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [],
+            "type": "object"
+          }
+        },
+        {
+          "id": "open_folder",
+          "title": "Open a folder",
+          "description": "Opens a sub-folder by exact name (with parent from current_folder), or pass name=\"..\" to go up or name=\"~\" to go home.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              "parent": {
+                "description": "Exact folder from current_folder (required for sub-folders)",
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "id": "search_files",
+          "title": "Search current folder",
+          "description": "Searches entries in the current folder by case-insensitive name substring.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "limit": {
+                "maximum": 200,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "query": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "query"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "id": "open_file",
+          "title": "Open a file",
+          "description": "Opens a file in the current folder with its default application.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              "parent": {
+                "description": "Exact folder returned by current_folder",
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "parent",
+              "name"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "id": "rename_entry",
+          "title": "Rename a file or folder",
+          "description": "Renames an entry in the current folder. Pass exact parent folder from current_folder, existing name, and new_name.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              "new_name": {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              "parent": {
+                "description": "Exact folder returned by current_folder",
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "parent",
+              "name",
+              "new_name"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "id": "trash_entry",
+          "title": "Move file or folder to Trash",
+          "description": "Moves an entry in the current folder to the Trash. Pass exact parent folder from current_folder and entry name.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              "parent": {
+                "description": "Exact folder returned by current_folder",
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "parent",
+              "name"
+            ],
+            "type": "object"
+          }
+        }
+      ]
+    },
+    {
+      "app_id": "dev.enzim.Mail",
+      "functions": [
+        {
+          "id": "list_mailboxes",
+          "title": "List mailboxes",
+          "description": "Lists the favourite mailboxes across accounts with their message and unread counts.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {},
+            "required": [],
+            "type": "object"
+          }
+        },
+        {
+          "id": "search_messages",
+          "title": "List or search messages",
+          "description": "Lists newest message headers or searches by sender/subject across mailboxes or within one mailbox, returning message_ids.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "limit": {
+                "maximum": 50,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "mailbox": {
+                "enum": [
+                  "inbox",
+                  "flagged",
+                  "drafts",
+                  "sent"
+                ],
+                "type": "string"
+              },
+              "offset": {
+                "maximum": 4294967295,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "query": {
+                "maxLength": 200,
+                "type": "string"
+              }
+            },
+            "required": [],
+            "type": "object"
+          }
+        },
+        {
+          "id": "mark_read",
+          "title": "Mark message read or unread",
+          "description": "Marks a message (by message_id from search_messages) as read (true) or unread (false).",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "message_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              "read": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "message_id",
+              "read"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "id": "move_message",
+          "title": "Move a message",
+          "description": "Moves a message (by message_id from search_messages) to inbox, archive, junk, or drafts. Use delete_message for Trash.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "destination": {
+                "enum": [
+                  "inbox",
+                  "archive",
+                  "junk",
+                  "drafts"
+                ],
+                "type": "string"
+              },
+              "message_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "message_id",
+              "destination"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "id": "delete_message",
+          "title": "Delete a message",
+          "description": "Moves a message (by message_id from search_messages) to Trash.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "message_id": {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "message_id"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "id": "prepare_send",
+          "title": "Prepare a message for the person to send",
+          "description": "Opens Mail's compose window with this message for the person to review. It does not send: only the person's own Send does, and they may edit or discard it. Returns a review id with state awaiting_user; read review_status for the outcome instead of waiting. Plain text only. The account defaults to the active one. Refused while the person is already writing a message.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "account": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "body": {
+                "maxLength": 65536,
+                "type": "string"
+              },
+              "cc": {
+                "items": {
+                  "maxLength": 254,
+                  "minLength": 3,
+                  "type": "string"
+                },
+                "maxItems": 20,
+                "type": "array"
+              },
+              "subject": {
+                "maxLength": 998,
+                "type": "string"
+              },
+              "to": {
+                "items": {
+                  "maxLength": 254,
+                  "minLength": 3,
+                  "type": "string"
+                },
+                "maxItems": 20,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "to",
+              "subject",
+              "body"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "id": "review_status",
+          "title": "Status of a prepared message",
+          "description": "Reports what the person did with a message prepared by prepare_send: awaiting_user, sending, committed (sent), discarded or superseded. sent_as_prepared says whether the sent text was the prepared text.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "account": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "review_id": {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "review_id",
+              "account"
+            ],
+            "type": "object"
+          }
+        }
+      ]
+    },
+    {
+      "app_id": "dev.enzim.Maps",
+      "functions": [
+        {
+          "id": "search_places",
+          "title": "Search places",
+          "description": "Searches for a public place or address in Maps and shows matching results.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "query": {
+                "maxLength": 96,
+                "minLength": 2,
+                "type": "string"
+              }
+            },
+            "required": [
+              "query"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "id": "get_directions",
+          "title": "Get directions",
+          "description": "Plans a route in Maps to a destination (pass destination name and optional from_lat/from_lon and to_lat/to_lon pairs).",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "destination": {
+                "maxLength": 96,
+                "minLength": 2,
+                "type": "string"
+              },
+              "from_lat": {
+                "maximum": 85.0511,
+                "minimum": -85.0511,
+                "type": "number"
+              },
+              "from_lon": {
+                "maximum": 180.0,
+                "minimum": -180.0,
+                "type": "number"
+              },
+              "to_lat": {
+                "maximum": 85.0511,
+                "minimum": -85.0511,
+                "type": "number"
+              },
+              "to_lon": {
+                "maximum": 180.0,
+                "minimum": -180.0,
+                "type": "number"
+              }
+            },
+            "required": [
+              "destination"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "id": "current_results",
+          "title": "Read current map results",
+          "description": "Returns the place search or route results currently loaded in Maps.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {},
+            "required": [],
+            "type": "object"
+          }
+        }
+      ]
+    },
+    {
+      "app_id": "dev.enzim.Messages",
+      "functions": [
+        {
+          "id": "list_conversations",
+          "title": "List conversations",
+          "description": "Lists conversations in Messages with their stable conversation_id, title, unread count, and archived state.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "limit": {
+                "maximum": 50,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [],
+            "type": "object"
+          }
+        },
+        {
+          "id": "search_messages",
+          "title": "Search messages",
+          "description": "Searches message text and sender names across conversations (or within one conversation_id).",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "conversation_id": {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              "limit": {
+                "maximum": 50,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "query": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "query"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "id": "prepare_send",
+          "title": "Prepare a message for the person to send",
+          "description": "Opens the conversation (by conversation_id from list_conversations or exact contact title) and prefills a draft message for the person to review and send. Never sends automatically.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "body": {
+                "maxLength": 8192,
+                "minLength": 1,
+                "type": "string"
+              },
+              "contact": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "conversation_id": {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "body"
+            ],
+            "type": "object"
+          }
+        }
+      ]
+    },
+    {
+      "app_id": "dev.enzim.Music",
+      "functions": [
+        {
+          "id": "search_tracks",
+          "title": "List or search tracks",
+          "description": "Lists library tracks or searches by title, artist, or album, returning track_ids.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "limit": {
+                "maximum": 200,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "query": {
+                "maxLength": 200,
+                "type": "string"
+              }
+            },
+            "required": [],
+            "type": "object"
+          }
+        },
+        {
+          "id": "now_playing",
+          "title": "Now playing",
+          "description": "Reports whether playback is running and which library track is current.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {},
+            "required": [],
+            "type": "object"
+          }
+        },
+        {
+          "id": "play_track",
+          "title": "Play a track",
+          "description": "Starts playing the library track with this track_id from search_tracks.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "track_id": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "track_id"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "id": "playback_control",
+          "title": "Control playback",
+          "description": "Controls Music playback: play, pause, next, or previous track.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "enum": [
+                  "play",
+                  "pause",
+                  "next",
+                  "previous"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "id": "queue_track",
+          "title": "Queue a track",
+          "description": "Adds a library track (by track_id from search_tracks) to the queue. Set play_next=true to play next.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "play_next": {
+                "type": "boolean"
+              },
+              "track_id": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "track_id"
+            ],
+            "type": "object"
+          }
+        }
+      ]
+    },
+    {
+      "app_id": "dev.enzim.Photos",
+      "functions": [
+        {
+          "id": "search_photos",
+          "title": "Search photos",
+          "description": "Lists or searches photos in the library by filename, camera, or format, returning stable photo_ids.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "limit": {
+                "maximum": 100,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "query": {
+                "maxLength": 200,
+                "type": "string"
+              }
+            },
+            "required": [],
+            "type": "object"
+          }
+        },
+        {
+          "id": "list_albums",
+          "title": "List photo albums",
+          "description": "Lists all photo albums with their album_id, name, and photo count.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {},
+            "required": [],
+            "type": "object"
+          }
+        },
+        {
+          "id": "open_photo",
+          "title": "Open a photo",
+          "description": "Opens a photo (by photo_id from search_photos) in the Photos viewer.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "photo_id": {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "photo_id"
+            ],
+            "type": "object"
+          }
+        },
+        {
+          "id": "add_to_album",
+          "title": "Add a photo to an album",
+          "description": "Adds a photo (by photo_id from search_photos) to an album identified by album_id from list_albums or exact album_name.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "album_id": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "album_name": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "photo_id": {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "photo_id"
+            ],
+            "type": "object"
+          }
+        }
+      ]
+    },
+    {
+      "app_id": "dev.enzim.Text",
+      "functions": [
+        {
+          "id": "list_documents",
+          "title": "List documents",
+          "description": "Lists the open documents (id, title, unsaved state, active).",
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {},
+            "required": []
+          }
+        },
+        {
+          "id": "read_document",
+          "title": "Read a document",
+          "description": "Returns the start of a document's text.",
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "document_id": {
+                "type": "string",
+                "maxLength": 256
+              }
+            },
+            "required": [
+              "document_id"
+            ]
+          }
+        },
+        {
+          "id": "new_document",
+          "title": "New document",
+          "description": "Opens a new empty document and makes it active.",
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {},
+            "required": []
+          }
+        },
+        {
+          "id": "switch_document",
+          "title": "Switch document",
+          "description": "Makes the document with this id the active tab.",
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "document_id": {
+                "type": "string",
+                "maxLength": 256
+              }
+            },
+            "required": [
+              "document_id"
+            ]
+          }
+        },
+        {
+          "id": "insert_text",
+          "title": "Insert text",
+          "description": "Inserts text at the caret of the active document.",
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "document_id": {
+                "type": "string",
+                "maxLength": 256
+              },
+              "text": {
+                "type": "string",
+                "maxLength": 65536
+              }
+            },
+            "required": [
+              "document_id",
+              "text"
+            ]
+          }
+        },
+        {
+          "id": "append_text",
+          "title": "Append text",
+          "description": "Appends text to the end of the active document (identified by document_id from list_documents or new_document).",
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "document_id": {
+                "type": "string",
+                "maxLength": 256
+              },
+              "text": {
+                "type": "string",
+                "maxLength": 65536
+              }
+            },
+            "required": [
+              "document_id",
+              "text"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "app_id": "dev.enzim.Weather",
+      "functions": [
+        {
+          "id": "selected_forecast",
+          "title": "Read the selected forecast",
+          "description": "Read Weather\u2019s current cached conditions and up to six future hours (default three; use hours=0 for current only). Stale means old, not current. No place names, other places, coordinates or refresh. Credit Open-Meteo.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "hours": {
+                "maximum": 6,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [],
+            "type": "object"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -18,7 +18,11 @@ async fn fixture_turns() {
         let model = case["model"].as_str().unwrap();
         let prompt = case["prompt"].as_str().unwrap();
         let mcp = Mcp::new(json!({})).unwrap();
-        mcp.fixture_tools(&case["tools"]);
+        if case.get("catalog").is_some_and(|c| !c.is_null()) {
+            mcp.fixture_catalog(&case["catalog"]);
+        } else {
+            mcp.fixture_tools(&case["tools"]);
+        }
         let session = Rc::new(RefCell::new(
             Session::new(
                 Workspace::new(dir.path(), &[]).unwrap(),
