@@ -114,6 +114,7 @@ fn tools_schema(screenshots: Access, terminal: bool) -> Vec<Value> {
     tools
 }
 
+const NO_WORKSPACE: &str = "no workspace folder is configured; add one in Settings -> Assistant";
 pub(crate) const ACTION_DECLINED: &str = "tool action declined or approval expired";
 /// What the model hears when the user refuses a terminal command or lets its request lapse.
 pub(crate) const COMMAND_DENIED: &str = "The user denied this command or did not approve it in time. Do not retry it or a variant of it; explain what you wanted to do and ask the user how to proceed.";
@@ -134,6 +135,7 @@ const CORRECTABLE: &[(&str, &str)] = &[
         "workspace-relative path required",
         "workspace-relative path required: name it from the workspace, such as \"todo.txt\"",
     ),
+    (NO_WORKSPACE, NO_WORKSPACE),
     ("invalid workspace path", "invalid workspace path"),
     (
         "rename destination already exists",
@@ -560,7 +562,7 @@ pub struct Session {
     pub(crate) verified_desktop_turn: bool,
     allowed_tools: HashSet<String>,
     pub profile: String,
-    pub workspace: Workspace,
+    pub workspace: Option<Workspace>,
     pub(crate) scratch: Option<Rc<Workspace>>,
     pub(crate) extensions: Option<Rc<crate::extensions::Extensions>>,
     pub messages: Vec<Value>,
@@ -583,7 +585,7 @@ pub type Shared = Rc<RefCell<Session>>;
 
 impl Session {
     pub(crate) fn new(
-        workspace: Workspace,
+        workspace: Option<Workspace>,
         provider: &str,
         model: &str,
         approval_mode: ApprovalMode,
@@ -757,9 +759,11 @@ impl Session {
         }
         !(matches!(name, "file_write" | "file_rename")
             && self.approval_mode == ApprovalMode::WorkspaceEdits
-            && arguments["path"]
-                .as_str()
-                .is_some_and(|path| self.workspace.contains_write_path(path)))
+            && self.workspace.as_ref().is_some_and(|workspace| {
+                arguments["path"]
+                    .as_str()
+                    .is_some_and(|path| workspace.contains_write_path(path))
+            }))
     }
 
     pub fn cancel(&self) {
@@ -854,14 +858,12 @@ async fn read_workspace_file(
 ) -> Result<Value> {
     let target = {
         let state = session.borrow();
-        (state.provider != "local").then(|| {
-            state
-                .workspace
-                .path
-                .join(path)
-                .to_string_lossy()
-                .into_owned()
-        })
+        let workspace = state
+            .workspace
+            .as_ref()
+            .ok_or_else(|| ToolError(NO_WORKSPACE.into()))?;
+        (state.provider != "local")
+            .then(|| workspace.path.join(path).to_string_lossy().into_owned())
     };
     if let Some(target) = target
         && !approval(
@@ -881,7 +883,12 @@ async fn read_workspace_file(
     {
         return fail(ACTION_DECLINED);
     }
-    session.borrow().workspace.read(path)
+    session
+        .borrow()
+        .workspace
+        .as_ref()
+        .ok_or_else(|| ToolError(NO_WORKSPACE.into()))?
+        .read(path)
 }
 
 fn extension_request(
@@ -954,8 +961,17 @@ async fn invoke(
             session.screenshots
         }
     };
-    let terminal = session.borrow().terminal;
+    let (terminal, has_workspace, has_scratch, has_extensions) = {
+        let session = session.borrow();
+        (
+            session.terminal,
+            session.workspace.is_some(),
+            session.scratch.is_some(),
+            session.extensions.is_some(),
+        )
+    };
     let mut schemas = tools_schema(screenshots, terminal);
+    retain_available_tools(&mut schemas, has_workspace, has_scratch, has_extensions);
     if desktop_generation.is_some() {
         schemas.extend(desktop::schemas());
     }
@@ -1054,13 +1070,10 @@ async fn invoke(
     let target = {
         let state = session.borrow();
         match name {
-            "file_write" | "file_rename" => approval_arguments["path"].as_str().map(|path| {
-                state
-                    .workspace
-                    .path
-                    .join(path)
-                    .to_string_lossy()
-                    .into_owned()
+            "file_write" | "file_rename" => state.workspace.as_ref().and_then(|workspace| {
+                approval_arguments["path"]
+                    .as_str()
+                    .map(|path| workspace.path.join(path).to_string_lossy().into_owned())
             }),
             "scratch_write" => state.scratch.as_ref().and_then(|scratch| {
                 approval_arguments["path"]
@@ -1091,11 +1104,23 @@ async fn invoke(
     );
     let started = Instant::now();
     let outcome = async {
+        let requires_workspace = matches!(
+            name,
+            "files_list" | "file_read" | "file_write" | "file_rename" | "bash"
+        ) || (name == "command" && !flag("scratch"));
+        if requires_workspace && session.borrow().workspace.is_none() {
+            return fail(NO_WORKSPACE);
+        }
         // A grant can never authorize an absolute or escaping path. Reject it
         // before asking, and recheck when opening the parent descriptor.
         if matches!(name,"file_write"|"file_rename") {
             let path=arguments_value["path"].as_str().ok_or_else(|| ToolError("invalid workspace path".into()))?;
-            session.borrow().workspace.check_write_path(path)?;
+            session
+                .borrow()
+                .workspace
+                .as_ref()
+                .ok_or_else(|| ToolError(NO_WORKSPACE.into()))?
+                .check_write_path(path)?;
         }
         if needs_approval
             && !approval(
@@ -1185,7 +1210,12 @@ async fn invoke(
                     Some(Value::String(p)) => Some(p.clone()),
                     _ => return fail("invalid tool request"),
                 };
-                let listing = session.borrow().workspace.list(path.as_deref());
+                let listing = session
+                    .borrow()
+                    .workspace
+                    .as_ref()
+                    .ok_or_else(|| ToolError(NO_WORKSPACE.into()))?
+                    .list(path.as_deref());
                 match (listing, path.as_deref()) {
                     (Err(error), Some(file)) => {
                         match read_workspace_file(session, call_id, name, &arguments_value, file).await {
@@ -1203,6 +1233,8 @@ async fn invoke(
             "file_rename" => session
                 .borrow()
                 .workspace
+                .as_ref()
+                .ok_or_else(|| ToolError(NO_WORKSPACE.into()))?
                 .rename(&text("path")?, &text("new_name")?),
             "file_write" | "scratch_write" => {
                 let expected = match &arguments["expected_sha256"] {
@@ -1215,7 +1247,12 @@ async fn invoke(
                 if name == "scratch_write" {
                     scratch()?.write(&path, &content, expected.as_deref())
                 } else {
-                    session.borrow().workspace.write(&path, &content, expected.as_deref())
+                    session
+                        .borrow()
+                        .workspace
+                        .as_ref()
+                        .ok_or_else(|| ToolError(NO_WORKSPACE.into()))?
+                        .write(&path, &content, expected.as_deref())
                 }
             }
             "screenshot" => {
@@ -1243,7 +1280,16 @@ async fn invoke(
                         return fail("invalid command policy");
                     }
                 }
-                let ws = if flag("scratch") { scratch()?.share()? } else { session.borrow().workspace.share()? };
+                let ws = if flag("scratch") {
+                    scratch()?.share()?
+                } else {
+                    session
+                        .borrow()
+                        .workspace
+                        .as_ref()
+                        .ok_or_else(|| ToolError(NO_WORKSPACE.into()))?
+                        .share()?
+                };
                 tools::command(&ws, &argv, flag("writable"), flag("network"), false).await
             }
             "bash" => {
@@ -1258,7 +1304,13 @@ async fn invoke(
                 if config.is_some_and(|path| !crate::service::terminal_enabled(&path)) {
                     return fail(TERMINAL_OFF);
                 }
-                let folder = session.borrow().workspace.path.clone();
+                let folder = session
+                    .borrow()
+                    .workspace
+                    .as_ref()
+                    .ok_or_else(|| ToolError(NO_WORKSPACE.into()))?
+                    .path
+                    .clone();
                 tools::shell(&folder, &text("command")?, seconds).await
             }
             _ => {
@@ -1462,11 +1514,22 @@ fn system_message(
 
 const SCRATCH_INSTRUCTIONS: &str = " Scratch tools hold temporary drafts and scripts. Files expire after 24 hours. Use command with scratch=true to run a saved script.";
 
-fn retain_available_tools(tools: &mut Vec<Value>, scratch: bool, extensions: bool) {
+fn retain_available_tools(
+    tools: &mut Vec<Value>,
+    workspace: bool,
+    scratch: bool,
+    extensions: bool,
+) {
     tools.retain(|tool| {
-        let name = &tool["function"]["name"];
+        let name = tool["function"]["name"].as_str().unwrap_or_default();
         (extensions || name != "add_extension")
-            && (scratch || !name.as_str().is_some_and(|n| n.starts_with("scratch_")))
+            && (scratch || !name.starts_with("scratch_"))
+            && (workspace
+                || !matches!(
+                    name,
+                    "files_list" | "file_read" | "file_write" | "file_rename" | "bash"
+                ))
+            && (workspace || scratch || name != "command")
     });
 }
 
@@ -1474,11 +1537,12 @@ pub(crate) fn static_prefix(
     model: &str,
     center: &[Value],
     center_overflow: bool,
+    workspace: bool,
     scratch: bool,
 ) -> Option<Value> {
     // Match a new desktop chat with default permissions, before any user input.
     let mut builtin = tools_schema(Access::Off, false);
-    retain_available_tools(&mut builtin, scratch, true);
+    retain_available_tools(&mut builtin, workspace, scratch, true);
     let profile = Profile::for_model("local", model, "", &builtin)?;
     let mut tools: Vec<Value> = center
         .iter()
@@ -1587,6 +1651,7 @@ pub(crate) async fn run_configured(
     }
     retain_available_tools(
         &mut tools,
+        session.borrow().workspace.is_some(),
         session.borrow().scratch.is_some(),
         session.borrow().extensions.is_some(),
     );
@@ -1718,7 +1783,7 @@ pub(crate) async fn run_configured(
                     ""
                 },
             );
-            if terminal && local.is_none() {
+            if terminal && local.is_none() && full_tools.iter().any(|t| t["function"]["name"] == "bash") {
                 system["content"] = json!(format!(
                     "{}\n{TERMINAL_INSTRUCTIONS}",
                     system["content"].as_str().unwrap_or_default()
@@ -2187,7 +2252,7 @@ mod transcript_tests {
     fn prefill_includes_the_default_desktop_catalog_and_no_request() {
         let center = json!({"function":{"name":"lookup"}});
         for scratch in [false, true] {
-            let prefix = static_prefix("lfm3-vl-2b", &[center.clone()], false, scratch).unwrap();
+            let prefix = static_prefix("lfm3-vl-2b", &[center.clone()], false, true, scratch).unwrap();
             assert_eq!(prefix["messages"][1], json!({"role":"user","content":""}));
             assert_eq!(prefix["tools"][0], center);
             let names: Vec<_> = prefix["tools"]
@@ -2211,7 +2276,7 @@ mod transcript_tests {
     fn desktop_session(dir: &std::path::Path) -> Shared {
         Rc::new(RefCell::new(
             Session::new(
-                Workspace::new(dir, &[]).unwrap(),
+                Some(Workspace::new(dir, &[]).unwrap()),
                 "local",
                 "fixture",
                 ApprovalMode::FullSend,
@@ -2854,7 +2919,7 @@ mod transcript_tests {
         std::fs::write(&target, "original").unwrap();
         let session = Rc::new(RefCell::new(
             Session::new(
-                Workspace::new(dir.path(), &[]).unwrap(),
+                Some(Workspace::new(dir.path(), &[]).unwrap()),
                 "local",
                 "minicpm5-1b",
                 ApprovalMode::WorkspaceEdits,

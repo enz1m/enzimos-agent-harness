@@ -491,7 +491,7 @@ async fn workspaces_outside_profile_roots_and_bad_frames_are_refused() {
             assert!(service.create(&json!({"workspace":protected,"model":"m"})).is_err());
             let admitted = service.create(&json!({"workspace":fixture.workspace.path(),"model":"m"})).unwrap();
             let session = service.sessions.borrow()[admitted["session_id"].as_str().unwrap()].clone();
-            assert_eq!(session.borrow().workspace.read("private-data/token").unwrap_err().0, "protected service data is outside tool authority");
+            assert_eq!(session.borrow().workspace.as_ref().unwrap().read("private-data/token").unwrap_err().0, "protected service data is outside tool authority");
 
         })
         .await;
@@ -824,4 +824,350 @@ async fn effort_follows_the_saved_chat_and_reaches_the_provider() {
         let other = session(&fixture).await;
         assert_eq!(send(json!({"method":"session.export","session_id":other})).await[0]["result"]["reasoning_effort"],Value::Null);
     }).await;
+}
+
+#[test]
+fn session_works_without_workspace_folder() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    runtime.block_on(local.run_until(async {
+        let (state, run) = (private(), private());
+        let (complete, seen) = scripted(vec![
+            runtime::assistant("Paris is the capital of France.", vec![]),
+            runtime::assistant("", vec![call("read1", "file_read", json!({"path": "notes.txt"}))]),
+            runtime::assistant("Please add a workspace folder in Settings -> Assistant.", vec![]),
+        ]);
+        let config = json!({
+            "providers": ["local"],
+            "default_provider": "local",
+            "profiles": {"default": {"workspace_roots": []}}
+        });
+        let service = Service::new(config, state.path(), Some(complete), &[]).unwrap();
+        let socket = run.path().join("harness.sock");
+        let listener = bind(&socket).unwrap();
+        tokio::task::spawn_local(service.serve(listener));
+
+        let created = request(
+            &socket,
+            json!({"method": "session.create", "provider": "local", "model": "m"}),
+        )
+        .await;
+        let session_id = created[0]["result"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Plain chat turn works without any workspace folder.
+        let frames = request(
+            &socket,
+            json!({"method": "turn.start", "session_id": session_id, "prompt": "Capital of France?"}),
+        )
+        .await;
+        assert_eq!(
+            frames.last().unwrap(),
+            &json!({"ok": true, "turn_finished": true})
+        );
+        let completed = frames
+            .iter()
+            .find(|frame| frame["event"]["type"] == "turn.completed")
+            .expect("turn.completed event");
+        assert_eq!(completed["event"]["status"], "completed");
+        assert!(frames.iter().any(|frame| {
+            frame["event"]["text"] == "Paris is the capital of France."
+                || frame["event"]["content"] == "Paris is the capital of France."
+        }), "missing assistant reply in frames: {frames:?}");
+
+        // Workspace file tools are withheld while non-workspace tools remain available.
+        {
+            let seen = seen.borrow();
+            let names: Vec<_> = seen[0]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|tool| tool["function"]["name"].as_str())
+                .collect();
+            assert!(names.contains(&"local_time"));
+            for withheld in ["files_list", "file_read", "file_write", "file_rename", "bash"] {
+                assert!(
+                    !names.contains(&withheld),
+                    "unexpected workspace tool {withheld} without a workspace folder"
+                );
+            }
+        }
+
+        // Calling a file tool directly without a workspace fails cleanly with actionable guidance.
+        let frames = request(
+            &socket,
+            json!({"method": "turn.start", "session_id": session_id, "prompt": "Read notes.txt"}),
+        )
+        .await;
+        assert_eq!(
+            frames.last().unwrap(),
+            &json!({"ok": true, "turn_finished": true})
+        );
+        let completed = frames
+            .iter()
+            .find(|frame| frame["event"]["type"] == "turn.completed")
+            .expect("turn.completed event");
+        assert_eq!(completed["event"]["status"], "completed");
+        let tool_msg = seen.borrow()[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .cloned()
+            .expect("tool error message");
+        assert!(
+            tool_msg["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("no workspace folder")
+                || tool_msg["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("tool-operation-unavailable"),
+            "unexpected tool result: {tool_msg}"
+        );
+
+        // Resuming a saved workspace-less session succeeds.
+        let resumed = request(
+            &socket,
+            json!({"method": "session.resume", "session_id": session_id}),
+        )
+        .await;
+        assert_eq!(resumed[0]["result"]["session_id"], session_id);
+    }));
+}
+
+#[test]
+fn workspace_tools_refuse_without_prompt_when_no_workspace_is_set() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    runtime.block_on(local.run_until(async {
+        let (state, run) = (private(), private());
+        let (complete, seen) = scripted(vec![
+            runtime::assistant(
+                "",
+                vec![
+                    call("w1", "file_write", json!({"path": "a.txt", "text": "x", "expected_sha256": null})),
+                    call("r1", "file_rename", json!({"path": "a.txt", "new_name": "b.txt"})),
+                    call("b1", "bash", json!({"command": "echo hi"})),
+                ],
+            ),
+            runtime::assistant("No workspace available.", vec![]),
+        ]);
+        let config = json!({
+            "providers": ["local", "online-fixture"],
+            "default_provider": "online-fixture",
+            "profiles": {"default": {"workspace_roots": []}},
+            "enzui": {"terminal_commands": true}
+        });
+        let service = Service::new(config, state.path(), Some(complete), &[]).unwrap();
+        let socket = run.path().join("harness.sock");
+        let listener = bind(&socket).unwrap();
+        tokio::task::spawn_local(service.serve(listener));
+
+        let created = request(
+            &socket,
+            json!({"method": "session.create", "provider": "online-fixture", "model": "m"}),
+        )
+        .await;
+        let session_id = created[0]["result"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Turn completes with zero approval requests and without TERMINAL_INSTRUCTIONS in system prompt.
+        let frames = request(
+            &socket,
+            json!({"method": "turn.start", "session_id": session_id, "prompt": "Write and run"}),
+        )
+        .await;
+        assert_eq!(
+            frames.last().unwrap(),
+            &json!({"ok": true, "turn_finished": true})
+        );
+        assert!(
+            !frames.iter().any(|f| f["event"]["type"] == "approval.requested"),
+            "workspace tools must not prompt for approval without a workspace: {frames:?}"
+        );
+        {
+            let seen = seen.borrow();
+            let system = seen[0]["messages"][0]["content"].as_str().unwrap_or_default();
+            assert!(
+                !system.contains("bash tool"),
+                "TERMINAL_INSTRUCTIONS must not be added when bash is withheld: {system}"
+            );
+        }
+
+        // Now test command with scratch=false vs scratch=true when scratch space is available.
+        let (complete2, seen2) = scripted(vec![
+            runtime::assistant(
+                "",
+                vec![call("c1", "command", json!({"argv": ["echo", "hi"], "writable": false, "network": false, "scratch": false}))],
+            ),
+            runtime::assistant("Refused without workspace.", vec![]),
+            runtime::assistant(
+                "",
+                vec![call("c2", "command", json!({"argv": ["echo", "hi"], "writable": false, "network": false, "scratch": true}))],
+            ),
+            runtime::assistant("Declined scratch command.", vec![]),
+        ]);
+        let config2 = json!({
+            "providers": ["local", "online-fixture"],
+            "default_provider": "online-fixture",
+            "profiles": {"default": {"workspace_roots": []}}
+        });
+        let state2 = private();
+        let run2 = private();
+        let scratch_dir = private();
+        let mut service2 = Service::new(config2, state2.path(), Some(complete2), &[]).unwrap();
+        Rc::get_mut(&mut service2).unwrap().scratch =
+            Some(Rc::new(Workspace::new(scratch_dir.path(), &[]).unwrap()));
+        let socket2 = run2.path().join("harness.sock");
+        let listener2 = bind(&socket2).unwrap();
+        tokio::task::spawn_local(service2.serve(listener2));
+
+        let created2 = request(
+            &socket2,
+            json!({"method": "session.create", "provider": "online-fixture", "model": "m"}),
+        )
+        .await;
+        let id2 = created2[0]["result"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // command with scratch=false fails with NO_WORKSPACE and NEVER prompts for approval.
+        let frames = request(
+            &socket2,
+            json!({"method": "turn.start", "session_id": id2, "prompt": "Run workspace command"}),
+        )
+        .await;
+        assert_eq!(
+            frames.last().unwrap(),
+            &json!({"ok": true, "turn_finished": true})
+        );
+        assert!(
+            !frames.iter().any(|f| f["event"]["type"] == "approval.requested"),
+            "command without scratch must not prompt for approval without a workspace: {frames:?}"
+        );
+        {
+            let seen2 = seen2.borrow();
+            let tool_msg = seen2[1]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["role"] == "tool")
+                .unwrap();
+            let content = tool_msg["content"].as_str().unwrap_or_default();
+            assert!(
+                content.contains("no workspace folder") || content.contains("tool-operation-unavailable"),
+                "unexpected tool error for command(scratch=false): {content}"
+            );
+        }
+
+        // command with scratch=true DOES reach the approval prompt when scratch is present.
+        let turn = request(
+            &socket2,
+            json!({"method": "turn.start", "session_id": id2, "prompt": "Run scratch command"}),
+        );
+        let decide = async {
+            for _ in 0..50 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let events = request(
+                    &socket2,
+                    json!({"method": "events.list", "session_id": id2}),
+                )
+                .await;
+                if let Some(event) = events[0]["result"]["events"]
+                    .as_array()
+                    .and_then(|a| a.iter().find(|e| e["type"] == "approval.requested"))
+                {
+                    let resolved = request(
+                        &socket2,
+                        json!({
+                            "method": "approval.resolve",
+                            "session_id": id2,
+                            "request_id": event["request_id"],
+                            "binding": event["binding"],
+                            "allow": false,
+                            "remember": false
+                        }),
+                    )
+                    .await;
+                    assert_eq!(resolved[0]["ok"], true);
+                    return true;
+                }
+            }
+            false
+        };
+        let (frames, prompted) = tokio::join!(turn, decide);
+        assert!(prompted, "expected approval prompt for command(scratch=true)");
+        assert_eq!(
+            frames.last().unwrap(),
+            &json!({"ok": true, "turn_finished": true})
+        );
+    }));
+}
+
+#[test]
+fn resuming_workspace_session_revalidates_profile_roots() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    runtime.block_on(local.run_until(async {
+        let (state, workspace) = (private(), private());
+        let (complete, _) = scripted(vec![]);
+        let allowed_config = json!({
+            "providers": ["local"],
+            "default_provider": "local",
+            "profiles": {"default": {"workspace_roots": [workspace.path()]}}
+        });
+        let service = Service::new(allowed_config.clone(), state.path(), Some(complete), &[]).unwrap();
+        let created = service
+            .dispatch(
+                &json!({"method": "session.create", "workspace": workspace.path(), "provider": "local", "model": "m"}),
+                true,
+            )
+            .unwrap();
+        let session_id = created["session_id"].as_str().unwrap().to_owned();
+        drop(service);
+
+        // Resuming while the workspace root is still approved succeeds.
+        let (complete2, _) = scripted(vec![]);
+        let service2 = Service::new(allowed_config, state.path(), Some(complete2), &[]).unwrap();
+        let resumed = service2
+            .dispatch(
+                &json!({"method": "session.resume", "session_id": session_id}),
+                true,
+            )
+            .unwrap();
+        assert_eq!(resumed["session_id"], session_id);
+        drop(service2);
+
+        // Resuming after the workspace root is removed from profile roots is refused.
+        let (complete3, _) = scripted(vec![]);
+        let revoked_config = json!({
+            "providers": ["local"],
+            "default_provider": "local",
+            "profiles": {"default": {"workspace_roots": []}}
+        });
+        let service3 = Service::new(revoked_config, state.path(), Some(complete3), &[]).unwrap();
+        let err = service3
+            .dispatch(
+                &json!({"method": "session.resume", "session_id": session_id}),
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(err.0, "workspace outside approved profile roots");
+    }));
 }

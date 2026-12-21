@@ -184,6 +184,11 @@ Use the tools to look at and change it. Paths are relative to the workspace, suc
 call files_list with a null path to see what is there. When a tool reports a path error, correct the path and call it again. \
 Answer briefly, from what the tools returned.";
 
+const NO_WORKSPACE_INSTRUCTIONS: &str = "You are the enzimOS assistant. No workspace folder is selected for this chat; \
+answer questions directly and use available app or web tools when helpful. \
+If the user asks to read, list, or edit local files, tell them they can add a workspace folder in Settings -> Assistant. \
+Answer briefly.";
+
 /// A saved transcript's title (its first request) and preview (its last
 /// reply, else its last request), each one line of plain text.
 pub(crate) fn headline(messages: &[Value]) -> (Option<String>, Option<String>) {
@@ -474,7 +479,7 @@ impl Service {
     }
 
     fn saved_body(session: &Session) -> Value {
-        json!({"schema_version": 1, "id": session.id, "workspace": session.workspace.path, "provider": session.provider, "model": session.model, "reasoning_effort": session.reasoning_effort,
+        json!({"schema_version": 1, "id": session.id, "workspace": session.workspace.as_ref().map(|workspace| &workspace.path), "provider": session.provider, "model": session.model, "reasoning_effort": session.reasoning_effort,
             "approval_mode": session.approval_mode.saved(), "title": session.title, "messages": session.messages, "last_turn_revision": session.last_turn_revision, "last_sequence": session.sequence, "profile": session.profile,
             "interrupted_turn": session.interrupted.as_ref().map(InterruptedTurn::saved)})
     }
@@ -532,26 +537,30 @@ impl Service {
             .get(&profile_name)
             .filter(|p| p.is_object())
             .ok_or_else(|| ToolError("unknown session policy profile".into()))?;
-        let workspace = std::fs::canonicalize(
-            request["workspace"]
-                .as_str()
-                .ok_or_else(|| ToolError("workspace required".into()))?,
-        )
-        .map_err(|_| ToolError("workspace unavailable".into()))?;
-        let roots = profile["workspace_roots"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .map(|r| {
-                r.as_str()
-                    .and_then(|r| std::fs::canonicalize(r).ok())
-                    .ok_or_else(|| ToolError("workspace root unavailable".into()))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if !roots.iter().any(|root| workspace.starts_with(root)) {
-            return fail("workspace outside approved profile roots");
-        }
+        let workspace = match request.get("workspace") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) if raw.is_empty() => None,
+            Some(Value::String(raw)) => {
+                let path = std::fs::canonicalize(raw)
+                    .map_err(|_| ToolError("workspace unavailable".into()))?;
+                let roots = profile["workspace_roots"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|r| {
+                        r.as_str()
+                            .and_then(|r| std::fs::canonicalize(r).ok())
+                            .ok_or_else(|| ToolError("workspace root unavailable".into()))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                if !roots.iter().any(|root| path.starts_with(root)) {
+                    return fail("workspace outside approved profile roots");
+                }
+                Some(Workspace::new(&path, &self.protected)?)
+            }
+            Some(_) => return fail("invalid workspace"),
+        };
         let provider = match request
             .get("provider")
             .or_else(|| self.config.get("default_provider"))
@@ -594,7 +603,7 @@ impl Service {
         }
         let screenshots = Access::parse(request.get("screenshots"))?;
         let mut session = Session::new(
-            Workspace::new(&workspace, &self.protected)?,
+            workspace,
             &provider,
             model,
             approval_mode,
@@ -1018,10 +1027,14 @@ impl Service {
             let _ = mcp.start_center(true, None).await;
         }
         let prefix = model.as_deref().and_then(|model| {
+            let has_workspace = self.config["profiles"]["default"]["workspace_roots"]
+                .as_array()
+                .is_some_and(|roots| !roots.is_empty());
             runtime::static_prefix(
                 model,
                 &mcp.schemas.borrow(),
                 mcp.has_center_overflow(),
+                has_workspace,
                 self.scratch.is_some(),
             )
         });
@@ -1174,8 +1187,13 @@ impl Service {
                         .as_array()
                         .filter(|s| s.len() <= 8)
                         .ok_or_else(|| ToolError("skill selection limit exceeded".into()))?;
+                    let base = if session.borrow().workspace.is_some() {
+                        BASE_INSTRUCTIONS
+                    } else {
+                        NO_WORKSPACE_INSTRUCTIONS
+                    };
                     let mut instructions = vec![format!(
-                        "{} {BASE_INSTRUCTIONS}",
+                        "{} {base}",
                         crate::local::DESKTOP_CONTEXT
                     )];
                     for choice in selected {
