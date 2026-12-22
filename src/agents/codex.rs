@@ -587,6 +587,8 @@ impl Codex {
             config[format!("mcp_servers.{}", bridge::NAME)] = json!({
                 "command": server.command, "args": server.arguments, "env": {(key): value},
                 "tool_timeout_sec": TOOL_SECONDS,
+                // Codex would hide these tools behind a search or its scripts.
+                "omit_tools_from": ["code_mode", "deferred"],
             });
         }
         let (approval, _) = policy(turn.mode);

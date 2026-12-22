@@ -261,6 +261,7 @@ struct CenterRoute {
     function_id: String,
     manifest: Option<String>,
     one_of_required: Vec<Vec<String>>,
+    described: Described,
 }
 
 #[derive(Clone, Debug)]
@@ -269,12 +270,21 @@ struct OverflowTool {
     schema: Value,
 }
 
+/// How an app describes one of its functions, for a model with room for all of it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Described {
+    description: String,
+    schema: Value,
+    read_only: bool,
+}
+
 #[derive(Clone, Debug)]
 struct DiscoveredFunction {
     id: String,
     title: String,
     description: String,
     input_schema: Value,
+    read_only: bool,
     manifest: Option<String>,
 }
 
@@ -305,6 +315,19 @@ fn tool_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+}
+
+/// A function as an MCP tool.
+pub(crate) fn listed(function: &Value, read_only: bool) -> Value {
+    json!({"name": function["name"], "description": function["description"],
+        "inputSchema": function["parameters"], "annotations": {"readOnlyHint": read_only}})
+}
+
+fn reads_only(function: &Value) -> bool {
+    matches!(
+        function["risk"].as_str(),
+        Some("read_only" | "sensitive_read")
+    )
 }
 
 impl Mcp {
@@ -353,6 +376,44 @@ impl Mcp {
             .filter(|tool| prompt_matches_app_slug(&tool.slug, &words))
             .take(MAX_BOOST_APP_FUNCTIONS)
             .map(|tool| tool.schema.clone())
+            .collect()
+    }
+
+    /// Every tool as an MCP server lists it. An agent program has room for all app
+    /// functions and for their full descriptions.
+    pub(crate) fn listing(&self) -> Vec<Value> {
+        let routes = self.center_routes.borrow();
+        let overflow = self.center_overflow_tools.borrow();
+        self.schemas
+            .borrow()
+            .iter()
+            .chain(overflow.iter().map(|tool| &tool.schema))
+            .map(|tool| {
+                let function = &tool["function"];
+                let name = function["name"].as_str().unwrap_or_default();
+                let Some(route) = routes.get(name) else {
+                    let read_only = APP_TOOLS.contains(&name) && name != "enzui_call";
+                    return listed(function, read_only);
+                };
+                let mut description = sanitize_description(&route.described.description, 1024);
+                let mut schema = route.described.schema.clone();
+                if let Some(schema) = schema.as_object_mut() {
+                    // Model services refuse these at the top of a schema.
+                    for key in ["oneOf", "anyOf", "allOf"] {
+                        schema.remove(key);
+                    }
+                }
+                if !route.one_of_required.is_empty() {
+                    description.push_str(&format!(
+                        " Give exactly one of {}.",
+                        alternatives(&route.one_of_required)
+                    ));
+                }
+                listed(
+                    &json!({"name": name, "description": description, "parameters": schema}),
+                    route.described.read_only,
+                )
+            })
             .collect()
     }
 
@@ -458,6 +519,11 @@ impl Mcp {
                         function_id: (*id).to_owned(),
                         manifest,
                         one_of_required,
+                        described: Described {
+                            description: (*description).to_owned(),
+                            schema: function["input_schema"].clone(),
+                            read_only: reads_only(function),
+                        },
                     },
                 );
             }
@@ -574,6 +640,7 @@ impl Mcp {
                         .unwrap_or_default()
                         .to_owned(),
                     input_schema: function["input_schema"].clone(),
+                    read_only: reads_only(function),
                     manifest: Some(manifest),
                 });
             }
@@ -1071,6 +1138,11 @@ fn select_app_tools(
                     function_id: func.id.clone(),
                     manifest: func.manifest.clone(),
                     one_of_required,
+                    described: Described {
+                        description: raw_desc.to_owned(),
+                        schema: func.input_schema.clone(),
+                        read_only: func.read_only,
+                    },
                 },
             );
             if direct_schemas.len() < MAX_DIRECT_APP_FUNCTIONS {
@@ -1368,8 +1440,12 @@ fn check_one_of_required(groups: &[Vec<String>], arguments: &Value) -> Option<St
     if matched == 1 {
         return None;
     }
+    Some(format!("{INVALID_ONE_OF_PREFIX}{}.", alternatives(groups)))
+}
+
+fn alternatives(groups: &[Vec<String>]) -> String {
     let labels: Vec<String> = groups.iter().map(|fields| fields.join("+")).collect();
-    Some(format!("{INVALID_ONE_OF_PREFIX}{}.", labels.join(" or ")))
+    labels.join(" or ")
 }
 
 pub(crate) const INSPECT_FIRST: &str =
@@ -1560,6 +1636,11 @@ fn only_authenticated_center_routes_use_system_consent() {
             function_id: "desktop.open".into(),
             manifest: None,
             one_of_required: Vec::new(),
+            described: Described {
+                description: String::new(),
+                schema: json!({}),
+                read_only: false,
+            },
         },
     );
     assert!(mcp.uses_center("open_app"));
@@ -1755,12 +1836,49 @@ fn simplify_tool_schema_strips_validation_metadata_and_compacts_descriptions() {
 }
 
 #[test]
+fn an_agent_program_gets_every_app_function_as_the_app_describes_it() {
+    let long = "Adds an event to one of the user's calendars. ".repeat(6);
+    let functions = (0..8)
+        .map(|i| DiscoveredFunction {
+            id: format!("fn_{i}"),
+            title: String::new(),
+            description: long.clone(),
+            input_schema: json!({"type": "object", "additionalProperties": false,
+                "oneOf": [{"required": ["end"]}, {"required": ["minutes"]}],
+                "properties": {"end": {"type": "string"}, "minutes": {"type": "integer", "minimum": 5}}}),
+            read_only: i == 0,
+            manifest: Some("v1".into()),
+        })
+        .collect::<Vec<_>>();
+    let catalog = (0..5)
+        .map(|i| (format!("dev.enzim.App{i}"), functions.clone()))
+        .collect::<Vec<_>>();
+    let (direct, overflow, routes, _) = select_app_tools(&catalog, &HashSet::new());
+    let mcp = Mcp::new(json!({})).unwrap();
+    mcp.schemas.replace(direct);
+    mcp.center_overflow_tools.replace(overflow);
+    mcp.center_routes.replace(routes);
+
+    let tools = mcp.listing();
+    assert_eq!(tools.len(), 40);
+    let tool = tools.iter().find(|tool| tool["name"] == "app0_fn_1").unwrap();
+    assert_eq!(
+        tool["description"],
+        format!("{} Give exactly one of end or minutes.", long.trim())
+    );
+    assert_eq!(tool["inputSchema"]["properties"]["minutes"]["minimum"], 5);
+    assert!(tool["inputSchema"].get("oneOf").is_none());
+    assert_eq!(tool["annotations"]["readOnlyHint"], false);
+}
+
+#[test]
 fn round_robin_selection_gives_every_app_core_tools_and_boost_is_additive() {
     let make_func = |id: &str| DiscoveredFunction {
         id: id.to_owned(),
         title: id.to_owned(),
         description: format!("Function {id} with a reasonably descriptive sentence that is well under or over the ninety six byte compaction threshold for testing."),
         input_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
+        read_only: false,
         manifest: Some("v1".to_owned()),
     };
     // 10 apps x 5 functions = 50 total (> MAX_DIRECT_APP_FUNCTIONS = 32).

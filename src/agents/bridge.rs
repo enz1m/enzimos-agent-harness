@@ -7,7 +7,7 @@
 use super::process::{Tree, cgroup};
 use crate::{
     Result, ToolError,
-    mcp::{Mcp, PROTOCOL},
+    mcp::{Mcp, PROTOCOL, listed},
     runtime::{self, Session, Shared},
     screenshot::Access,
 };
@@ -47,7 +47,6 @@ struct State {
     session: Weak<RefCell<Session>>,
     active: RefCell<Option<Active>>,
     ended: Notify,
-    changed: Notify,
     token: String,
     tree: Weak<Tree>,
 }
@@ -68,30 +67,36 @@ impl Drop for Bridge {
 
 /// The chat's tools for a program that has its own files, shell and web tools.
 fn tools(session: &Shared, mcp: &Mcp) -> (Vec<Value>, Option<String>) {
-    let mut functions = mcp.schemas.borrow().clone();
+    let mut tools = mcp.listing();
     let s = session.borrow();
-    if s.screenshots != Access::Off {
-        functions.extend(
-            runtime::tools_schema(s.screenshots, false)
-                .into_iter()
-                .filter(|tool| tool["function"]["name"] == "screenshot"),
-        );
-    }
+    let wanted = [
+        ("screenshot", s.screenshots != Access::Off),
+        ("add_extension", s.extensions.is_some()),
+    ];
+    let mut own = runtime::tools_schema(s.screenshots, false);
+    own.retain(|tool| wanted.contains(&(tool["function"]["name"].as_str().unwrap_or(""), true)));
     let desktop = s
         .desktop
         .as_ref()
         .filter(|control| control.active && !control.commands.is_closed())
         .map(|control| control.generation.clone());
     if desktop.is_some() {
-        functions.extend(crate::desktop::schemas());
+        own.extend(crate::desktop::schemas());
     }
-    let tools = functions
-        .iter()
-        .map(|tool| {
-            let function = &tool["function"];
-            json!({"name": function["name"], "description": function["description"], "inputSchema": function["parameters"]})
-        })
-        .collect();
+    tools.extend(own.iter().map(|tool| {
+        let function = &tool["function"];
+        listed(function, function["name"] == "screenshot")
+    }));
+    for tool in &mut tools {
+        // Claude Code hides a server's tools behind a search. The user's own servers
+        // can be large, so only the desktop's tools stay in view.
+        if !tool["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("mcp_"))
+        {
+            tool["_meta"] = json!({"anthropic/alwaysLoad": true});
+        }
+    }
     (tools, desktop)
 }
 
@@ -107,7 +112,6 @@ impl Bridge {
             session: Rc::downgrade(session),
             active: RefCell::default(),
             ended: Notify::new(),
-            changed: Notify::new(),
             token: runtime::token(),
             tree: Rc::downgrade(tree),
         });
@@ -147,21 +151,23 @@ impl Bridge {
         }
     }
 
+    /// Whether the program knows the chat's tools as they are now. Not every program
+    /// reads the list again while it runs.
+    pub(super) fn fits(&self, session: &Shared, mcp: &Mcp) -> bool {
+        let active = self.state.active.borrow();
+        active
+            .as_ref()
+            .is_none_or(|active| active.tools == tools(session, mcp).0)
+    }
+
     pub(super) fn begin_turn(&self, session: &Shared, mcp: &Rc<Mcp>, model: &str) {
         let (tools, desktop) = tools(session, mcp);
-        let changed = self
-            .state
-            .active
-            .replace(Some(Active {
-                mcp: Rc::clone(mcp),
-                tools: tools.clone(),
-                model: model.to_owned(),
-                desktop,
-            }))
-            .is_none_or(|previous| previous.tools != tools);
-        if changed {
-            self.state.changed.notify_waiters();
-        }
+        self.state.active.replace(Some(Active {
+            mcp: Rc::clone(mcp),
+            tools,
+            model: model.to_owned(),
+            desktop,
+        }));
     }
 
     /// Ends running calls; the list stays for a program that asks between turns.
@@ -193,6 +199,7 @@ impl State {
     async fn call(&self, params: &Value) -> Value {
         let refused =
             |text: &str| json!({"content": [{"type": "text", "text": text}], "isError": true});
+        let name = params["name"].as_str().unwrap_or_default();
         let active = self
             .active
             .borrow()
@@ -203,12 +210,18 @@ impl State {
                     Rc::clone(&active.mcp),
                     active.model.clone(),
                     active.desktop.clone(),
+                    active.tools.iter().any(|tool| tool["name"] == name),
                 )
             });
-        let (Some((mcp, model, desktop)), Some(session)) = (active, self.session.upgrade()) else {
+        let (Some((mcp, model, desktop, offered)), Some(session)) =
+            (active, self.session.upgrade())
+        else {
             return refused("These tools work only while a message is being answered.");
         };
-        let name = params["name"].as_str().unwrap_or_default();
+        // The chat's own file and command tools are for the other models.
+        if !offered {
+            return refused("Unknown tool.");
+        }
         let arguments = match &params["arguments"] {
             Value::Null => json!({}),
             other => other.clone(),
@@ -271,7 +284,6 @@ async fn serve(state: Rc<State>, stream: UnixStream) {
             }
         }
     };
-    let changes = sender.clone();
     let reader = async {
         let mut calls = tokio::task::JoinSet::new();
         while let Some(message) = read(&mut input, &mut line).await {
@@ -283,7 +295,7 @@ async fn serve(state: Rc<State>, stream: UnixStream) {
                     let version = message["params"]["protocolVersion"]
                         .as_str()
                         .unwrap_or(PROTOCOL);
-                    json!({"protocolVersion": version, "capabilities": {"tools": {"listChanged": true}},
+                    json!({"protocolVersion": version, "capabilities": {"tools": {}},
                         "serverInfo": {"name": NAME, "title": "enzimOS desktop", "version": env!("CARGO_PKG_VERSION")}})
                 }
                 Some("ping") => json!({}),
@@ -314,17 +326,9 @@ async fn serve(state: Rc<State>, stream: UnixStream) {
             let _ = sender.send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
         }
     };
-    let notices = async {
-        loop {
-            state.changed.notified().await;
-            let _ = changes
-                .send(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
-        }
-    };
     tokio::select! {
         () = writer => {}
         () = reader => {}
-        () = notices => {}
     }
 }
 
