@@ -5,7 +5,7 @@
 use super::{
     Account, AgentId, FLUSH, Grant, PRIVATE, Permission, Start, Turn, Verdict, bridge, error,
     failure, inside, limit, named_paths, patience, permission,
-    process::{Dialect, Launch, Messages, Peer},
+    process::{Dialect, Launch, Messages, Opener, Peer},
 };
 use crate::{
     Result, ToolError,
@@ -219,35 +219,17 @@ fn sign_in_page(link: &str) -> Option<String> {
 /// Signs in through the program's own browser flow. A stand-in browser records
 /// the page the program opens; the program receives and keeps the result.
 pub(super) async fn sign_in(program: &Path, folder: &Path, link: impl Fn(&str)) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let unfinished = || {
         failure(
             AGENT,
             "Claude Code could not finish sign-in. Start sign-in again.",
         )
     };
-    let folder = Scratch(folder.join(format!("claude-sign-in-{}", runtime::token())));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&folder.0)
-        .map_err(|_| unfinished())?;
-    let (browser, page) = (folder.0.join("browser"), folder.0.join("page"));
-    {
-        use std::io::Write;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o700)
-            .open(&browser)
-            .and_then(|mut file| {
-                file.write_all(b"#!/bin/sh\numask 077\nprintf '%s\\n' \"$1\" > \"${0%/*}/part\" && mv \"${0%/*}/part\" \"${0%/*}/page\"\n")
-            })
-            .map_err(|_| unfinished())?;
-    }
+    let browser = Opener::new(folder, "browser").ok_or_else(unfinished)?;
     let mut launch = launch(program, &["auth", "login", "--claudeai"].map(str::to_owned));
     launch
         .environment
-        .push(("BROWSER", browser.to_string_lossy().into_owned()));
+        .push(("BROWSER", browser.program().to_string_lossy().into_owned()));
     let run = launch.output(Duration::from_secs(300));
     tokio::pin!(run);
     let mut shown = false;
@@ -255,7 +237,7 @@ pub(super) async fn sign_in(program: &Path, folder: &Path, link: impl Fn(&str)) 
         tokio::select! {
             finished = &mut run => break finished,
             () = tokio::time::sleep(Duration::from_millis(200)), if !shown => {
-                if let Ok(text) = std::fs::read_to_string(&page) {
+                if let Some(text) = browser.page() {
                     link(&sign_in_page(&text).ok_or_else(unfinished)?);
                     shown = true;
                 }
@@ -269,17 +251,6 @@ pub(super) async fn sign_in(program: &Path, folder: &Path, link: impl Fn(&str)) 
         Ok(())
     } else {
         Err(unfinished())
-    }
-}
-
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        for name in ["browser", "part", "page"] {
-            let _ = std::fs::remove_file(self.0.join(name));
-        }
-        let _ = std::fs::remove_dir(&self.0);
     }
 }
 

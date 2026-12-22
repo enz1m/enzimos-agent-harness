@@ -508,6 +508,11 @@ impl Peer {
                 .is_some_and(|queue| !queue.is_closed() && queue.len() < MAX_WAITING)
     }
 
+    /// Whether the program still owes an answer.
+    pub(super) fn asking(&self) -> bool {
+        !self.ended.get() && !self.waiting.borrow().is_empty()
+    }
+
     pub(super) fn reply(&self, request: &Value, result: &Value) -> Result<()> {
         self.send(&match self.dialect {
             Dialect::Rpc => json!({"jsonrpc": "2.0", "id": request["id"], "result": result}),
@@ -545,6 +550,58 @@ impl Messages<'_> {
 impl Drop for Messages<'_> {
     fn drop(&mut self) {
         *self.peer.incoming.borrow_mut() = self.receiver.take();
+    }
+}
+
+/// A stand-in for the browser that records the page a program opens.
+pub(super) struct Opener {
+    folder: PathBuf,
+    name: &'static str,
+}
+
+impl Opener {
+    pub(super) fn new(parent: &Path, name: &'static str) -> Option<Self> {
+        use std::{
+            io::Write,
+            os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+        };
+        let folder = parent.join(format!("sign-in-{}", runtime::token()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&folder)
+            .ok()?;
+        let opener = Self { folder, name };
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(opener.program())
+            .and_then(|mut file| {
+                file.write_all(b"#!/bin/sh\numask 077\nprintf '%s\\n' \"$1\" > \"${0%/*}/part\" && mv \"${0%/*}/part\" \"${0%/*}/page\"\n")
+            })
+            .ok()?;
+        Some(opener)
+    }
+
+    pub(super) fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    pub(super) fn program(&self) -> PathBuf {
+        self.folder.join(self.name)
+    }
+
+    pub(super) fn page(&self) -> Option<String> {
+        std::fs::read_to_string(self.folder.join("page")).ok()
+    }
+}
+
+impl Drop for Opener {
+    fn drop(&mut self) {
+        for name in [self.name, "part", "page"] {
+            let _ = std::fs::remove_file(self.folder.join(name));
+        }
+        let _ = std::fs::remove_dir(&self.folder);
     }
 }
 

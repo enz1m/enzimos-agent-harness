@@ -5,6 +5,7 @@
 //! its own tools. The harness starts it, streams what it reports into the chat,
 //! puts its permission requests to the user and stops it. It never reads the
 //! program's credentials.
+mod antigravity;
 mod bridge;
 mod claude;
 mod codex;
@@ -33,16 +34,18 @@ use std::{
 pub(crate) enum AgentId {
     Codex,
     Claude,
+    Antigravity,
 }
 
 impl AgentId {
-    pub(crate) const ALL: [Self; 2] = [Self::Codex, Self::Claude];
+    pub(crate) const ALL: [Self; 3] = [Self::Codex, Self::Claude, Self::Antigravity];
 
     /// The provider name in the configuration and in saved chats.
     pub(crate) fn id(self) -> &'static str {
         match self {
             Self::Codex => "agent-codex",
             Self::Claude => "agent-claude",
+            Self::Antigravity => "agent-antigravity",
         }
     }
 
@@ -54,6 +57,7 @@ impl AgentId {
         match self {
             Self::Codex => "Codex",
             Self::Claude => "Claude Code",
+            Self::Antigravity => "Antigravity",
         }
     }
 
@@ -62,6 +66,7 @@ impl AgentId {
         match self {
             Self::Codex => [0, 156, 0],
             Self::Claude => [2, 1, 280],
+            Self::Antigravity => [1, 5, 22],
         }
     }
 
@@ -69,6 +74,7 @@ impl AgentId {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
+            Self::Antigravity => "agy",
         }
     }
 
@@ -79,6 +85,7 @@ impl AgentId {
                 "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh"
             }
             Self::Claude => "curl -fsSL https://claude.ai/install.sh | bash",
+            Self::Antigravity => "curl -fsSL https://antigravity.google/cli/install.sh | bash",
         }
     }
 }
@@ -178,13 +185,17 @@ enum Start {
 enum Program {
     Codex(codex::Codex),
     Claude(claude::Claude),
+    Antigravity(antigravity::Antigravity),
 }
 
 impl Program {
-    async fn start(agent: AgentId, path: &Path, turn: &Turn<'_>) -> Result<Self> {
+    async fn start(agent: AgentId, path: &Path, state: &Path, turn: &Turn<'_>) -> Result<Self> {
         Ok(match agent {
             AgentId::Codex => Self::Codex(codex::Codex::start(path, turn).await?),
             AgentId::Claude => Self::Claude(claude::Claude::start(path, turn)?),
+            AgentId::Antigravity => {
+                Self::Antigravity(antigravity::Antigravity::start(path, state, turn).await?)
+            }
         })
     }
 
@@ -194,6 +205,7 @@ impl Program {
             && match self {
                 Self::Codex(codex) => codex.fits(turn),
                 Self::Claude(claude) => claude.fits(turn),
+                Self::Antigravity(antigravity) => antigravity.fits(turn),
             }
     }
 
@@ -201,6 +213,7 @@ impl Program {
         match self {
             Self::Codex(codex) => codex.turn(turn).await,
             Self::Claude(claude) => claude.turn(turn).await,
+            Self::Antigravity(antigravity) => antigravity.turn(turn).await,
         }
     }
 
@@ -208,6 +221,7 @@ impl Program {
         match self {
             Self::Codex(codex) => &codex.peer,
             Self::Claude(claude) => &claude.peer,
+            Self::Antigravity(antigravity) => &antigravity.peer,
         }
     }
 
@@ -216,6 +230,7 @@ impl Program {
         match self {
             Self::Codex(codex) => codex.interrupt().await,
             Self::Claude(claude) => claude.interrupt().await,
+            Self::Antigravity(antigravity) => antigravity.interrupt().await,
         }
     }
 }
@@ -508,7 +523,7 @@ pub(crate) async fn run(session: &Shared, agents: &Agents, request: Request<'_>)
             }
             if held.is_none() {
                 let current = agents.current(agent);
-                let started = Program::start(agent, &program, &turn).await?;
+                let started = Program::start(agent, &program, &agents.state, &turn).await?;
                 let bridge = bridge::Bridge::open(session, agents.runtime(), started.peer().tree());
                 *held = Some(Running {
                     program: started,
@@ -912,6 +927,7 @@ impl Private {
         let own: &[&str] = match agent {
             AgentId::Codex => &[".codex"],
             AgentId::Claude => &[".claude", ".claude.json"],
+            AgentId::Antigravity => &[],
         };
         let home = crate::service::home();
         let mut paths = Vec::new();
@@ -1083,6 +1099,8 @@ async fn permission(session: &Shared, permission: Permission) -> Verdict {
 pub(crate) struct Agents {
     /// Program paths from the configuration.
     programs: HashMap<AgentId, PathBuf>,
+    /// Where a program that keeps its sign-in apart from the terminal has its files.
+    state: PathBuf,
     /// Paths the harness keeps its own tools away from.
     protected: Vec<PathBuf>,
     runtime: RefCell<PathBuf>,
@@ -1126,6 +1144,7 @@ impl Agents {
                 })
                 .collect(),
             runtime: RefCell::new(state.to_path_buf()),
+            state: state.to_path_buf(),
             protected: protected.to_vec(),
             busy: RefCell::default(),
             models: RefCell::default(),
@@ -1238,6 +1257,7 @@ impl Agents {
         let account = match agent {
             AgentId::Codex => codex::account(&program).await,
             AgentId::Claude => claude::account(&program).await,
+            AgentId::Antigravity => antigravity::account(&program, &self.state).await,
         };
         match account {
             Ok(account) => {
@@ -1261,6 +1281,7 @@ impl Agents {
         let models = match agent {
             AgentId::Codex => codex::models(&program).await?,
             AgentId::Claude => claude::models(&program).await?,
+            AgentId::Antigravity => antigravity::models(&program, &self.state).await?,
         };
         let models = json!({"models": models});
         self.models
@@ -1313,6 +1334,9 @@ impl Agents {
                 match agent {
                     AgentId::Codex => codex::sign_in(&program, link).await?,
                     AgentId::Claude => claude::sign_in(&program, &self.runtime(), link).await?,
+                    AgentId::Antigravity => {
+                        antigravity::sign_in(&program, &self.state, &self.runtime(), link).await?;
+                    }
                 }
                 self.models.borrow_mut().remove(&agent);
                 Ok(json!({"signed_in": true}))
@@ -1323,6 +1347,7 @@ impl Agents {
                 match agent {
                     AgentId::Codex => codex::sign_out(&program).await?,
                     AgentId::Claude => claude::sign_out(&program).await?,
+                    AgentId::Antigravity => antigravity::sign_out(&program, &self.state).await?,
                 }
                 self.models.borrow_mut().remove(&agent);
                 Ok(json!({"signed_in": false}))

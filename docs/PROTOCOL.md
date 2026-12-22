@@ -212,8 +212,8 @@ no successful tool action is automatically replayed during resume.
 
 ## Agent accounts
 
-A provider named `agent-codex` or `agent-claude` answers a chat with the user's
-own Codex or Claude Code program and account. The program signs in, keeps its credentials, talks to its own
+A provider named `agent-codex`, `agent-claude` or `agent-antigravity` answers a
+chat with the user's own Codex, Claude Code or Antigravity program and account. The program signs in, keeps its credentials, talks to its own
 service and runs its own tools. The harness starts it in a user scope, streams
 what it reports, asks the user for its permissions and ends every process it
 started. The provider must be listed in `providers`. `agent_programs` can map a
@@ -221,7 +221,8 @@ provider to an absolute program path.
 
 - `agents.status`: optional `agent`. Returns one row per program with `agent`,
   `name`, `installed`, `version`, `busy`, `signed_in`, `email`, `plan`, `limits`
-  (`minutes`, `used` percent, `resets` in Unix seconds), `outdated` and `error`.
+  (`minutes`, `used` percent, `resets` in Unix seconds, and `models` where a
+  limit covers only those), `outdated` and `error`.
 - `agents.models`: `agent`. Returns `models` with `id`, `name`, `default`,
   `supported_reasoning_levels`, `default_reasoning_level` and `images`.
 - `agents.install`: `agent`. Runs the vendor's installer for this user, unless
@@ -241,7 +242,9 @@ workspace asks every time, and so does anything that reaches sign-ins, keys or
 password stores, in every mode. Without a workspace the program works in
 `Assistant` in the user's documents folder, which the harness creates and never
 cleans up. Signing in or out ends the program's idle processes,
-and signing out its running turns too. Desktop tools reach the program
+and signing out its running turns too. Antigravity keeps this sign-in in the
+harness's state folder, apart from the terminal's; its sign-in page is the
+program's own on this computer. Desktop tools reach the program
 through a private MCP bridge and ask as they do for other providers.
 
 Failures use the codes `agent-<kind>:<agent>`, where the kind is

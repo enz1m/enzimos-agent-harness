@@ -345,6 +345,7 @@ fn credential_paths(home: &Path, var: impl Fn(&str) -> Option<std::ffi::OsString
         ".codex",
         ".claude",
         ".claude.json",
+        ".gemini",
         ".var/app",
         ".profile",
         ".bashrc",

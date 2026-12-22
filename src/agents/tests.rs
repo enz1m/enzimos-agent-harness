@@ -9,6 +9,7 @@ use tokio::{
 
 const CODEX: &str = include_str!("fake_codex.py");
 const CLAUDE: &str = include_str!("fake_claude.py");
+const ANTIGRAVITY: &str = include_str!("fake_agy.py");
 
 struct Fixture {
     socket: PathBuf,
@@ -885,6 +886,353 @@ mod claude {
             let reply = joined(&events, "message.delta");
             assert!(reply.contains("stranger: refused"), "{reply}");
             assert!(reply.contains("unknown: error"), "{reply}");
+        });
+    }
+}
+
+mod antigravity {
+    use super::*;
+    const AGENT: &str = "agent-antigravity";
+
+    fn decisions(fixture: &Fixture) -> Vec<Value> {
+        fixture
+            .requests("answer")
+            .iter()
+            .map(|outcome| outcome["optionId"].clone())
+            .collect()
+    }
+
+    #[test]
+    fn an_action_waits_for_the_users_answer() {
+        run(async {
+            let fixture = Fixture::new(AGENT, ANTIGRAVITY);
+            let id = fixture.open(AGENT).await;
+            let start = |prompt: String| {
+                fixture.call(json!({"method": "turn.start", "session_id": id, "prompt": prompt}))
+            };
+            let mut turn = start("run touch made".into()).await;
+            let asked = turn.until("approval.requested").await;
+            assert_eq!(asked["tool"], "bash");
+            assert_eq!(asked["arguments"]["command"], "touch made");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                decisions(&fixture).is_empty(),
+                "nothing is sent before the answer"
+            );
+            fixture.answer(&id, &asked, false, false).await;
+            let (events, ended) = turn.end().await;
+            assert_eq!(ended["ok"], true);
+            assert_eq!(decisions(&fixture), ["no"]);
+            let refused = events
+                .iter()
+                .find(|e| e["type"] == "tool.completed")
+                .expect("call");
+            assert_eq!(refused["status"], "failed");
+
+            // "For this session" covers the same command, and the agent only hears "once".
+            let mut turn = start("run touch made".into()).await;
+            let asked = turn.until("approval.requested").await;
+            fixture.answer(&id, &asked, true, true).await;
+            turn.end().await;
+            std::fs::write(fixture.workspace.path().join("notes"), "x").expect("file");
+            for prompt in ["run touch made", "read notes", "own"] {
+                let (events, _) = fixture.say(&id, prompt).await;
+                assert!(events.iter().all(|e| e["type"] != "approval.requested"));
+            }
+            assert_eq!(decisions(&fixture), ["no", "once", "once", "once", "once"]);
+            for (prompt, once) in [
+                ("run rm -rf ~", true),
+                ("run cat made", false),
+                ("disguised", false),
+                ("write made", false),
+                ("write /etc/made", true),
+            ] {
+                let mut turn = start(prompt.into()).await;
+                let asked = turn.until("approval.requested").await;
+                assert_eq!(asked["once_only"], once, "{prompt}");
+                fixture.answer(&id, &asked, false, false).await;
+                turn.end().await;
+            }
+            // Reading asks unless every path is known and stays in the folder.
+            let link = fixture.workspace.path().join("link");
+            std::os::unix::fs::symlink("/etc", &link).expect("link");
+            for prompt in [
+                "read /etc/hostname",
+                "read ../x",
+                "read link/hostname",
+                "read",
+                "search /etc",
+            ] {
+                let mut turn = start(prompt.into()).await;
+                let asked = turn.until("approval.requested").await;
+                fixture.answer(&id, &asked, false, false).await;
+                turn.end().await;
+            }
+            // Sign-ins and keys ask in every mode.
+            let mode = |mode: &str| {
+                fixture.ask(json!({"method": "session.set_approval_mode", "session_id": id, "approval_mode": mode, "confirm_full_send": true}))
+            };
+            mode("full_send").await;
+            let full = |prompt: &str| {
+                fixture.call(json!({"method": "turn.start", "session_id": id, "prompt": prompt, "approval_mode": "full_send"}))
+            };
+            let (events, ended) = full("read /etc/hostname").await.end().await;
+            assert_eq!(ended["ok"], true);
+            assert!(events.iter().all(|e| e["type"] != "approval.requested"));
+            for prompt in [
+                "read ~/.ssh/x",
+                "search ~",
+                "run cat ~/.codex/auth.json",
+                "list keys",
+            ] {
+                let mut turn = full(prompt).await;
+                let asked = turn.until("approval.requested").await;
+                assert_eq!(asked["once_only"], true, "{prompt}");
+                fixture.answer(&id, &asked, false, false).await;
+                turn.end().await;
+            }
+            mode("ask").await;
+            // A question of the agent's own is never answered as a permission.
+            fixture.say(&id, "question").await;
+            assert_eq!(decisions(&fixture).last(), Some(&Value::Null));
+
+            // Editing the folder without asking stays in the folder.
+            fixture
+                .ask(json!({"method": "session.set_approval_mode", "session_id": id, "approval_mode": "workspace_edits"}))
+                .await;
+            let (events, _) = fixture.say(&id, "write made").await;
+            assert!(events.iter().all(|e| e["type"] != "approval.requested"));
+            for prompt in ["write ../made", "run cat made"] {
+                let mut turn = start(prompt.into()).await;
+                let asked = turn.until("approval.requested").await;
+                fixture.answer(&id, &asked, false, false).await;
+                turn.end().await;
+            }
+        });
+    }
+
+    #[test]
+    fn text_streams_and_the_chat_continues_after_a_restart() {
+        run(async {
+            let fixture = Fixture::new(AGENT, ANTIGRAVITY);
+            let id = fixture.open(AGENT).await;
+            let (events, ended) = fixture.say(&id, "hello").await;
+            assert_eq!(ended["ok"], true, "{ended}");
+            assert_eq!(joined(&events, "reasoning.delta"), "Thinking it over");
+            assert_eq!(joined(&events, "message.delta"), "You said hello");
+            assert_eq!(events.last().expect("events")["usage"]["output_tokens"], 7);
+            fixture.say(&id, "again").await;
+            assert_eq!(fixture.requests("session/new").len(), 1);
+            assert_eq!(
+                fixture.requests("session/set_config_option"),
+                [
+                    json!({"sessionId": fixture.requests("session/prompt")[0]["sessionId"],
+                    "configId": "model", "value": "m-1"})
+                ]
+            );
+
+            // The agent comments on a command that ran on after its reply.
+            let (events, _) = fixture.say(&id, "build").await;
+            assert_eq!(
+                joined(&events, "message.delta"),
+                "Building.The build is done."
+            );
+
+            fixture.serve();
+            fixture
+                .ask(json!({"method": "session.resume", "session_id": id}))
+                .await;
+            let (events, _) = fixture.say(&id, "third").await;
+            assert_eq!(joined(&events, "message.delta"), "You said third");
+            assert_eq!(fixture.requests("session/resume").len(), 1);
+
+            // Antigravity cannot go back, so an edited message starts from the chat's own text.
+            let revision = events.last().expect("events")["sequence"].clone();
+            let (events, ended) = fixture
+                .call(json!({"method": "turn.revise", "session_id": id, "expected_revision": revision, "prompt": "changed"}))
+                .await
+                .end()
+                .await;
+            assert_eq!(ended["ok"], true, "{ended}");
+            assert_eq!(joined(&events, "message.delta"), "You said changed");
+            let sent = fixture.requests("session/prompt").pop().expect("prompt");
+            let sent = sent["prompt"][0]["text"].as_str().expect("text");
+            assert!(sent.contains("You said again") && !sent.contains("You said third"));
+
+            std::fs::remove_file(fixture.programs.path().join("conversations")).expect("forget");
+            fixture.serve();
+            fixture
+                .ask(json!({"method": "session.resume", "session_id": id}))
+                .await;
+            let (events, ended) = fixture.say(&id, "later").await;
+            assert_eq!(ended["ok"], true, "{ended}");
+            assert_eq!(joined(&events, "message.delta"), "You said later");
+        });
+    }
+
+    #[test]
+    fn stop_and_closing_the_chat_end_its_processes() {
+        run(async {
+            let fixture = Fixture::new(AGENT, ANTIGRAVITY);
+            let id = fixture.open(AGENT).await;
+            for (prompt, event) in [("wait", "message.delta"), ("run x", "approval.requested")] {
+                let mut turn = fixture
+                    .call(json!({"method": "turn.start", "session_id": id, "prompt": prompt}))
+                    .await;
+                turn.until(event).await;
+                let (program, child) = (fixture.pid("pid"), fixture.pid("child"));
+                fixture
+                    .ask(json!({"method": "turn.cancel", "session_id": id}))
+                    .await;
+                let (_, ended) = turn.end().await;
+                assert_eq!(ended["status"], "cancelled");
+                let since = std::time::Instant::now();
+                let (events, ended) = fixture.say(&id, "hello").await;
+                assert_eq!(ended["ok"], true, "{ended}");
+                assert_eq!(joined(&events, "message.delta"), "You said hello");
+                assert!(since.elapsed() < Duration::from_secs(5));
+                ends(program).await;
+                ends(child).await;
+            }
+            // The second program can end before it has read its cancel.
+            assert!(!fixture.requests("session/cancel").is_empty());
+            assert_eq!(fixture.requests("session/resume").len(), 2);
+            let program = fixture.pid("pid");
+            assert!(alive(program));
+            fixture
+                .ask(json!({"method": "session.close", "session_id": id}))
+                .await;
+            ends(program).await;
+        });
+    }
+
+    #[test]
+    fn a_message_sent_while_antigravity_works_reaches_the_running_turn() {
+        run(async {
+            let fixture = Fixture::new(AGENT, ANTIGRAVITY);
+            let id = fixture.open(AGENT).await;
+            let mut turn = fixture
+                .call(json!({"method": "turn.start", "session_id": id, "prompt": "steerable"}))
+                .await;
+            turn.until("message.delta").await;
+            fixture
+                .ask(json!({"method": "turn.steer", "session_id": id, "text": "use blue"}))
+                .await;
+            let (events, ended) = turn.end().await;
+            assert_eq!(ended["ok"], true);
+            assert!(joined(&events, "message.delta").contains("Steered: use blue"));
+        });
+    }
+
+    #[test]
+    fn failures_say_what_the_user_can_do() {
+        run(async {
+            let fixture = Fixture::new(AGENT, ANTIGRAVITY);
+            let id = fixture.open(AGENT).await;
+            for (prompt, code) in [
+                ("limit", "agent-limit:agent-antigravity:1900000000"),
+                (
+                    "broken",
+                    "agent-error:agent-antigravity:The request was refused.",
+                ),
+                ("crash", "agent-stopped:agent-antigravity"),
+            ] {
+                let (events, ended) = fixture.say(&id, prompt).await;
+                assert_eq!(ended["error"], code);
+                assert_eq!(joined(&events, "message.delta"), "");
+            }
+            // A refusal with words of its own is not a used-up limit.
+            let (events, ended) = fixture.say(&id, "refuse").await;
+            assert_eq!(joined(&events, "message.delta"), "I can't help with that.");
+            assert_eq!(
+                ended["error"],
+                "agent-error:agent-antigravity:Antigravity declined to answer this message."
+            );
+            let (events, _) = fixture.say(&id, "not an error").await;
+            assert_eq!(
+                joined(&events, "message.delta"),
+                "Error 404 means the page is missing."
+            );
+            fixture
+                .ask(json!({"method": "agents.sign_out", "agent": AGENT}))
+                .await;
+            let (_, ended) = fixture.say(&id, "hello").await;
+            assert_eq!(ended["error"], "agent-signed-out:agent-antigravity");
+        });
+    }
+
+    #[test]
+    fn the_account_signs_in_through_antigravity() {
+        run(async {
+            let fixture = Fixture::new(AGENT, ANTIGRAVITY);
+            let flag = fixture.programs.path().join("signed-out");
+            std::fs::write(&flag, "").expect("sign out");
+            let account = async || {
+                fixture
+                    .ask(json!({"method": "agents.status", "agent": AGENT}))
+                    .await["result"][0]
+                    .take()
+            };
+            assert_eq!(account().await["signed_in"], false);
+            let (events, ended) = fixture
+                .call(json!({"method": "agents.sign_in", "agent": AGENT}))
+                .await
+                .end()
+                .await;
+            assert_eq!(ended["ok"], true, "{ended}");
+            assert_eq!(
+                events[0]["url"],
+                "http://127.0.0.1:4545/onboarding?login=true&acpOnboarding=1"
+            );
+            let account = account().await;
+            assert_eq!(account["signed_in"], true);
+            assert_eq!(
+                account["limits"],
+                json!([
+                    {"minutes": 300, "used": 75.0, "resets": 1_900_000_000, "models": null},
+                    {"minutes": 10080, "used": 0.0, "resets": null, "models": null},
+                    {"minutes": 10080, "used": 50.0, "resets": null, "models": "Claude and GPT"}
+                ])
+            );
+            let models = fixture
+                .ask(json!({"method": "agents.models", "agent": AGENT}))
+                .await;
+            let rows: Vec<_> = models["result"]["models"]
+                .as_array()
+                .expect("models")
+                .iter()
+                .map(|row| {
+                    json!([
+                        row["id"],
+                        row["default"],
+                        row["supported_reasoning_levels"],
+                        row["default_reasoning_level"]
+                    ])
+                })
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    json!(["g-1", true, ["low", "medium", "high"], "medium"]),
+                    json!(["plain", false, [], null]),
+                    json!(["m-1", false, ["low", "high"], "low"])
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn desktop_tools_reach_the_program() {
+        run(async {
+            let fixture = Fixture::new(AGENT, ANTIGRAVITY);
+            let id = fixture.open(AGENT).await;
+            fixture.say(&id, "hello").await;
+            let opened = &fixture.requests("session/new")[0];
+            assert_eq!(opened["mcpServers"][0]["name"], "enzimos");
+            assert_eq!(
+                opened["_meta"]["antigravity"]["eagerMcpServers"],
+                json!(["enzimos"])
+            );
         });
     }
 }
