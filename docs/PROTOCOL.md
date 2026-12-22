@@ -186,7 +186,8 @@ available. Show that target in full. Use `approval.resolve` with session_id, req
 boolean allow. With `remember: true` and `allow: true`, subsequent calls of that
 tool may use any accepted arguments during the live session. A successful
 screenshot also covers subsequent screenshots in that session. Changing modes
-clears live grants. An event with `once_only: true` accepts only an exact
+clears live grants. With `this_request: true` in the event, `remember` covers
+only the same request again. An event with `once_only: true` accepts only an exact
 one-time decision. Once untrusted tool output or an attachment enters the
 conversation, web requests to new URLs or with queries, desktop actions and
 writes ask again even in Allow all. The same check applies to each redirect.
@@ -208,6 +209,46 @@ Desktop action tools do not enable pointer or keyboard control.
 
 Sessions are saved after turns. An abrupt crash can lose in-flight conversation;
 no successful tool action is automatically replayed during resume.
+
+## Agent accounts
+
+A provider named `agent-codex` answers a chat with the user's own Codex program
+and account. The program signs in, keeps its credentials, talks to its own
+service and runs its own tools. The harness starts it in a user scope, streams
+what it reports, asks the user for its permissions and ends every process it
+started. The provider must be listed in `providers`. `agent_programs` can map a
+provider to an absolute program path.
+
+- `agents.status`: optional `agent`. Returns one row per program with `agent`,
+  `name`, `installed`, `version`, `busy`, `signed_in`, `email`, `plan`, `limits`
+  (`minutes`, `used` percent, `resets` in Unix seconds), `outdated` and `error`.
+- `agents.models`: `agent`. Returns `models` with `id`, `name`, `default`,
+  `supported_reasoning_levels`, `default_reasoning_level` and `images`.
+- `agents.install`: `agent`. Runs the vendor's installer for this user, unless
+  a recent enough program is already there.
+- `agents.sign_in`: `agent`. Streams `{event: {type: "sign_in.page", url}}` and
+  replies once the program reports the result. Closing the connection cancels it.
+- `agents.sign_out`: `agent`.
+
+Sessions use the same methods and events as other providers. `ask` lets the
+program read and asks before it changes files, runs commands or uses the
+network. `workspace_edits` allows file changes in the workspace. `full_send`
+turns the program's sandbox off, and flagged commands still ask once. Approvals
+have no time limit. "For this session" covers the same request again: the same
+command, files or network host. A flagged command or an edit outside the
+workspace asks every time, and so does anything that reaches sign-ins, keys or
+password stores, in every mode. Without a workspace the program works in
+`Assistant` in the user's documents folder, which the harness creates and never
+cleans up. Signing in or out ends the program's idle processes,
+and signing out its running turns too. Desktop tools reach the program
+through a private MCP bridge and ask as they do for other providers.
+
+Failures use the codes `agent-<kind>:<agent>`, where the kind is
+`not-installed`, `outdated`, `signed-out`, `busy`, `stopped`, `no-answer`,
+`does-not-start`, `install-failed` or `sign-in-timeout`. `agent-stopped` can add
+the last line the program wrote, with secrets left out. `agent-limit:<agent>:<time>` carries the
+reset time in Unix seconds when it is known. `agent-error:<agent>:<message>`
+carries the program's own message.
 
 ## Skills
 

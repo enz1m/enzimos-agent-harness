@@ -1,0 +1,595 @@
+// SPDX-License-Identifier: MIT
+//! A vendor's own program, run in its own user scope and spoken to in JSON lines.
+use super::AgentId;
+use crate::{Result, ToolError, fail, runtime};
+use serde_json::{Value, json};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    path::{Path, PathBuf},
+    process::Stdio,
+    rc::Rc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    sync::{mpsc, oneshot},
+};
+
+/// One message from the program. Whole command outputs and patches arrive in one line.
+const MAX_LINE: u64 = 16 * 1024 * 1024;
+/// How much of a program's last error output is kept.
+const TAIL: usize = 4096;
+/// Messages held for an idle chat before the program is stopped.
+const MAX_WAITING: usize = 20_000;
+const SERVICE: &str = "enzimos-agent-harness.service";
+
+/// Where the vendors' installers put their programs.
+pub(super) fn user_bin() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| Path::new(&home).join(".local/bin"))
+}
+
+/// The program on the user's `PATH`, else in the installers' folder.
+pub(super) fn find(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .chain(user_bin())
+        .map(|dir| dir.join(name))
+        .find(|path| {
+            path.is_absolute()
+                && std::fs::metadata(path)
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
+/// The control group of a process in the user's own hierarchy.
+pub(super) fn cgroup(pid: i32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .map(|path| path.trim_end_matches(" (deleted)").to_owned())
+}
+
+/// The process tree of one vendor program. Dropping it ends every process in it.
+pub(super) struct Tree {
+    group: Cell<Option<i32>>,
+    unit: Option<String>,
+    scope: RefCell<Option<String>>,
+}
+
+impl Tree {
+    /// The program's scope once systemd has moved it there.
+    pub(super) fn scope(&self) -> Option<String> {
+        let unit = self.unit.as_deref()?;
+        if self.scope.borrow().is_none()
+            && let Some(path) = self.group.get().and_then(cgroup)
+            && path.ends_with(&format!("/{unit}"))
+        {
+            self.scope.replace(Some(path));
+        }
+        self.scope.borrow().clone()
+    }
+
+    #[allow(unsafe_code, reason = "Linux syscall ABI (kill).")]
+    pub(super) fn kill(&self) {
+        // Commands the agent left behind can have their own process groups.
+        if let Some(scope) = self.scope() {
+            let _ = std::fs::write(format!("/sys/fs/cgroup{scope}/cgroup.kill"), "1");
+        }
+        if let Some(group) = self.group.take() {
+            // SAFETY: kill takes plain integers; the group is the one setsid created.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// A vendor program to start.
+pub(super) struct Launch {
+    pub(super) program: PathBuf,
+    pub(super) arguments: Vec<String>,
+    pub(super) environment: Vec<(&'static str, String)>,
+    pub(super) removed: Vec<String>,
+    pub(super) folder: PathBuf,
+}
+
+impl Launch {
+    pub(super) fn new(program: impl Into<PathBuf>, arguments: &[&str]) -> Self {
+        Self {
+            program: program.into(),
+            arguments: arguments.iter().map(|&a| a.to_owned()).collect(),
+            environment: Vec::new(),
+            removed: Vec::new(),
+            folder: std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from),
+        }
+    }
+
+    /// Starts the program outside the harness's own resource limits. It ends with
+    /// the harness and gains no privileges.
+    #[allow(unsafe_code, reason = "Fork-child setup must run before exec.")]
+    pub(super) fn spawn(
+        &self,
+        stdin: Stdio,
+        stdout: Stdio,
+        stderr: Stdio,
+    ) -> std::io::Result<(tokio::process::Child, Tree)> {
+        let scoped = Path::new("/usr/bin/systemd-run").exists()
+            && std::env::var_os("XDG_RUNTIME_DIR")
+                .is_some_and(|dir| Path::new(&dir).join("bus").exists());
+        let unit = scoped.then(|| format!("enzimos-agent-{}.scope", runtime::token()));
+        let mut command = if let Some(unit) = &unit {
+            let mut scope = tokio::process::Command::new("/usr/bin/systemd-run");
+            scope.args([
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--description=Assistant agent",
+                "--expand-environment=no",
+                "--property=TimeoutStopSec=5",
+            ]);
+            scope.arg(format!("--unit={unit}"));
+            let own = i32::try_from(std::process::id()).ok().and_then(cgroup);
+            if own.is_some_and(|path| path.ends_with(SERVICE)) {
+                scope.arg(format!("--property=BindsTo={SERVICE}"));
+                scope.arg(format!("--property=After={SERVICE}"));
+            }
+            scope.arg("--").arg(&self.program);
+            scope
+        } else {
+            tokio::process::Command::new(&self.program)
+        };
+        command
+            .args(&self.arguments)
+            .current_dir(&self.folder)
+            .stdin(stdin)
+            .stdout(stdout)
+            .stderr(stderr)
+            .kill_on_drop(true);
+        for name in &self.removed {
+            command.env_remove(name);
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if let Ok(path) = std::env::join_paths(std::env::split_paths(&path).chain(user_bin())) {
+            command.env("PATH", path);
+        }
+        command.envs(self.environment.iter().map(|(k, v)| (k, v)));
+        // SAFETY: the closure runs in the forked child before exec and only makes
+        // async-signal-safe system calls.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                libc::umask(0o022);
+                libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+                libc::setrlimit(
+                    libc::RLIMIT_CORE,
+                    &libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    },
+                );
+                Ok(())
+            });
+        }
+        let child = command.spawn()?;
+        let tree = Tree {
+            group: Cell::new(child.id().and_then(|pid| i32::try_from(pid).ok())),
+            unit,
+            scope: RefCell::default(),
+        };
+        Ok((child, tree))
+    }
+
+    /// Runs the program to its end and returns its exit code and output.
+    pub(super) async fn output(&self, limit: Duration) -> Result<(Option<i32>, String)> {
+        let unavailable = || ToolError("agent program unavailable".into());
+        let (mut child, tree) = self
+            .spawn(Stdio::null(), Stdio::piped(), Stdio::null())
+            .map_err(|_| unavailable())?;
+        let mut stdout = child.stdout.take().ok_or_else(unavailable)?;
+        let work = async {
+            let mut text = Vec::new();
+            let mut chunk = vec![0; 16 * 1024];
+            while let Ok(n) = stdout.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                // Keep reading so the program never blocks on a full pipe.
+                let room = (1024 * 1024_usize).saturating_sub(text.len());
+                text.extend_from_slice(&chunk[..n.min(room)]);
+            }
+            (child.wait().await.ok(), text)
+        };
+        let (status, text) = tokio::time::timeout(limit, work)
+            .await
+            .map_err(|_| ToolError("agent program timed out".into()))?;
+        drop(tree);
+        Ok((
+            status.and_then(|status| status.code()),
+            String::from_utf8_lossy(&text).into_owned(),
+        ))
+    }
+}
+
+/// How a program frames its answers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Dialect {
+    /// JSON-RPC, with or without its version member.
+    Rpc,
+    /// Claude Code's `control_request` and `control_response` messages.
+    Control,
+}
+
+/// Reads past the rest of a line; false when the program has ended.
+async fn skip_line(stdout: &mut (impl AsyncBufReadExt + Unpin)) -> bool {
+    loop {
+        let (used, over) = match stdout.fill_buf().await {
+            Ok([]) | Err(_) => return false,
+            Ok(bytes) => match bytes.iter().position(|&b| b == b'\n') {
+                Some(at) => (at + 1, true),
+                None => (bytes.len(), false),
+            },
+        };
+        stdout.consume(used);
+        if over {
+            return true;
+        }
+    }
+}
+
+/// The last line of a program's error output, without colours or anything that
+/// could be a credential.
+fn last_words(text: &str) -> String {
+    let line = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let mut words = Vec::new();
+    for word in line.split_whitespace() {
+        let plain: String = word.chars().filter(|c| !c.is_control()).collect();
+        let secret = plain.len() > 200
+            || plain
+                .split(|c: char| !(c.is_ascii_alphanumeric() || "-_.+/=".contains(c)))
+                .any(|part| {
+                    part.len() >= 20
+                        && part.bytes().any(|b| b.is_ascii_digit())
+                        && !part.starts_with('/')
+                })
+            || plain.contains('?') && plain.contains("://");
+        words.push(if secret { "…".to_owned() } else { plain });
+    }
+    words.join(" ").chars().take(300).collect()
+}
+
+type Answer = std::result::Result<Value, Value>;
+type Waiting = Rc<RefCell<HashMap<String, oneshot::Sender<Answer>>>>;
+
+/// A running program: requests to it, and everything it sends by itself.
+pub(super) struct Peer {
+    agent: AgentId,
+    dialect: Dialect,
+    out: mpsc::UnboundedSender<Vec<u8>>,
+    waiting: Waiting,
+    incoming: RefCell<Option<mpsc::UnboundedReceiver<Value>>>,
+    ended: Rc<Cell<bool>>,
+    /// The program's own last words, for a failure it does not report otherwise.
+    said: Rc<RefCell<Vec<u8>>>,
+    next: Cell<u64>,
+    tree: Rc<Tree>,
+    tasks: Vec<tokio::task::AbortHandle>,
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.tree.kill();
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+fn answer(dialect: Dialect, message: &Value) -> Option<(String, Answer)> {
+    match dialect {
+        Dialect::Rpc => {
+            let id = message.get("id").filter(|id| !id.is_null())?;
+            if message.get("method").is_some() {
+                return None;
+            }
+            let result = match message.get("error") {
+                Some(error) if !error.is_null() => Err(error.clone()),
+                _ => Ok(message["result"].clone()),
+            };
+            Some((id.to_string(), result))
+        }
+        Dialect::Control => {
+            let response =
+                (message["type"] == "control_response").then_some(&message["response"])?;
+            let id = response["request_id"].as_str()?.to_owned();
+            Some((
+                id,
+                if response["subtype"] == "success" {
+                    Ok(response["response"].clone())
+                } else {
+                    Err(json!({"message": response["error"]}))
+                },
+            ))
+        }
+    }
+}
+
+impl Peer {
+    pub(super) fn start(agent: AgentId, launch: &Launch, dialect: Dialect) -> Result<Self> {
+        let unavailable = || super::error(agent, "stopped");
+        let (mut child, tree) = launch
+            .spawn(Stdio::piped(), Stdio::piped(), Stdio::piped())
+            .map_err(|_| super::error(agent, "not-installed"))?;
+        let mut stdin = child.stdin.take().ok_or_else(unavailable)?;
+        let mut stdout = BufReader::new(child.stdout.take().ok_or_else(unavailable)?);
+        let mut stderr = child.stderr.take().ok_or_else(unavailable)?;
+        let said = Rc::new(RefCell::new(Vec::new()));
+        let tail = Rc::clone(&said);
+        let mut listener = tokio::task::spawn_local(async move {
+            let mut chunk = vec![0; TAIL];
+            while let Ok(n @ 1..) = stderr.read(&mut chunk).await {
+                let mut tail = tail.borrow_mut();
+                tail.extend_from_slice(chunk.get(..n).unwrap_or_default());
+                let extra = tail.len().saturating_sub(TAIL);
+                tail.drain(..extra);
+            }
+        });
+        let listening = listener.abort_handle();
+        let (out, mut lines) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (sender, incoming) = mpsc::unbounded_channel();
+        let waiting = Waiting::default();
+        let tree = Rc::new(tree);
+        let ended = Rc::new(Cell::new(false));
+        // A task of its own, so a cancelled request never leaves half a line.
+        let writer = tokio::task::spawn_local(async move {
+            while let Some(line) = lines.recv().await {
+                if stdin.write_all(&line).await.is_err() || stdin.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (answers, scope, over) = (Rc::clone(&waiting), Rc::clone(&tree), Rc::clone(&ended));
+        let reader = tokio::task::spawn_local(async move {
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                let read = (&mut stdout)
+                    .take(MAX_LINE)
+                    .read_until(b'\n', &mut line)
+                    .await;
+                if !matches!(read, Ok(n) if n > 0) {
+                    break;
+                }
+                if !line.ends_with(b"\n") && line.len() as u64 >= MAX_LINE {
+                    // One oversized result is left out; the program goes on.
+                    if !skip_line(&mut stdout).await {
+                        break;
+                    }
+                    continue;
+                }
+                let Ok(message) = serde_json::from_slice::<Value>(&line) else {
+                    continue;
+                };
+                // Remember the scope while the program is alive to name it.
+                let _ = scope.scope();
+                if let Some((id, result)) = answer(dialect, &message) {
+                    if let Some(sender) = answers.borrow_mut().remove(&id) {
+                        let _ = sender.send(result);
+                    }
+                } else if sender.send(message).is_err() {
+                    break;
+                }
+            }
+            scope.kill();
+            let _ = tokio::time::timeout(Duration::from_millis(500), &mut listener).await;
+            // Dropping the senders ends every request and the message stream.
+            over.set(true);
+            answers.borrow_mut().clear();
+            let _ = child.wait().await;
+        });
+        Ok(Self {
+            agent,
+            dialect,
+            out,
+            waiting,
+            incoming: RefCell::new(Some(incoming)),
+            ended,
+            said,
+            next: Cell::new(0),
+            tree,
+            tasks: vec![writer.abort_handle(), reader.abort_handle(), listening],
+        })
+    }
+
+    pub(super) fn tree(&self) -> &Rc<Tree> {
+        &self.tree
+    }
+
+    /// The failure of a program that ended by itself, with its last words.
+    pub(super) fn stopped(&self) -> ToolError {
+        let said = last_words(&String::from_utf8_lossy(&self.said.borrow()));
+        if said.is_empty() {
+            return super::error(self.agent, "stopped");
+        }
+        ToolError(format!("agent-stopped:{}:{said}", self.agent.id()))
+    }
+
+    pub(super) fn send(&self, message: &Value) -> Result<()> {
+        let mut raw = message.to_string().into_bytes();
+        raw.push(b'\n');
+        self.out.send(raw).map_err(|_| self.stopped())
+    }
+
+    /// Sends a request; the outer error is a stopped program, the inner one its refusal.
+    pub(super) async fn ask(
+        &self,
+        method: &str,
+        params: Value,
+        limit: Option<Duration>,
+    ) -> Result<Answer> {
+        let number = self.next.get() + 1;
+        self.next.set(number);
+        let (id, message) = match self.dialect {
+            Dialect::Rpc => (
+                number.to_string(),
+                json!({"jsonrpc": "2.0", "id": number, "method": method, "params": params}),
+            ),
+            Dialect::Control => {
+                let id = format!("enzimos-{number}");
+                let mut request = params;
+                request["subtype"] = json!(method);
+                let message =
+                    json!({"type": "control_request", "request_id": id, "request": request});
+                (id, message)
+            }
+        };
+        if self.ended.get() {
+            return Err(self.stopped());
+        }
+        let (sender, receiver) = oneshot::channel();
+        self.waiting.borrow_mut().insert(id.clone(), sender);
+        self.send(&message)?;
+        let stopped = || self.stopped();
+        let Some(limit) = limit else {
+            return receiver.await.map_err(|_| stopped());
+        };
+        match tokio::time::timeout(limit, receiver).await {
+            Ok(result) => result.map_err(|_| stopped()),
+            Err(_) => {
+                self.waiting.borrow_mut().remove(&id);
+                Err(super::error(self.agent, "no-answer"))
+            }
+        }
+    }
+
+    /// A request whose refusal ends the operation with the program's own message.
+    pub(super) async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> Result<Value> {
+        self.ask(method, params, Some(limit))
+            .await?
+            .map_err(|e| super::failure(self.agent, e["message"].as_str().unwrap_or(method)))
+    }
+
+    /// The stream of the program's own messages. One turn holds it at a time.
+    pub(super) fn listen(&self) -> Result<Messages<'_>> {
+        let receiver = self
+            .incoming
+            .borrow_mut()
+            .take()
+            .ok_or_else(|| self.stopped())?;
+        Ok(Messages {
+            peer: self,
+            receiver: Some(receiver),
+        })
+    }
+
+    /// Whether an idle program still runs and has not flooded its message queue.
+    pub(super) fn healthy(&self) -> bool {
+        !self.ended.get()
+            && self
+                .incoming
+                .borrow()
+                .as_ref()
+                .is_some_and(|queue| !queue.is_closed() && queue.len() < MAX_WAITING)
+    }
+
+    pub(super) fn reply(&self, request: &Value, result: &Value) -> Result<()> {
+        self.send(&match self.dialect {
+            Dialect::Rpc => json!({"jsonrpc": "2.0", "id": request["id"], "result": result}),
+            Dialect::Control => json!({"type": "control_response", "response": {
+                "subtype": "success", "request_id": request["request_id"], "response": result}}),
+        })
+    }
+
+    pub(super) fn refuse(&self, request: &Value, message: &str) -> Result<()> {
+        self.send(&match self.dialect {
+            Dialect::Rpc => json!({"jsonrpc": "2.0", "id": request["id"],
+                "error": {"code": -32601, "message": message}}),
+            Dialect::Control => json!({"type": "control_response", "response": {
+                "subtype": "error", "request_id": request["request_id"], "error": message}}),
+        })
+    }
+}
+
+/// Gives the message stream back to its program when a turn ends.
+pub(super) struct Messages<'a> {
+    peer: &'a Peer,
+    receiver: Option<mpsc::UnboundedReceiver<Value>>,
+}
+
+impl Messages<'_> {
+    pub(super) async fn next(&mut self) -> Option<Value> {
+        self.receiver.as_mut()?.recv().await
+    }
+
+    pub(super) fn waiting(&mut self) -> Option<Value> {
+        self.receiver.as_mut()?.try_recv().ok()
+    }
+}
+
+impl Drop for Messages<'_> {
+    fn drop(&mut self) {
+        *self.peer.incoming.borrow_mut() = self.receiver.take();
+    }
+}
+
+/// Runs a vendor's official installer for this user and checks the result.
+pub(super) async fn install(agent: AgentId, script: &str) -> Result<()> {
+    let launch = Launch::new("/bin/sh", &["-c", script]);
+    let (code, _) = launch
+        .output(Duration::from_secs(15 * 60))
+        .await
+        .map_err(|_| super::error(agent, "install-failed"))?;
+    if code != Some(0) {
+        return fail(&format!(
+            "agent-install-failed:{}:{}",
+            agent.id(),
+            code.map_or_else(String::new, |code| code.to_string())
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a `--version` answer is older than `oldest`.
+pub(super) fn outdated(version: &str, oldest: [u64; 3]) -> bool {
+    let mut parts = version.split(|c: char| !c.is_ascii_digit());
+    let mut part = || parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    [part(), part(), part()] < oldest
+}
+
+/// The installed program's version, from its `--version` output.
+pub(super) async fn version(program: &Path) -> Option<String> {
+    let (code, text) = Launch::new(program, &["--version"])
+        .output(Duration::from_secs(30))
+        .await
+        .ok()?;
+    if code != Some(0) {
+        return None;
+    }
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || ".-+".contains(c)))
+        .map(|word| word.trim_start_matches('v'))
+        .find(|word| {
+            let mut parts = word.split('.');
+            parts.clone().count() >= 3
+                && parts
+                    .by_ref()
+                    .take(2)
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .map(str::to_owned)
+}

@@ -5,6 +5,11 @@ use std::{path::PathBuf, process::ExitCode};
 
 fn main() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if let [flag, socket] = args.as_slice()
+        && flag == "--mcp-bridge"
+    {
+        return bridge(std::path::Path::new(socket));
+    }
     let (mut config, mut socket, mut state) = (None, None, None);
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
@@ -55,6 +60,9 @@ fn main() -> ExitCode {
         let service = match Service::new(config, &state, None, &protected) {
             Ok(service) => {
                 service.watch_config(&config_path);
+                if let Some(folder) = socket.parent() {
+                    service.set_runtime_folder(&absolute(folder));
+                }
                 service
             }
             Err(error) => {
@@ -78,6 +86,24 @@ fn main() -> ExitCode {
         let _ = std::fs::remove_file(&socket);
         ExitCode::SUCCESS
     })
+}
+
+/// Serves an agent program's MCP client from its chat's session.
+fn bridge(socket: &std::path::Path) -> ExitCode {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return ExitCode::FAILURE;
+    };
+    let done = runtime.block_on(enzimos_agent_harness::agents::relay(socket));
+    // A blocked read of standard input must not hold the exit.
+    runtime.shutdown_background();
+    if done.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 fn usage() -> ExitCode {

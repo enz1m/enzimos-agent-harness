@@ -2,7 +2,9 @@
 //! Minimal private per-user service; the shell owns presentation. One JSON
 //! request line per connection; turns stream event lines until the outcome.
 use crate::{
-    Result, ToolError, desktop, fail,
+    Result, ToolError,
+    agents::AgentId,
+    desktop, fail,
     mcp::Mcp,
     provider::Gateway,
     runtime::{self, ApprovalMode, Complete, Session, Shared},
@@ -123,7 +125,7 @@ pub fn config_file(path: &Path) -> Result<Value> {
     serde_json::from_slice(&raw).map_err(|_| refuse())
 }
 
-fn home() -> PathBuf {
+pub(crate) fn home() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("/nonexistent"), PathBuf::from)
 }
 
@@ -132,6 +134,23 @@ impl Service {
     /// the next turn without a restart.
     pub fn watch_config(&self, path: &Path) {
         self.config_path.replace(Some(path.to_path_buf()));
+    }
+
+    // Read when a chat opens, so an account added in Settings works at once.
+    fn agent_added(&self, provider: &str) -> bool {
+        let watched = self.config_path.borrow().clone();
+        let config = match watched {
+            Some(path) => config_file(&path).unwrap_or_default(),
+            None => self.config.clone(),
+        };
+        config["providers"]
+            .as_array()
+            .is_some_and(|providers| providers.contains(&json!(provider)))
+    }
+
+    /// Names the private runtime folder that agent programs reach desktop tools through.
+    pub fn set_runtime_folder(&self, path: &Path) {
+        self.agents.set_runtime(path);
     }
 
     // Read at each turn; an unreadable file turns the terminal off.
@@ -165,6 +184,7 @@ pub struct Service {
     scratch: Option<Rc<Workspace>>,
     extensions: Rc<crate::extensions::Extensions>,
     protected: Vec<PathBuf>,
+    agents: crate::agents::Agents,
 }
 
 fn session_id(value: &Value) -> Result<String> {
@@ -322,6 +342,9 @@ fn credential_paths(home: &Path, var: impl Fn(&str) -> Option<std::ffi::OsString
         ".docker",
         ".password-store",
         ".mozilla",
+        ".codex",
+        ".claude",
+        ".claude.json",
         ".var/app",
         ".profile",
         ".bashrc",
@@ -358,12 +381,16 @@ fn credential_paths(home: &Path, var: impl Fn(&str) -> Option<std::ffi::OsString
                 "chromium",
                 "google-chrome",
                 "BraveSoftware",
+                "keepassxc",
+                "Bitwarden",
+                "1Password",
+                "op",
             ][..],
         ),
         (
             "XDG_DATA_HOME",
             ".local/share",
-            &["keyrings", "enzremote", "systemd"],
+            &["keyrings", "kwalletd", "gopass", "enzremote", "systemd"],
         ),
         (
             "XDG_STATE_HOME",
@@ -424,6 +451,7 @@ impl Service {
             })
             .ok_or_else(|| ToolError("invalid protected service paths".into()))?;
         paths.extend(configured);
+        let agents = crate::agents::Agents::new(&config, &state, &paths);
         let skills = Skills::new(config.get("skill_directories").unwrap_or(&json!([])))?;
         let scratch = gateway.as_ref().and_then(|_| {
             let cache = std::env::var_os("XDG_CACHE_HOME")
@@ -449,6 +477,7 @@ impl Service {
         });
         let extensions = Rc::new(crate::extensions::Extensions::new(&state, &config)?);
         Ok(Rc::new(Self {
+            agents,
             config,
             state,
             complete,
@@ -480,7 +509,7 @@ impl Service {
 
     fn saved_body(session: &Session) -> Value {
         json!({"schema_version": 1, "id": session.id, "workspace": session.workspace.as_ref().map(|workspace| &workspace.path), "provider": session.provider, "model": session.model, "reasoning_effort": session.reasoning_effort,
-            "approval_mode": session.approval_mode.saved(), "title": session.title, "messages": session.messages, "last_turn_revision": session.last_turn_revision, "last_sequence": session.sequence, "profile": session.profile,
+            "approval_mode": session.approval_mode.saved(), "title": session.title, "messages": session.messages, "last_turn_revision": session.last_turn_revision, "last_sequence": session.sequence, "profile": session.profile, "agent": session.thread.saved(),
             "interrupted_turn": session.interrupted.as_ref().map(InterruptedTurn::saved)})
     }
 
@@ -576,10 +605,14 @@ impl Service {
             .get("providers")
             .cloned()
             .unwrap_or(json!(["local"]));
-        if !providers
-            .as_array()
-            .is_some_and(|p| p.contains(&json!(provider)))
-        {
+        let approved = if AgentId::of(&provider).is_some() {
+            self.agent_added(&provider)
+        } else {
+            providers
+                .as_array()
+                .is_some_and(|p| p.contains(&json!(provider)))
+        };
+        if !approved {
             return fail("provider not approved");
         }
         let model = match request.get("model") {
@@ -769,6 +802,7 @@ impl Service {
             s.sequence = sequence;
             s.last_turn_revision = last_revision(&body, &s.messages);
             s.interrupted = InterruptedTurn::from_saved(&body["interrupted_turn"]);
+            s.thread = crate::agents::Thread::from_saved(&body["agent"]);
             self.save(&s)?;
         }
         let approval_mode = session.borrow().approval_mode.wire();
@@ -1057,6 +1091,56 @@ impl Service {
             .map_err(|_| ToolError("client closed".into()))
     }
 
+    /// Runs an account operation until it ends or its client leaves.
+    async fn manage_agents<R: tokio::io::AsyncRead + Unpin>(
+        &self,
+        request: &Value,
+        reader: &mut R,
+        writer: &mut OwnedWriteHalf,
+    ) -> Result<()> {
+        let agent = request["agent"].as_str().and_then(AgentId::of);
+        let (signs_in, signs_out) = (
+            request["method"] == "agents.sign_in",
+            request["method"] == "agents.sign_out",
+        );
+        if let Some(agent) = agent.filter(|_| signs_out) {
+            self.stop_agent(agent, true);
+        }
+        let (links, mut pages) = tokio::sync::mpsc::unbounded_channel();
+        let work = self.agents.manage(request, |page| {
+            let _ = links.send(page.to_owned());
+        });
+        tokio::pin!(work);
+        let result = loop {
+            tokio::select! {
+                biased;
+                _ = reader.read_u8() => return Ok(()),
+                Some(page) = pages.recv() => {
+                    Self::send(writer, &json!({"event": {"type": "sign_in.page", "url": page}})).await?;
+                }
+                result = &mut work => break result?,
+            }
+        };
+        if let Some(agent) = agent.filter(|_| signs_in || signs_out) {
+            self.stop_agent(agent, signs_out);
+        }
+        Self::send(writer, &json!({"ok": true, "result": result})).await
+    }
+
+    /// Ends the programs that use an account the user has changed.
+    fn stop_agent(&self, agent: AgentId, running: bool) {
+        self.agents.retire(agent);
+        for session in self.sessions.borrow().values() {
+            let session = session.borrow();
+            if AgentId::of(&session.provider) == Some(agent) {
+                if running {
+                    session.cancel();
+                }
+                session.agent.stop();
+            }
+        }
+    }
+
     async fn turn<R: tokio::io::AsyncRead + Unpin>(
         self: &Rc<Self>,
         request: &Value,
@@ -1070,10 +1154,14 @@ impl Service {
             .to_owned();
         let session = self.sessions.borrow().get(&id).cloned();
         let Some(session) = session.filter(|s| {
-            !self.busy.borrow().contains(&id) && s.borrow().task.is_none() && self.active.get() < 2
+            !self.busy.borrow().contains(&id)
+                && s.borrow().task.is_none()
+                && (self.active.get() < 2 || AgentId::of(&s.borrow().provider).is_some())
         }) else {
             return fail("session unavailable or service busy");
         };
+        // An agent program runs outside the harness's limits and can wait for hours.
+        let agent = AgentId::of(&session.borrow().provider);
         let active_mode = session.borrow().approval_mode;
         match request.get("approval_mode") {
             Some(mode) if ApprovalMode::parse(mode)? == active_mode => {}
@@ -1157,8 +1245,14 @@ impl Service {
             }
             checkpoint["interrupted_turn"] = interrupted.saved();
             self.write_saved(&id, &checkpoint)?;
-            rollback = (replace.is_some() || retry)
-                .then(|| (s.messages.clone(), s.last_turn_revision, s.title.clone()));
+            rollback = (replace.is_some() || retry).then(|| {
+                (
+                    s.messages.clone(),
+                    s.last_turn_revision,
+                    s.title.clone(),
+                    s.thread.clone(),
+                )
+            });
             if !retry && replace.is_none() && s.interrupted.take().is_some() {
                 s.messages = checkpoint["messages"]
                     .as_array()
@@ -1166,7 +1260,9 @@ impl Service {
                     .unwrap_or_default();
             }
         }
-        self.active.set(self.active.get() + 1);
+        if agent.is_none() {
+            self.active.set(self.active.get() + 1);
+        }
         self.busy.borrow_mut().insert(id.clone());
         let (queue, mut events) = tokio::sync::mpsc::channel(256);
         {
@@ -1220,10 +1316,36 @@ impl Service {
                         let previous = session.borrow_mut().center_client.take();
                         let _ = mcp
                             .start_center(
-                                local || crate::local::Task::uses_browser(&prompt),
+                                local
+                                    || agent.is_some()
+                                    || crate::local::Task::uses_browser(&prompt),
                                 previous,
                             )
                             .await;
+                    }
+                    if let Some(agent) = agent {
+                        let chosen = session
+                            .borrow()
+                            .workspace
+                            .as_ref()
+                            .map(|workspace| workspace.path.clone());
+                        let folder = chosen.map_or_else(crate::agents::own_folder, Ok)?;
+                        return crate::agents::run(
+                            &session,
+                            &service.agents,
+                            crate::agents::Request {
+                                agent,
+                                prompt: &prompt,
+                                attachments,
+                                skills,
+                                replace,
+                                retry,
+                                verified_desktop,
+                                mcp: Rc::clone(&mcp),
+                                folder,
+                            },
+                        )
+                        .await;
                     }
                     let active = (!mcp.schemas.borrow().is_empty()).then_some(&*mcp);
                     let (automatic, task, screenshots) = {
@@ -1320,6 +1442,9 @@ impl Service {
                         }
                     })
                 };
+                if agent.is_some() {
+                    return work.await;
+                }
                 tokio::time::timeout(Duration::from_secs(600), work)
                     .await
                     .unwrap_or_else(|_| fail(crate::provider::PROVIDER_TIMEOUT))
@@ -1411,12 +1536,15 @@ impl Service {
             s.observers.clear();
             s.task = None;
         }
-        self.active.set(self.active.get() - 1);
+        if agent.is_none() {
+            self.active.set(self.active.get() - 1);
+        }
         self.busy.borrow_mut().remove(&id);
         let completed = matches!(&outcome, Some(Ok(Ok(()))));
         {
             let mut s = session.borrow_mut();
-            let restore = |s: &mut Session, (messages, revision, title)| {
+            let restore = |s: &mut Session, (messages, revision, title, thread)| {
+                s.thread = thread;
                 s.messages = messages;
                 s.last_turn_revision = revision;
                 s.title = title;
@@ -1545,6 +1673,11 @@ impl Service {
                     }
                 };
                 Self::send(&mut writer, &json!({"ok": true, "result": result})).await
+            } else if request["method"]
+                .as_str()
+                .is_some_and(|method| method.starts_with("agents."))
+            {
+                self.manage_agents(&request, &mut reader, &mut writer).await
             } else if matches!(
                 request["method"].as_str(),
                 Some("turn.start" | "turn.revise" | "turn.retry")
@@ -1582,6 +1715,7 @@ impl Service {
                 | runtime::PROMPT_TOO_LONG
                 | "local-context-limit"
                 | "stale-turn-revision" => error.0.as_str(),
+                error if error.starts_with("agent-") => error,
                 _ => "request-unavailable",
             };
             let _ = Self::send(&mut writer, &json!({"ok": false, "error": code})).await;
@@ -1599,9 +1733,19 @@ impl Service {
             });
         }
         let mut sweep = tokio::time::interval(Duration::from_secs(30 * 60));
+        let mut idle = tokio::time::interval(Duration::from_secs(60));
         loop {
             let accepted = tokio::select! {
                 accepted = listener.accept() => accepted,
+                _ = idle.tick() => {
+                    for session in self.sessions.borrow().values() {
+                        let session = session.borrow();
+                        if session.last_active.elapsed() > crate::agents::IDLE {
+                            session.agent.stop();
+                        }
+                    }
+                    continue;
+                }
                 _ = sweep.tick(), if self.scratch.is_some() => {
                     if let Some(scratch) = &self.scratch {
                         crate::tools::sweep_scratch(scratch);
@@ -1620,9 +1764,11 @@ impl Service {
 
     /// Cancel running turns and save idle transcripts.
     pub fn close(&self) {
+        crate::agents::close();
         for session in self.sessions.borrow().values() {
             let session = session.borrow();
             session.cancel();
+            session.agent.stop();
             if !self.busy.borrow().contains(&session.id) {
                 let _ = self.save(&session);
             }

@@ -25,7 +25,7 @@ pub use crate::provider::Delta;
 /// One provider completion: the request body and where streamed text goes.
 pub type Complete = Rc<dyn Fn(Value, Delta) -> Pin<Box<dyn Future<Output = Result<Value>>>>>;
 
-fn tools_schema(screenshots: Access, terminal: bool) -> Vec<Value> {
+pub(crate) fn tools_schema(screenshots: Access, terminal: bool) -> Vec<Value> {
     let tool = |name: &str, description: &str, properties: Value, required: Value| {
         json!({"type": "function", "function": {"name": name, "description": description,
             "parameters": {"type": "object", "properties": properties, "required": required, "additionalProperties": false}}})
@@ -232,7 +232,7 @@ pub fn shown(text: &str) -> String {
     text[..end].to_owned()
 }
 
-fn model_error(error: &ToolError) -> &str {
+pub(crate) fn model_error(error: &ToolError) -> &str {
     if error.0.starts_with(crate::mcp::INVALID_ONE_OF_PREFIX) {
         return &error.0;
     }
@@ -353,7 +353,7 @@ impl ApprovalMode {
 }
 
 #[derive(Clone, Copy)]
-enum ApprovalDecision {
+pub(crate) enum ApprovalDecision {
     Deny,
     Once,
     Session,
@@ -583,6 +583,11 @@ pub struct Session {
     pub observers: Vec<mpsc::Sender<Value>>,
     /// Messages the user sent into the running turn, taken before its next step.
     steers: Vec<String>,
+    /// Wakes an agent program's turn when a steering message arrives.
+    pub(crate) steered: Rc<tokio::sync::Notify>,
+    /// The user's own agent program, when one answers this chat.
+    pub(crate) agent: crate::agents::Slot,
+    pub(crate) thread: crate::agents::Thread,
 }
 
 pub type Shared = Rc<RefCell<Session>>;
@@ -634,6 +639,9 @@ impl Session {
             last_active: Instant::now(),
             observers: vec![],
             steers: vec![],
+            steered: Rc::default(),
+            agent: crate::agents::Slot::default(),
+            thread: crate::agents::Thread::default(),
         })
     }
 
@@ -675,13 +683,45 @@ impl Session {
             return fail("invalid steering message");
         }
         self.steers.push(text.to_owned());
+        self.steered.notify_one();
         Ok(())
     }
 
+    /// The steering messages an agent program has yet to accept.
+    pub(crate) fn queued_steers(&self) -> Vec<String> {
+        self.steers.clone()
+    }
+
+    pub(crate) fn granted(&self, grant: &str) -> bool {
+        self.allowed_tools.contains(grant)
+    }
+
+    pub(crate) fn grant(&mut self, grant: &str) {
+        self.allowed_tools.insert(grant.to_owned());
+    }
+
+    /// An agent program used one of its own tools, so later desktop actions are
+    /// reviewed as after any outside content.
+    pub(crate) fn saw_outside_content(&mut self, tool: &str) {
+        self.turn_trust
+            .observe_with_target(tool, &Value::Null, &Value::Null, None);
+    }
+
+    /// Moves the oldest steering message into the transcript once a program has it.
+    pub(crate) fn accept_steer(&mut self) {
+        if !self.steers.is_empty() {
+            let text = self.steers.remove(0);
+            self.thread.steered();
+            self.messages.push(json!({"role": "user", "content": text}));
+            self.emit("steer.accepted", json!({"text": text}));
+        }
+    }
+
     /// Move queued steering messages into the transcript; true when there were any.
-    fn take_steers(&mut self) -> bool {
+    pub(crate) fn take_steers(&mut self) -> bool {
         let steers = std::mem::take(&mut self.steers);
         for text in &steers {
+            self.thread.steered();
             self.messages.push(json!({"role": "user", "content": text}));
             self.emit("steer.accepted", json!({"text": text}));
         }
@@ -798,39 +838,58 @@ impl Drop for ApprovalGuard {
     }
 }
 
-async fn approval(
-    session: &Shared,
-    call_id: &str,
-    name: &str,
-    arguments: &Value,
-    grant: &str,
-    (desktop, reason, target): (bool, Option<&str>, Option<&str>),
-    wait: Option<Duration>,
-) -> bool {
-    // Every terminal command is approved on its own; none is remembered for the chat.
-    let once_only = desktop || reason.is_some() || name == "bash";
-    let timeout = wait.unwrap_or(Duration::from_secs(90));
+/// One request for the user's approval.
+pub(crate) struct Question<'a> {
+    pub(crate) call_id: &'a str,
+    pub(crate) tool: &'a str,
+    pub(crate) title: &'a str,
+    pub(crate) arguments: &'a Value,
+    pub(crate) reason: Option<&'a str>,
+    pub(crate) target: Option<&'a str>,
+    pub(crate) desktop: bool,
+    pub(crate) once_only: bool,
+    /// Leave for the session covers this exact request, not the whole tool.
+    pub(crate) this_request: bool,
+    /// A limit the panel counts down.
+    pub(crate) shown_limit: Option<Duration>,
+    pub(crate) timeout: Duration,
+}
+
+/// Asks the user; `None` when nobody answered in time.
+pub(crate) async fn ask(session: &Shared, question: Question<'_>) -> Option<ApprovalDecision> {
+    let Question {
+        call_id,
+        tool,
+        arguments,
+        ..
+    } = question;
     let (sender, receiver) = oneshot::channel();
     let request_id = token();
     {
         let mut s = session.borrow_mut();
-        let identity = json!({"session_id": s.id, "turn_id": s.turn_id, "call_id": call_id, "tool": name, "arguments": arguments});
+        let identity = json!({"session_id": s.id, "turn_id": s.turn_id, "call_id": call_id, "tool": tool, "arguments": arguments});
         let binding = fingerprint(&identity);
         let turn_id = s.turn_id.clone();
         s.pending.insert(
             request_id.clone(),
             Pending {
-                desktop,
-                once_only,
+                desktop: question.desktop,
+                once_only: question.once_only,
                 sender: Some(sender),
                 binding: binding.clone(),
                 turn_id,
-                expires: Instant::now() + timeout,
+                expires: Instant::now() + question.timeout,
             },
         );
-        let mut event = json!({"request_id": request_id, "binding": binding, "call_id": call_id, "tool": name, "arguments": arguments, "once_only": once_only, "reason": reason, "target": target});
-        if let Some(wait) = wait {
-            event["timeout_ms"] = json!(wait.as_millis() as u64);
+        let mut event = json!({"request_id": request_id, "binding": binding, "call_id": call_id, "tool": tool, "arguments": arguments, "once_only": question.once_only, "reason": question.reason, "target": question.target});
+        if question.this_request {
+            event["this_request"] = json!(true);
+        }
+        if !question.title.is_empty() {
+            event["title"] = json!(question.title);
+        }
+        if let Some(limit) = question.shown_limit {
+            event["timeout_ms"] = json!(limit.as_millis() as u64);
         }
         s.emit("approval.requested", event);
     }
@@ -840,17 +899,49 @@ async fn approval(
         allow: None,
         since: Instant::now(),
     };
-    let allowed = match tokio::time::timeout(timeout, receiver).await {
-        Ok(Ok(ApprovalDecision::Session)) => {
-            session.borrow_mut().allowed_tools.insert(grant.to_owned());
+    let decision = tokio::time::timeout(question.timeout, receiver)
+        .await
+        .ok()?
+        .ok()?;
+    guard.allow = Some(!matches!(decision, ApprovalDecision::Deny));
+    Some(decision)
+}
+
+async fn approval(
+    session: &Shared,
+    call_id: &str,
+    name: &str,
+    arguments: &Value,
+    grant: &str,
+    (desktop, reason, target): (bool, Option<&str>, Option<&str>),
+    wait: Option<Duration>,
+) -> bool {
+    let decision = ask(
+        session,
+        Question {
+            call_id,
+            tool: name,
+            title: "",
+            arguments,
+            reason,
+            target,
+            desktop,
+            // Every terminal command is approved on its own; none is remembered for the chat.
+            once_only: desktop || reason.is_some() || name == "bash",
+            this_request: false,
+            shown_limit: wait,
+            timeout: wait.unwrap_or(Duration::from_secs(90)),
+        },
+    )
+    .await;
+    match decision {
+        Some(ApprovalDecision::Session) => {
+            session.borrow_mut().grant(grant);
             true
         }
-        Ok(Ok(ApprovalDecision::Once)) => true,
-        Ok(Ok(ApprovalDecision::Deny)) => false,
-        _ => return false,
-    };
-    guard.allow = Some(allowed);
-    allowed
+        Some(ApprovalDecision::Once) => true,
+        Some(ApprovalDecision::Deny) | None => false,
+    }
 }
 
 // Attachments use an explicit `attachment:<n>/<name>` reference so plain names always
@@ -977,7 +1068,7 @@ fn extension_request(
     }
 }
 
-async fn invoke(
+pub(crate) async fn invoke(
     session: &Shared,
     call_id: &str,
     name: &str,
@@ -1396,7 +1487,7 @@ async fn invoke(
 }
 
 /// Clears turn state however the turn ends; an abandoned turn reports cancelled.
-struct TurnGuard {
+pub(crate) struct TurnGuard {
     session: Shared,
     finished: bool,
     started: Instant,
@@ -1416,6 +1507,105 @@ impl Drop for TurnGuard {
             s.task = None;
         }
     }
+}
+
+/// Adds the user's message to the transcript and starts a turn for it.
+pub(crate) fn begin_turn(
+    session: &Shared,
+    prompt: &str,
+    attachments: &[Value],
+    replace: Option<usize>,
+    model: &str,
+    verified_desktop: bool,
+) -> Result<TurnGuard> {
+    let mut s = session.borrow_mut();
+    if s.turn_id.is_some() {
+        return fail("session already has an active turn");
+    }
+    let mut messages = s.messages.clone();
+    if let Some(index) = replace {
+        messages.truncate(index);
+    }
+    let mut user = json!({"role": "user", "content": prompt});
+    if !attachments.is_empty() {
+        user["attachments"] = json!(attachments);
+    }
+    messages.push(user);
+    trim(&mut messages, CONTEXT_LIMIT);
+    if size(&messages) > CONTEXT_LIMIT {
+        return fail("session context exceeds limit");
+    }
+    if s.title.is_none() {
+        s.title = crate::service::headline(&messages).0;
+    }
+    s.approval_ms = 0;
+    s.inference_ms = 0;
+    s.turn_trust = TurnTrust::from_history(&messages);
+    s.messages = messages;
+    s.last_turn_revision = None;
+    s.last_active = Instant::now();
+    s.turn_id = Some(token());
+    s.workspace_changes = 0;
+    s.verified_desktop_turn = verified_desktop;
+    s.emit(
+        "turn.started",
+        json!({"model": model, "replacing": replace.is_some()}),
+    );
+    Ok(TurnGuard {
+        session: Rc::clone(session),
+        finished: false,
+        started: Instant::now(),
+    })
+}
+
+/// Reports the end of an agent program's turn. `outcome` holds its output tokens.
+pub(crate) fn finish_turn(
+    session: &Shared,
+    mut guard: TurnGuard,
+    outcome: Result<Option<u64>>,
+) -> Result<()> {
+    guard.finished = true;
+    let status = if outcome.is_ok() {
+        "completed"
+    } else {
+        "failed"
+    };
+    let duration = guard.started.elapsed().as_millis() as u64;
+    let mut event = json!({"status": status, "duration_ms": duration});
+    if let Ok(Some(tokens)) = outcome {
+        event["usage"] = json!({"output_tokens": tokens});
+    }
+    let mut s = session.borrow_mut();
+    s.last_active = Instant::now();
+    let completed = s.emit("turn.completed", event);
+    s.last_turn_revision = completed["sequence"].as_u64().filter(|_| outcome.is_ok());
+    drop(s);
+    outcome.map(|_| ())
+}
+
+/// Saves one finished call with its result.
+pub(crate) fn keep_call(
+    session: &mut Session,
+    id: &str,
+    tool: &str,
+    arguments: &Value,
+    status: &str,
+    output: &str,
+) {
+    let content = match status {
+        "completed" => json!({"ok": true, "result": shown(output)}),
+        "cancelled" => json!({"ok": false, "error": "tool-call-cancelled"}),
+        _ => json!({"ok": false, "error": shown(output)}),
+    };
+    // A call and its result are saved together: programs run calls side by side.
+    session.messages.push(assistant(
+        "",
+        vec![json!({"id": id, "type": "function", "function": {"name": tool, "arguments": arguments.to_string()}})],
+    ));
+    session
+        .messages
+        .push(json!({"role": "tool", "tool_call_id": id, "content": content.to_string()}));
+    trim(&mut session.messages, CONTEXT_LIMIT);
 }
 
 pub async fn run(
@@ -1720,43 +1910,14 @@ pub(crate) async fn run_configured(
     } else {
         ""
     };
-    {
-        let mut s = session.borrow_mut();
-        let mut messages = s.messages.clone();
-        if let Some(index) = replace {
-            messages.truncate(index);
-        }
-        let mut user = json!({"role": "user", "content": prompt});
-        if !attachments.is_empty() {
-            user["attachments"] = json!(attachments);
-        }
-        messages.push(user);
-        trim(&mut messages, CONTEXT_LIMIT);
-        if size(&messages) > CONTEXT_LIMIT {
-            return fail("session context exceeds limit");
-        }
-        if s.title.is_none() {
-            s.title = crate::service::headline(&messages).0;
-        }
-        s.approval_ms = 0;
-        s.inference_ms = 0;
-        s.turn_trust = TurnTrust::from_history(&messages);
-        s.messages = messages;
-        s.last_turn_revision = None;
-        s.last_active = Instant::now();
-        s.turn_id = Some(token());
-        s.workspace_changes = 0;
-        s.verified_desktop_turn = verified_desktop;
-        s.emit(
-            "turn.started",
-            json!({"model": model, "replacing": replace.is_some()}),
-        );
-    }
-    let mut guard = TurnGuard {
-        session: session.clone(),
-        finished: false,
-        started: Instant::now(),
-    };
+    let mut guard = begin_turn(
+        session,
+        prompt,
+        &attachments,
+        replace,
+        model,
+        verified_desktop,
+    )?;
     let mut incomplete = false;
     let steps = async {
         let mut task = task;

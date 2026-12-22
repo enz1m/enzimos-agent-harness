@@ -2,6 +2,7 @@
 //! Native per-user agent sessions and tool harness. Model execution stays in
 //! enzimos-inference-service and provider routing in enzimos-ai-gateway; the
 //! shell owns presentation.
+pub mod agents;
 mod attachment;
 mod clock;
 mod command_policy;

@@ -137,7 +137,7 @@ fn replace_reviewed(
     Ok(())
 }
 
-fn resolved_protected(path: &Path) -> Result<PathBuf> {
+pub(crate) fn resolved_protected(path: &Path) -> Result<PathBuf> {
     let mut parent = path.to_path_buf();
     let mut suffix = Vec::new();
     loop {
