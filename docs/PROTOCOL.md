@@ -127,9 +127,9 @@ and every 30 minutes. `command` can use the scratch directory with
   latest finished answer and returns them as `prompts: [{kind, text}]`, where
   `kind` is one word a client can draw as an icon. Only the last request
   and answer are sent, without tools or tool results. The list is empty for
-  on-device models, while a turn is running, and when the revision is no longer
-  current. Suggestions are never saved or run. For a chat that still carries its
-  first request as its name, `title` holds a short name a client can save with
+  on-device models, for a ChatGPT plan, while a turn is running, and when the
+  revision is no longer current. Suggestions are never saved or run. For a chat
+  that still carries its first request as its name, `title` holds a short name a client can save with
   `session.rename`; otherwise it is null.
 - `turn.start`: session_id, prompt, and optional `skills: [{name, sha256}]` (max8).
   Prompts and steering messages have a 65,536 UTF-8 byte limit. An oversized

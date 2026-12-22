@@ -177,6 +177,47 @@ async fn follow_ups_come_only_from_an_online_model_after_a_finished_answer() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn follow_ups_are_not_asked_of_the_chatgpt_plan() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for (kind, requests) in [("chatgpt-login", 1), ("openai-compatible", 2)] {
+                let directory = private();
+                let socket = directory.path().join("gateway.sock");
+                let listener = bind(&socket).unwrap();
+                tokio::task::spawn_local(async move {
+                    loop {
+                        let (stream, _) = listener.accept().await.unwrap();
+                        let (read, mut write) = stream.into_split();
+                        let mut lines = BufReader::new(read).lines();
+                        while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+                        let data = json!({"providers": [{"id": "online-fixture", "kind": kind}]})
+                            .to_string();
+                        let head =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", data.len());
+                        write.write_all((head + &data).as_bytes()).await.unwrap();
+                    }
+                });
+                let (complete, seen) = scripted(vec![runtime::assistant("Monday.", vec![]); 2]);
+                let fixture = start_with_models(json!({}), complete, Some(&socket)).await;
+                let send = |body| request(&fixture.socket, body);
+                let created = send(json!({"method": "session.create", "model": "m",
+                    "workspace": fixture.workspace.path(), "provider": "online-fixture"}))
+                .await;
+                let id = &created[0]["result"]["session_id"];
+                send(json!({"method": "turn.start", "session_id": id, "prompt": "When?"})).await;
+                let saved = send(json!({"method": "session.export", "session_id": id})).await;
+                let revision = &saved[0]["result"]["last_turn_revision"];
+                let next =
+                    send(json!({"method": "turn.suggest", "session_id": id, "revision": revision}))
+                        .await;
+                assert_eq!(next[0]["ok"], true);
+                assert_eq!(seen.borrow().len(), requests, "{kind}");
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn cloud_workspace_file_reads_require_once_only_consent() {
     tokio::task::LocalSet::new()
         .run_until(async {

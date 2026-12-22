@@ -406,12 +406,24 @@ impl Gateway {
     }
 
     async fn models(&self, provider: &str) -> Result<Value> {
+        let query: String = url::form_urlencoded::byte_serialize(provider.as_bytes()).collect();
+        self.get(&format!("/v1/models?provider={query}")).await
+    }
+
+    /// Whether `provider` answers through the user's ChatGPT plan.
+    pub(crate) async fn on_chatgpt_plan(&self, provider: &str) -> Result<bool> {
+        let providers = self.get("/v1/providers").await?;
+        Ok(providers["providers"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|row| row["id"] == provider && row["kind"] == "chatgpt-login")
+        }))
+    }
+
+    async fn get(&self, path: &str) -> Result<Value> {
         let exchange = async {
             let (reader, mut writer) = self.connect().await?.into_split();
-            let query: String = url::form_urlencoded::byte_serialize(provider.as_bytes()).collect();
-            let request = format!(
-                "GET /v1/models?provider={query} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-            );
+            let request =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
             writer
                 .write_all(request.as_bytes())
                 .await

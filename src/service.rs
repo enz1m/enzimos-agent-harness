@@ -1119,6 +1119,15 @@ impl Service {
         {
             return none();
         }
+        // The ChatGPT plan is for what the user asks, not for requests of our own.
+        if let Some(path) = self.config["gateway_socket"].as_str()
+            && let Some(provider) = body["provider"].as_str()
+            && (Gateway { path: path.into() })
+                .on_chatgpt_plan(provider)
+                .await?
+        {
+            return none();
+        }
         // The provider has already seen this exchange. Tool results stay out.
         let said = |role: &str| {
             messages
