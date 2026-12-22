@@ -8,6 +8,7 @@ use tokio::{
 };
 
 const CODEX: &str = include_str!("fake_codex.py");
+const CLAUDE: &str = include_str!("fake_claude.py");
 
 struct Fixture {
     socket: PathBuf,
@@ -556,6 +557,328 @@ mod codex {
     fn desktop_tools_answer_only_this_chats_program() {
         run(async {
             let fixture = Fixture::new(AGENT, CODEX);
+            let id = fixture.open(AGENT).await;
+            let (events, ended) = fixture.say(&id, "tools").await;
+            assert_eq!(ended["ok"], true);
+            let reply = joined(&events, "message.delta");
+            assert!(reply.contains("stranger: refused"), "{reply}");
+            assert!(reply.contains("unknown: error"), "{reply}");
+        });
+    }
+}
+
+mod claude {
+    use super::*;
+    const AGENT: &str = "agent-claude";
+
+    fn decisions(fixture: &Fixture) -> Vec<Value> {
+        fixture
+            .requests("answer")
+            .iter()
+            .map(|reply| reply["behavior"].clone())
+            .collect()
+    }
+
+    /// The options of every process started for a chat.
+    fn started(fixture: &Fixture) -> Vec<Vec<String>> {
+        fixture
+            .requests("start")
+            .iter()
+            .map(|args| serde_json::from_value(args.clone()).expect("arguments"))
+            .filter(|args: &Vec<String>| !args.contains(&"--no-session-persistence".to_owned()))
+            .collect()
+    }
+
+    fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+        args.iter()
+            .find_map(|arg| arg.strip_prefix(name)?.strip_prefix('='))
+    }
+
+    #[test]
+    fn an_action_waits_for_the_users_answer() {
+        run(async {
+            let fixture = Fixture::new(AGENT, CLAUDE);
+            let id = fixture.open(AGENT).await;
+            let start = |prompt: String| {
+                fixture.call(json!({"method": "turn.start", "session_id": id, "prompt": prompt}))
+            };
+            let mut turn = start("command".into()).await;
+            let asked = turn.until("approval.requested").await;
+            assert_eq!(asked["tool"], "bash");
+            assert_eq!(asked["arguments"]["command"], "touch made");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                decisions(&fixture).is_empty(),
+                "nothing is sent before the answer"
+            );
+            fixture.answer(&id, &asked, false, false).await;
+            let (events, ended) = turn.end().await;
+            assert_eq!(ended["ok"], true);
+            assert_eq!(decisions(&fixture), ["deny"]);
+            let refused = events
+                .iter()
+                .find(|e| e["type"] == "tool.completed")
+                .expect("call");
+            assert_eq!(refused["status"], "failed");
+
+            // "For this session" covers the same command, never another or a dangerous one.
+            let mut turn = start("run touch made".into()).await;
+            let asked = turn.until("approval.requested").await;
+            fixture.answer(&id, &asked, true, true).await;
+            turn.end().await;
+            let (events, _) = fixture.say(&id, "run touch made").await;
+            assert!(events.iter().all(|e| e["type"] != "approval.requested"));
+            for (prompt, once) in [
+                ("dangerous", true),
+                ("run cat made", false),
+                ("write made", false),
+                ("write /etc/made", true),
+                // Claude's own folder counts, not the chat's.
+                ("moved", true),
+            ] {
+                let mut turn = start(prompt.into()).await;
+                let asked = turn.until("approval.requested").await;
+                assert_eq!(asked["once_only"], once);
+                fixture.answer(&id, &asked, false, false).await;
+                turn.end().await;
+            }
+            assert_eq!(
+                decisions(&fixture),
+                [
+                    "deny", "allow", "allow", "deny", "deny", "deny", "deny", "deny"
+                ]
+            );
+
+            // Editing the folder without asking stays in the folder.
+            fixture
+                .ask(json!({"method": "session.set_approval_mode", "session_id": id, "approval_mode": "workspace_edits"}))
+                .await;
+            let (events, _) = fixture.say(&id, "write made").await;
+            assert!(events.iter().all(|e| e["type"] != "approval.requested"));
+            std::os::unix::fs::symlink("/etc/made", fixture.workspace.path().join("link"))
+                .expect("link");
+            for path in ["../made", "/etc/made", "link"] {
+                let mut turn = start(format!("write {path}")).await;
+                let asked = turn.until("approval.requested").await;
+                fixture.answer(&id, &asked, false, false).await;
+                turn.end().await;
+            }
+        });
+    }
+
+    #[test]
+    fn text_streams_and_the_chat_continues_after_a_restart() {
+        run(async {
+            let fixture = Fixture::new(AGENT, CLAUDE);
+            let id = fixture.open(AGENT).await;
+            let (events, ended) = fixture.say(&id, "hello").await;
+            assert_eq!(ended["ok"], true, "{ended}");
+            assert_eq!(joined(&events, "reasoning.delta"), "Thinking it over");
+            assert_eq!(joined(&events, "message.delta"), "You said hello");
+            assert_eq!(events.last().expect("events")["usage"]["output_tokens"], 7);
+            fixture.say(&id, "again").await;
+            let runs = started(&fixture);
+            assert_eq!(runs.len(), 1);
+            assert_eq!(option(&runs[0], "--permission-mode"), Some("default"));
+            let conversation = option(&runs[0], "--session-id").expect("id").to_owned();
+
+            fixture.serve();
+            fixture
+                .ask(json!({"method": "session.resume", "session_id": id}))
+                .await;
+            let (events, _) = fixture.say(&id, "third").await;
+            assert_eq!(joined(&events, "message.delta"), "You said third");
+            let resumed = started(&fixture).pop().expect("run");
+            assert_eq!(option(&resumed, "--resume"), Some(conversation.as_str()));
+
+            // Editing the last message continues from the turn before it.
+            let revision = events.last().expect("events")["sequence"].clone();
+            let (events, ended) = fixture
+                .call(json!({"method": "turn.revise", "session_id": id, "expected_revision": revision, "prompt": "changed"}))
+                .await
+                .end()
+                .await;
+            assert_eq!(ended["ok"], true);
+            assert_eq!(joined(&events, "message.delta"), "You said changed");
+            let forked = started(&fixture).pop().expect("run");
+            assert!(forked.contains(&"--fork-session".to_owned()));
+            assert!(option(&forked, "--resume-session-at").is_some());
+
+            // A conversation Claude no longer has continues from the chat's own text.
+            std::fs::remove_file(fixture.programs.path().join("conversations")).expect("forget");
+            fixture.serve();
+            fixture
+                .ask(json!({"method": "session.resume", "session_id": id}))
+                .await;
+            let (events, ended) = fixture.say(&id, "later").await;
+            assert_eq!(ended["ok"], true, "{ended}");
+            assert_eq!(joined(&events, "message.delta"), "You said later");
+            let sent = fixture.requests("user").pop().expect("message").to_string();
+            assert!(sent.contains("You said changed"), "{sent}");
+        });
+    }
+
+    #[test]
+    fn stop_and_closing_the_chat_end_its_processes() {
+        run(async {
+            let fixture = Fixture::new(AGENT, CLAUDE);
+            let id = fixture.open(AGENT).await;
+            let mut turn = fixture
+                .call(json!({"method": "turn.start", "session_id": id, "prompt": "wait"}))
+                .await;
+            turn.until("message.delta").await;
+            let (program, child) = (fixture.pid("pid"), fixture.pid("child"));
+            fixture
+                .ask(json!({"method": "turn.cancel", "session_id": id}))
+                .await;
+            let (_, ended) = turn.end().await;
+            assert_eq!(ended["status"], "cancelled");
+            let (events, ended) = fixture.say(&id, "hello").await;
+            assert_eq!(ended["ok"], true, "{ended}");
+            assert_eq!(joined(&events, "message.delta"), "You said hello");
+            assert_eq!(fixture.requests("interrupt").len(), 1);
+            ends(program).await;
+            ends(child).await;
+            // An open question is answered first, so the next message does not wait for it.
+            let mut turn = fixture
+                .call(json!({"method": "turn.start", "session_id": id, "prompt": "command"}))
+                .await;
+            turn.until("approval.requested").await;
+            fixture
+                .ask(json!({"method": "turn.cancel", "session_id": id}))
+                .await;
+            turn.end().await;
+            let since = std::time::Instant::now();
+            fixture.say(&id, "hello").await;
+            assert!(since.elapsed() < Duration::from_secs(5));
+            let runs = started(&fixture);
+            assert_eq!(
+                option(&runs[1], "--resume"),
+                option(&runs[0], "--session-id")
+            );
+            let program = fixture.pid("pid");
+            assert!(alive(program));
+            fixture
+                .ask(json!({"method": "session.close", "session_id": id}))
+                .await;
+            ends(program).await;
+        });
+    }
+
+    #[test]
+    fn a_message_sent_while_claude_works_reaches_the_running_turn() {
+        run(async {
+            let fixture = Fixture::new(AGENT, CLAUDE);
+            let id = fixture.open(AGENT).await;
+            let mut turn = fixture
+                .call(json!({"method": "turn.start", "session_id": id, "prompt": "steerable"}))
+                .await;
+            turn.until("message.delta").await;
+            fixture
+                .ask(json!({"method": "turn.steer", "session_id": id, "text": "/tmp/plan.md is the plan"}))
+                .await;
+            let (events, ended) = turn.end().await;
+            assert_eq!(ended["ok"], true);
+            assert!(joined(&events, "message.delta").contains("Steered: /tmp/plan.md is the plan"));
+            assert_eq!(fixture.requests("user")[1]["priority"], "next");
+            // Claude would hold a command back until the turn has ended.
+            assert_eq!(fixture.requests("user")[1]["client_composed"], true);
+        });
+    }
+
+    #[test]
+    fn failures_say_what_the_user_can_do() {
+        run(async {
+            let fixture = Fixture::new(AGENT, CLAUDE);
+            let id = fixture.open(AGENT).await;
+            // A level the model does not have gives way to its own, also before the panel read the models.
+            let created = fixture
+                .ask(
+                    json!({"method": "session.create", "workspace": fixture.workspace.path(),
+                    "provider": AGENT, "model": "m-1", "reasoning_effort": "medium"}),
+                )
+                .await;
+            let other = created["result"]["session_id"].as_str().expect("session");
+            let (_, ended) = fixture.say(other, "hello").await;
+            assert_eq!(ended["ok"], true, "{ended}");
+            assert_eq!(option(&started(&fixture)[0], "--effort"), None);
+            for (prompt, code) in [
+                ("limit", "agent-limit:agent-claude:1900000000"),
+                (
+                    "broken",
+                    "agent-error:agent-claude:The request was refused.",
+                ),
+                ("expired", "agent-signed-out:agent-claude"),
+                ("crash", "agent-stopped:agent-claude"),
+            ] {
+                let (events, ended) = fixture.say(&id, prompt).await;
+                assert_eq!(ended["error"], code);
+                assert_eq!(joined(&events, "message.delta"), "");
+            }
+            let (events, _) = fixture.say(&id, "hello").await;
+            assert_eq!(joined(&events, "message.delta"), "You said hello");
+        });
+    }
+
+    #[test]
+    fn a_turn_that_only_retries_ends_by_itself() {
+        run(async {
+            super::super::PATIENCE.set(Duration::from_secs(2));
+            let fixture = Fixture::new(AGENT, CLAUDE);
+            let id = fixture.open(AGENT).await;
+            let (_, ended) = fixture.say(&id, "stuck").await;
+            assert_eq!(ended["error"], "agent-no-answer:agent-claude");
+        });
+    }
+
+    #[test]
+    fn the_account_signs_in_through_claude_code() {
+        run(async {
+            let fixture = Fixture::new(AGENT, CLAUDE);
+            let flag = fixture.programs.path().join("signed-out");
+            std::fs::write(&flag, "").expect("sign out");
+            let account = async || {
+                fixture
+                    .ask(json!({"method": "agents.status", "agent": AGENT}))
+                    .await["result"][0]
+                    .take()
+            };
+            assert_eq!(account().await["signed_in"], false);
+            let (events, ended) = fixture
+                .call(json!({"method": "agents.sign_in", "agent": AGENT}))
+                .await
+                .end()
+                .await;
+            assert_eq!(ended["ok"], true, "{ended}");
+            let page = events[0]["url"].as_str().expect("page");
+            assert!(page.starts_with("https://claude.ai/oauth/authorize?"));
+            let account = account().await;
+            assert_eq!(account["email"], "person@example.com");
+            assert_eq!(
+                account["limits"][0],
+                json!({"minutes": 300, "used": 100.0, "resets": 1_900_000_000})
+            );
+            let models = fixture
+                .ask(json!({"method": "agents.models", "agent": AGENT}))
+                .await;
+            let models = &models["result"]["models"];
+            assert_eq!(models.as_array().expect("models").len(), 1);
+            assert_eq!(models[0]["default"], true);
+            assert_eq!(
+                models[0]["supported_reasoning_levels"],
+                json!(["low", "high"])
+            );
+            fixture
+                .ask(json!({"method": "agents.sign_out", "agent": AGENT}))
+                .await;
+            assert!(flag.exists());
+        });
+    }
+
+    #[test]
+    fn desktop_tools_answer_only_this_chats_program() {
+        run(async {
+            let fixture = Fixture::new(AGENT, CLAUDE);
             let id = fixture.open(AGENT).await;
             let (events, ended) = fixture.say(&id, "tools").await;
             assert_eq!(ended["ok"], true);

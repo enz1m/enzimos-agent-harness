@@ -6,6 +6,7 @@
 //! puts its permission requests to the user and stops it. It never reads the
 //! program's credentials.
 mod bridge;
+mod claude;
 mod codex;
 mod process;
 
@@ -31,15 +32,17 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum AgentId {
     Codex,
+    Claude,
 }
 
 impl AgentId {
-    pub(crate) const ALL: [Self; 1] = [Self::Codex];
+    pub(crate) const ALL: [Self; 2] = [Self::Codex, Self::Claude];
 
     /// The provider name in the configuration and in saved chats.
     pub(crate) fn id(self) -> &'static str {
         match self {
             Self::Codex => "agent-codex",
+            Self::Claude => "agent-claude",
         }
     }
 
@@ -50,6 +53,7 @@ impl AgentId {
     fn name(self) -> &'static str {
         match self {
             Self::Codex => "Codex",
+            Self::Claude => "Claude Code",
         }
     }
 
@@ -57,12 +61,14 @@ impl AgentId {
     fn oldest(self) -> [u64; 3] {
         match self {
             Self::Codex => [0, 156, 0],
+            Self::Claude => [2, 1, 280],
         }
     }
 
     fn program(self) -> &'static str {
         match self {
             Self::Codex => "codex",
+            Self::Claude => "claude",
         }
     }
 
@@ -72,6 +78,7 @@ impl AgentId {
             Self::Codex => {
                 "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh"
             }
+            Self::Claude => "curl -fsSL https://claude.ai/install.sh | bash",
         }
     }
 }
@@ -170,12 +177,14 @@ enum Start {
 
 enum Program {
     Codex(codex::Codex),
+    Claude(claude::Claude),
 }
 
 impl Program {
     async fn start(agent: AgentId, path: &Path, turn: &Turn<'_>) -> Result<Self> {
         Ok(match agent {
             AgentId::Codex => Self::Codex(codex::Codex::start(path, turn).await?),
+            AgentId::Claude => Self::Claude(claude::Claude::start(path, turn)?),
         })
     }
 
@@ -184,18 +193,21 @@ impl Program {
         self.peer().healthy()
             && match self {
                 Self::Codex(codex) => codex.fits(turn),
+                Self::Claude(claude) => claude.fits(turn),
             }
     }
 
     async fn turn(&mut self, turn: &mut Turn<'_>) -> Result<Option<u64>> {
         match self {
             Self::Codex(codex) => codex.turn(turn).await,
+            Self::Claude(claude) => claude.turn(turn).await,
         }
     }
 
     fn peer(&self) -> &Peer {
         match self {
             Self::Codex(codex) => &codex.peer,
+            Self::Claude(claude) => &claude.peer,
         }
     }
 
@@ -203,6 +215,7 @@ impl Program {
     async fn interrupt(&mut self) -> bool {
         match self {
             Self::Codex(codex) => codex.interrupt().await,
+            Self::Claude(claude) => claude.interrupt().await,
         }
     }
 }
@@ -457,7 +470,9 @@ pub(crate) async fn run(session: &Shared, agents: &Agents, request: Request<'_>)
             .slot
             .as_deref_mut()
             .ok_or_else(|| error(agent, "stopped"))?;
-        let known = agents.known(agent, &model, effort.is_some()).await;
+        // Claude is also told whether to think, which not every model accepts.
+        let ask = effort.is_some() || agent == AgentId::Claude;
+        let known = agents.known(agent, &model, ask).await;
         let mut turn = Turn {
             session,
             record: Record::new(session),
@@ -859,6 +874,32 @@ fn real(folder: &Path, path: &str) -> Option<PathBuf> {
     crate::tools::resolved_protected(&path).ok()
 }
 
+/// The paths a tool call's arguments name.
+fn named_paths(input: &Value) -> Vec<&str> {
+    let mut paths = Vec::new();
+    for (key, value) in input.as_object().into_iter().flatten() {
+        let key = key.to_ascii_lowercase();
+        let has = |parts: &[&str]| parts.iter().any(|part| key.contains(part));
+        let pattern = has(&["pattern", "glob"]);
+        let place = has(&["path", "file", "dir", "folder", "root", "cwd"]);
+        let texts = value.as_str().into_iter().chain(
+            value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str),
+        );
+        paths.extend(texts.filter(|text| {
+            if pattern {
+                text.starts_with(['/', '~']) || text.split('/').any(|part| part == "..")
+            } else {
+                place || has(&["uri", "url"]) && text.starts_with("file://")
+            }
+        }));
+    }
+    paths
+}
+
 /// Sign-ins, keys and password stores, which a program reaches only when the
 /// user agrees, whatever the approval mode.
 struct Private(Vec<PathBuf>);
@@ -870,6 +911,7 @@ impl Private {
         // A program works with its own folder all the time.
         let own: &[&str] = match agent {
             AgentId::Codex => &[".codex"],
+            AgentId::Claude => &[".claude", ".claude.json"],
         };
         let home = crate::service::home();
         let mut paths = Vec::new();
@@ -1195,6 +1237,7 @@ impl Agents {
         }
         let account = match agent {
             AgentId::Codex => codex::account(&program).await,
+            AgentId::Claude => claude::account(&program).await,
         };
         match account {
             Ok(account) => {
@@ -1217,6 +1260,7 @@ impl Agents {
         let program = self.usable(agent).await?;
         let models = match agent {
             AgentId::Codex => codex::models(&program).await?,
+            AgentId::Claude => claude::models(&program).await?,
         };
         let models = json!({"models": models});
         self.models
@@ -1268,6 +1312,7 @@ impl Agents {
                 let program = self.usable(agent).await?;
                 match agent {
                     AgentId::Codex => codex::sign_in(&program, link).await?,
+                    AgentId::Claude => claude::sign_in(&program, &self.runtime(), link).await?,
                 }
                 self.models.borrow_mut().remove(&agent);
                 Ok(json!({"signed_in": true}))
@@ -1277,6 +1322,7 @@ impl Agents {
                 let program = self.program(agent)?;
                 match agent {
                     AgentId::Codex => codex::sign_out(&program).await?,
+                    AgentId::Claude => claude::sign_out(&program).await?,
                 }
                 self.models.borrow_mut().remove(&agent);
                 Ok(json!({"signed_in": false}))

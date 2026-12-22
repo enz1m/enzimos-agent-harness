@@ -212,8 +212,8 @@ no successful tool action is automatically replayed during resume.
 
 ## Agent accounts
 
-A provider named `agent-codex` answers a chat with the user's own Codex program
-and account. The program signs in, keeps its credentials, talks to its own
+A provider named `agent-codex` or `agent-claude` answers a chat with the user's
+own Codex or Claude Code program and account. The program signs in, keeps its credentials, talks to its own
 service and runs its own tools. The harness starts it in a user scope, streams
 what it reports, asks the user for its permissions and ends every process it
 started. The provider must be listed in `providers`. `agent_programs` can map a
@@ -233,7 +233,8 @@ provider to an absolute program path.
 Sessions use the same methods and events as other providers. `ask` lets the
 program read and asks before it changes files, runs commands or uses the
 network. `workspace_edits` allows file changes in the workspace. `full_send`
-turns the program's sandbox off, and flagged commands still ask once. Approvals
+turns the program's sandbox off, and flagged commands still ask once. Permission
+rules in the user's own settings for the program apply; the workspace's do not. Approvals
 have no time limit. "For this session" covers the same request again: the same
 command, files or network host. A flagged command or an edit outside the
 workspace asks every time, and so does anything that reaches sign-ins, keys or
