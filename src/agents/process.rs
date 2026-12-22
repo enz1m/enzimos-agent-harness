@@ -605,28 +605,96 @@ impl Drop for Opener {
     }
 }
 
-/// Runs a vendor's official installer for this user and checks the result.
-pub(super) async fn install(agent: AgentId, script: &str) -> Result<()> {
-    let launch = Launch::new("/bin/sh", &["-c", script]);
-    let (code, _) = launch
+/// Whether `program` is the copy the vendor's own installer keeps for this user.
+/// Its updater must not touch any other copy.
+pub(super) fn own_copy(agent: AgentId, program: &Path, home: &Path) -> bool {
+    let link = home.join(".local/bin").join(agent.program());
+    let (Ok(real), Ok(home)) = (link.canonicalize(), home.canonicalize()) else {
+        return false;
+    };
+    program == link
+        && match agent {
+            AgentId::Codex => real.starts_with(home.join(".codex/packages/standalone")),
+            AgentId::Claude => real.starts_with(home.join(".local/share/claude/versions")),
+            AgentId::Antigravity => real == home.join(".local/bin").join(agent.program()),
+        }
+}
+
+/// Runs a vendor's own installer or updater for this user.
+pub(super) async fn set_up(agent: AgentId, failed: &str, script: &str) -> Result<()> {
+    let launch = Launch::new("/bin/sh", &["-c", &format!("{{ {script}; }} 2>&1")]);
+    let (code, said) = launch
         .output(Duration::from_secs(15 * 60))
         .await
-        .map_err(|_| super::error(agent, "install-failed"))?;
+        .map_err(|_| super::error(agent, failed))?;
     if code != Some(0) {
         return fail(&format!(
-            "agent-install-failed:{}:{}",
+            "agent-{failed}:{}:{}",
             agent.id(),
-            code.map_or_else(String::new, |code| code.to_string())
+            last_words(&said)
         ));
     }
     Ok(())
 }
 
-/// Whether a `--version` answer is older than `oldest`.
-pub(super) fn outdated(version: &str, oldest: [u64; 3]) -> bool {
+/// The version the vendor publishes for this computer.
+pub(super) async fn latest(agent: AgentId) -> Option<String> {
+    let arm = cfg!(target_arch = "aarch64");
+    let page = match agent {
+        AgentId::Codex => "https://releases.openai.com/codex/channels/latest",
+        AgentId::Claude => "https://downloads.claude.ai/claude-code-releases/latest",
+        AgentId::Antigravity if arm => {
+            "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_arm64.json"
+        }
+        AgentId::Antigravity => {
+            "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json"
+        }
+    };
+    let mut response = reqwest::Client::builder()
+        .https_only(true)
+        .timeout(Duration::from_secs(8))
+        .build()
+        .ok()?
+        .get(page)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let mut text = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        text.extend_from_slice(&chunk);
+        if text.len() > 1024 * 1024 {
+            return None;
+        }
+    }
+    let text = String::from_utf8(text).ok()?;
+    let version = match agent {
+        AgentId::Claude => text,
+        AgentId::Codex => serde_json::from_str::<Value>(&text).ok()?["tag_name"]
+            .as_str()?
+            .strip_prefix("rust-v")?
+            .to_owned(),
+        AgentId::Antigravity => serde_json::from_str::<Value>(&text).ok()?["version"]
+            .as_str()?
+            .to_owned(),
+    };
+    let version = version.trim();
+    // Only plain releases: no preview is offered as an update.
+    (version.split('.').count() == 3 && version.split('.').all(|part| part.parse::<u64>().is_ok()))
+        .then(|| version.to_owned())
+}
+
+/// The three numbers of a version.
+pub(super) fn numbers(version: &str) -> [u64; 3] {
     let mut parts = version.split(|c: char| !c.is_ascii_digit());
     let mut part = || parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-    [part(), part(), part()] < oldest
+    [part(), part(), part()]
+}
+
+/// Whether a `--version` answer is older than `oldest`.
+pub(super) fn outdated(version: &str, oldest: [u64; 3]) -> bool {
+    numbers(version) < oldest
 }
 
 /// The installed program's version, from its `--version` output.

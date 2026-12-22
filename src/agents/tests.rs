@@ -225,6 +225,24 @@ fn a_command_reaches_protected_files_from_its_folder() {
 }
 
 #[test]
+fn only_the_vendors_own_copy_is_updated() {
+    use super::{AgentId, process::own_copy};
+    let home = private();
+    let bin = home.path().join(".local/bin");
+    let release = home.path().join(".local/share/claude/versions/2.1.300");
+    std::fs::create_dir_all(&bin).expect("folder");
+    std::fs::create_dir_all(release.parent().expect("parent")).expect("folder");
+    std::fs::write(&release, "").expect("program");
+    let own = |agent, name: &str| own_copy(agent, &bin.join(name), home.path());
+    std::os::unix::fs::symlink(&release, bin.join("claude")).expect("link");
+    assert!(own(AgentId::Claude, "claude"));
+    // Another installer's link in the same folder, and a copy elsewhere on the path.
+    std::os::unix::fs::symlink(&release, bin.join("codex")).expect("link");
+    assert!(!own(AgentId::Codex, "codex"));
+    assert!(!own_copy(AgentId::Claude, &release, home.path()));
+}
+
+#[test]
 fn an_agent_without_a_chosen_folder_works_in_the_documents() {
     let home = std::path::Path::new("/home/me");
     for (named, folder) in [

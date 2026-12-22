@@ -22,7 +22,7 @@ use process::Peer;
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{HashMap, hash_map::Entry},
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -106,6 +106,15 @@ pub(crate) fn failure(agent: AgentId, message: &str) -> ToolError {
         .take(600)
         .collect::<String>();
     ToolError(format!("agent-error:{}:{}", agent.id(), message.trim()))
+}
+
+/// The program is a copy the user installed in another way.
+fn foreign(agent: AgentId, program: &Path) -> ToolError {
+    ToolError(format!(
+        "agent-foreign:{}:{}",
+        agent.id(),
+        program.display()
+    ))
 }
 
 /// The plan's limit was reached; `resets` is in seconds since the epoch.
@@ -480,6 +489,9 @@ pub(crate) async fn run(session: &Shared, agents: &Agents, request: Request<'_>)
         text = format!("{}\n\n{text}", request.skills);
     }
     let work = async {
+        if agents.busy.borrow().get(&agent) == Some(&true) {
+            return Err(error(agent, "updating"));
+        }
         let program = agents.usable(agent).await?;
         let held = lease
             .slot
@@ -1108,7 +1120,10 @@ pub(crate) struct Agents {
     /// Paths the harness keeps its own tools away from.
     protected: Vec<PathBuf>,
     runtime: RefCell<PathBuf>,
-    busy: RefCell<HashSet<AgentId>>,
+    /// The programs an operation is changing; true while their files change.
+    busy: RefCell<HashMap<AgentId, bool>>,
+    /// The newest published versions, with when they were asked for.
+    latest: RefCell<HashMap<AgentId, (Instant, Option<String>)>>,
     models: RefCell<HashMap<AgentId, (Instant, Value)>>,
     /// Shared with the programs started since the account last changed.
     current: RefCell<HashMap<AgentId, Rc<Cell<bool>>>>,
@@ -1127,6 +1142,8 @@ impl Drop for Busy<'_> {
 /// How long a chat's program stays ready for another message.
 pub(crate) const IDLE: Duration = Duration::from_secs(30 * 60);
 const MODELS_AGE: Duration = Duration::from_secs(10 * 60);
+/// How long a published version is taken as the newest.
+const LATEST_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// One account's state for Settings.
 #[derive(Default)]
@@ -1151,6 +1168,7 @@ impl Agents {
             state: state.to_path_buf(),
             protected: protected.to_vec(),
             busy: RefCell::default(),
+            latest: RefCell::default(),
             models: RefCell::default(),
             current: RefCell::default(),
             versions: RefCell::default(),
@@ -1232,16 +1250,44 @@ impl Agents {
             .cloned()
     }
 
-    fn hold(&self, agent: AgentId) -> Result<Busy<'_>> {
-        if !self.busy.borrow_mut().insert(agent) {
-            return Err(error(agent, "busy"));
+    fn hold(&self, agent: AgentId, files: bool) -> Result<Busy<'_>> {
+        match self.busy.borrow_mut().entry(agent) {
+            Entry::Occupied(_) => Err(error(agent, "busy")),
+            Entry::Vacant(free) => {
+                free.insert(files);
+                Ok(Busy(self, agent))
+            }
         }
-        Ok(Busy(self, agent))
+    }
+
+    /// Whether the vendor's own installer keeps `program`.
+    fn own(agent: AgentId, program: &Path) -> bool {
+        std::env::var_os("HOME")
+            .is_some_and(|home| process::own_copy(agent, program, Path::new(&home)))
+    }
+
+    /// The newest published version, when it is newer than `version`.
+    async fn newer(&self, agent: AgentId, version: &str) -> Option<String> {
+        let known = self.latest.borrow().get(&agent).cloned();
+        let latest = match known {
+            Some((asked, latest)) if asked.elapsed() < LATEST_AGE => latest,
+            _ => {
+                let latest = process::latest(agent).await;
+                // A computer without a connection asks again.
+                if latest.is_some() {
+                    self.latest
+                        .borrow_mut()
+                        .insert(agent, (Instant::now(), latest.clone()));
+                }
+                latest
+            }
+        }?;
+        (process::numbers(&latest) > process::numbers(version)).then_some(latest)
     }
 
     async fn status(&self, agent: AgentId) -> Value {
         let mut row = json!({"agent": agent.id(), "name": agent.name(), "installed": false,
-            "busy": self.busy.borrow().contains(&agent)});
+            "busy": self.busy.borrow().contains_key(&agent)});
         let Ok(program) = self.program(agent) else {
             return row;
         };
@@ -1250,19 +1296,34 @@ impl Agents {
             return row;
         };
         row["installed"] = json!(true);
+        let own = Self::own(agent, &program);
+        row["path"] = json!(program);
+        row["own"] = json!(own);
         if process::outdated(&version, agent.oldest()) {
             row["outdated"] = json!(true);
             row["error"] = json!(error(agent, "outdated").0);
         }
-        row["version"] = json!(version);
+        row["version"] = json!(version.clone());
+        let newer = async {
+            if own {
+                self.newer(agent, &version).await
+            } else {
+                None
+            }
+        };
         if row["outdated"] == true {
+            row["update"] = json!(newer.await);
             return row;
         }
-        let account = match agent {
-            AgentId::Codex => codex::account(&program).await,
-            AgentId::Claude => claude::account(&program).await,
-            AgentId::Antigravity => antigravity::account(&program, &self.state).await,
+        let account = async {
+            match agent {
+                AgentId::Codex => codex::account(&program).await,
+                AgentId::Claude => claude::account(&program).await,
+                AgentId::Antigravity => antigravity::account(&program, &self.state).await,
+            }
         };
+        let (newer, account) = tokio::join!(newer, account);
+        row["update"] = json!(newer);
         match account {
             Ok(account) => {
                 row["signed_in"] = json!(account.signed_in);
@@ -1295,21 +1356,48 @@ impl Agents {
     }
 
     async fn install(&self, agent: AgentId) -> Result<Value> {
-        let _busy = self.hold(agent)?;
-        let version = match self.usable(agent).await {
-            Ok(program) => self.version(&program).await,
-            Err(_) => {
-                process::install(agent, agent.installer()).await?;
-                let program = self.usable(agent).await.map_err(|problem| {
-                    if problem == error(agent, "not-installed") {
-                        error(agent, "does-not-start")
-                    } else {
-                        problem
-                    }
-                })?;
-                self.version(&program).await
+        let _busy = self.hold(agent, true)?;
+        match self.usable(agent).await {
+            Ok(program) => return Ok(json!({"version": self.version(&program).await})),
+            Err(problem) if problem == error(agent, "outdated") => {
+                return self.renew(agent).await;
             }
-        };
+            Err(_) => {}
+        }
+        if let Ok(program) = self.program(agent)
+            && !Self::own(agent, &program)
+        {
+            return Err(foreign(agent, &program));
+        }
+        process::set_up(agent, "install-failed", agent.installer()).await?;
+        let program = self.usable(agent).await.map_err(|problem| {
+            if problem == error(agent, "not-installed") {
+                error(agent, "does-not-start")
+            } else {
+                problem
+            }
+        })?;
+        Ok(json!({"version": self.version(&program).await}))
+    }
+
+    /// Runs the program's own updater.
+    async fn renew(&self, agent: AgentId) -> Result<Value> {
+        let program = self.program(agent)?;
+        if !Self::own(agent, &program) {
+            return Err(foreign(agent, &program));
+        }
+        let before = self.version(&program).await.unwrap_or_default();
+        let path = program.to_string_lossy().replace('\'', "'\\''");
+        process::set_up(agent, "update-failed", &format!("'{path}' update")).await?;
+        self.versions.borrow_mut().clear();
+        self.models.borrow_mut().remove(&agent);
+        let version = self
+            .version(&program)
+            .await
+            .ok_or_else(|| error(agent, "does-not-start"))?;
+        if version == before && self.newer(agent, &version).await.is_some() {
+            return Err(error(agent, "update-failed"));
+        }
         Ok(json!({"version": version}))
     }
 
@@ -1332,8 +1420,12 @@ impl Agents {
         match method {
             "agents.models" => self.models(agent).await,
             "agents.install" => self.install(agent).await,
+            "agents.update" => {
+                let _busy = self.hold(agent, true)?;
+                self.renew(agent).await
+            }
             "agents.sign_in" => {
-                let _busy = self.hold(agent)?;
+                let _busy = self.hold(agent, false)?;
                 let program = self.usable(agent).await?;
                 match agent {
                     AgentId::Codex => codex::sign_in(&program, link).await?,
@@ -1349,7 +1441,7 @@ impl Agents {
                 Ok(json!({"signed_in": true}))
             }
             "agents.sign_out" => {
-                let _busy = self.hold(agent)?;
+                let _busy = self.hold(agent, false)?;
                 let program = self.program(agent)?;
                 match agent {
                     AgentId::Codex => codex::sign_out(&program).await?,

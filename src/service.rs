@@ -1104,6 +1104,13 @@ impl Service {
             request["method"] == "agents.sign_in",
             request["method"] == "agents.sign_out",
         );
+        let changes = request["method"] == "agents.install" || request["method"] == "agents.update";
+        if let Some(agent) = agent.filter(|_| changes) {
+            if self.running_agents().any(|running| running == agent) {
+                return Err(crate::agents::error(agent, "in-use"));
+            }
+            self.stop_agent(agent, false);
+        }
         if let Some(agent) = agent.filter(|_| signs_out) {
             self.stop_agent(agent, true);
         }
@@ -1126,6 +1133,18 @@ impl Service {
             self.stop_agent(agent, signs_out);
         }
         Self::send(writer, &json!({"ok": true, "result": result})).await
+    }
+
+    /// The agent of each chat that is being answered by one.
+    fn running_agents(&self) -> impl Iterator<Item = AgentId> {
+        let sessions = self.sessions.borrow();
+        let running: Vec<_> = self
+            .busy
+            .borrow()
+            .iter()
+            .filter_map(|id| AgentId::of(&sessions.get(id)?.borrow().provider))
+            .collect();
+        running.into_iter()
     }
 
     /// Ends the programs that use an account the user has changed.
@@ -1289,10 +1308,8 @@ impl Service {
                     } else {
                         NO_WORKSPACE_INSTRUCTIONS
                     };
-                    let mut instructions = vec![format!(
-                        "{} {base}",
-                        crate::local::DESKTOP_CONTEXT
-                    )];
+                    let mut instructions =
+                        vec![format!("{} {base}", crate::local::DESKTOP_CONTEXT)];
                     for choice in selected {
                         let valid = choice.as_object().is_some_and(|c| {
                             c.len() == 2 && c.contains_key("name") && c.contains_key("sha256")

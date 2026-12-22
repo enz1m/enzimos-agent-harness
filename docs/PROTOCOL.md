@@ -222,11 +222,16 @@ provider to an absolute program path.
 - `agents.status`: optional `agent`. Returns one row per program with `agent`,
   `name`, `installed`, `version`, `busy`, `signed_in`, `email`, `plan`, `limits`
   (`minutes`, `used` percent, `resets` in Unix seconds, and `models` where a
-  limit covers only those), `outdated` and `error`.
+  limit covers only those), `path`, `own` when the vendor's installer keeps that
+  copy, `update` with a newer published version of such a copy, `outdated` and
+  `error`.
 - `agents.models`: `agent`. Returns `models` with `id`, `name`, `default`,
   `supported_reasoning_levels`, `default_reasoning_level` and `images`.
 - `agents.install`: `agent`. Runs the vendor's installer for this user, unless
   a recent enough program is already there.
+- `agents.update`: `agent`. Runs the program's own updater. Any other copy than
+  the vendor's installer keeps is refused with `agent-foreign`. Installing and
+  updating are refused with `agent-in-use` while a chat uses the program.
 - `agents.sign_in`: `agent`, and for `agent-claude` an optional `account`:
   `subscription`, `console` or `sso`. Streams `{event: {type: "sign_in.page", url}}` and
   replies once the program reports the result. Closing the connection cancels it.
