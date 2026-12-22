@@ -181,7 +181,7 @@ pub(super) async fn models(program: &Path) -> Result<Vec<Value>> {
             } else {
                 json!([])
             };
-            json!({"id": row["value"], "name": row["displayName"], "default": chosen,
+            json!({"id": row["value"], "name": row["displayName"], "description": row["description"], "default": chosen,
                 "supported_reasoning_levels": levels, "default_reasoning_level": null, "images": true,
                 "adaptive_thinking": row["supportsAdaptiveThinking"]})
         })

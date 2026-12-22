@@ -152,7 +152,7 @@ pub(super) async fn models(program: &Path) -> Result<Vec<Value>> {
             let images = model["inputModalities"]
                 .as_array()
                 .is_none_or(|kinds| kinds.contains(&json!("image")));
-            json!({"id": model["model"], "name": model["displayName"], "default": model["isDefault"],
+            json!({"id": model["model"], "name": model["displayName"], "description": model["description"], "default": model["isDefault"],
                 "supported_reasoning_levels": levels, "default_reasoning_level": model["defaultReasoningEffort"], "images": images})
         })
         .collect())
