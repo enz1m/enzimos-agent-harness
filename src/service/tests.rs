@@ -111,6 +111,72 @@ async fn approval_requested(fixture: &Fixture, id: &str) -> Value {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn follow_ups_come_only_from_an_online_model_after_a_finished_answer() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for (provider, expected) in [
+                ("online-fixture", json!([
+                    {"kind": "calendar", "text": "Add the deposit"},
+                    {"kind": "chat", "text": "Write to Inês"},
+                ])),
+                ("local", json!([])),
+            ] {
+                let (fixture, seen) = start(
+                    json!({}),
+                    vec![
+                        runtime::assistant("The deposit is due on Monday.", vec![]),
+                        runtime::assistant(
+                            "Title: Lisbon weekend\n- Calendar: Add the deposit\n\"Write to Inês\"\nA third line that is dropped",
+                            vec![],
+                        ),
+                    ],
+                )
+                .await;
+                let id = request(
+                    &fixture.socket,
+                    json!({"method": "session.create", "workspace": fixture.workspace.path(), "provider": provider, "model": "m"}),
+                )
+                .await[0]["result"]["session_id"]
+                    .clone();
+                request(
+                    &fixture.socket,
+                    json!({"method": "turn.start", "session_id": id, "prompt": "What is open?"}),
+                )
+                .await;
+                let revision = request(
+                    &fixture.socket,
+                    json!({"method": "session.export", "session_id": id}),
+                )
+                .await[0]["result"]["last_turn_revision"]
+                    .clone();
+                let stale = request(
+                    &fixture.socket,
+                    json!({"method": "turn.suggest", "session_id": id, "revision": 0}),
+                )
+                .await;
+                assert_eq!(stale[0]["result"]["prompts"], json!([]));
+                let asked = seen.borrow().len();
+                let next = request(
+                    &fixture.socket,
+                    json!({"method": "turn.suggest", "session_id": id, "revision": revision}),
+                )
+                .await;
+                assert_eq!(next[0]["result"]["prompts"], expected);
+                assert_eq!(
+                    next[0]["result"]["title"].as_str(),
+                    (provider != "local").then_some("Lisbon weekend")
+                );
+                assert_eq!(
+                    seen.borrow().len() - asked,
+                    usize::from(provider != "local")
+                );
+                assert!(seen.borrow().last().unwrap()["tools"].is_null() == (provider != "local"));
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn cloud_workspace_file_reads_require_once_only_consent() {
     tokio::task::LocalSet::new()
         .run_until(async {
