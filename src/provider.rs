@@ -177,6 +177,8 @@ pub type Delta = std::rc::Rc<dyn Fn(&str, &str)>;
 /// `chat.completion.chunk`) into the one assistant message it describes.
 #[derive(Default)]
 pub struct Assembler {
+    /// The start of a local reply that may still turn out to be reasoning.
+    held: Option<String>,
     line: Vec<u8>,
     content: String,
     reasoning: String,
@@ -187,7 +189,36 @@ pub struct Assembler {
     pub done: bool,
 }
 
+// With thinking turned off, the on-device model can still reason aloud before a
+// chat's first answer. Such text always opens this way and ends in a bare tag.
+const REASONING_OPENING: &str = "The user ";
+const REASONING_END: &str = "</think>";
+
 impl Assembler {
+    fn new(local: bool) -> Self {
+        Self {
+            held: local.then(String::new),
+            ..Self::default()
+        }
+    }
+
+    /// Splits new content into the reasoning and answer text that can be shown now.
+    fn answer(&mut self, text: &str) -> (String, String) {
+        let Some(mut held) = self.held.take() else {
+            return (String::new(), text.to_owned());
+        };
+        held.push_str(text);
+        let start = held.trim_start();
+        if !start.starts_with(REASONING_OPENING) && !REASONING_OPENING.starts_with(start) {
+            return (String::new(), held);
+        }
+        if let Some((reasoning, answer)) = held.split_once(REASONING_END) {
+            return (reasoning.to_owned(), answer.trim_start().to_owned());
+        }
+        self.held = Some(held);
+        (String::new(), String::new())
+    }
+
     /// Feed received bytes; returns the reasoning and content text they added.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<(String, String)> {
         let (mut reasoning, mut content) = (String::new(), String::new());
@@ -230,9 +261,11 @@ impl Assembler {
                 }
             }
             if let Some(text) = delta["content"].as_str() {
-                self.content.push_str(text);
-                content.push_str(text);
                 self.bytes += text.len();
+                let (thought, text) = self.answer(text);
+                reasoning.push_str(&thought);
+                self.content.push_str(&text);
+                content.push_str(&text);
             }
             for call in delta["tool_calls"].as_array().into_iter().flatten() {
                 let index = call["index"]
@@ -265,7 +298,8 @@ impl Assembler {
     }
 
     /// The assistant message the stream described; reasoning stays out of it.
-    pub fn finish(self) -> Value {
+    pub fn finish(mut self) -> Value {
+        self.content.extend(self.held.take());
         let mut message = json!({"role": "assistant", "content": if self.content.is_empty() && !self.calls.is_empty() { Value::Null } else { json!(self.content) }});
         if !self.calls.is_empty() {
             message["tool_calls"] = Value::Array(self.calls);
@@ -474,7 +508,7 @@ impl Gateway {
                 .get("content-type")
                 .is_some_and(|t| t.starts_with("text/event-stream"));
             if streamed {
-                let mut assembler = Assembler::default();
+                let mut assembler = Assembler::new(local);
                 read_body_with(&mut reader, &headers, LIMIT, &mut |bytes| {
                     let (reasoning, content) = assembler.feed(bytes)?;
                     if !reasoning.is_empty() {
@@ -520,6 +554,40 @@ mod tests {
 
     fn chunked() -> std::collections::HashMap<String, String> {
         [("transfer-encoding".to_owned(), "chunked".to_owned())].into()
+    }
+
+    #[test]
+    fn unmarked_local_reasoning_is_kept_out_of_the_answer() {
+        let reply = |parts: &[&str]| {
+            let mut stream = Assembler::new(true);
+            let mut shown = (String::new(), String::new());
+            for part in parts {
+                let chunk = json!({"choices": [{"delta": {"content": part}}]});
+                let (reasoning, content) = stream
+                    .feed(format!("data: {chunk}\n\n").as_bytes())
+                    .unwrap();
+                shown.0 += &reasoning;
+                shown.1 += &content;
+            }
+            (shown.0, shown.1, stream.finish()["content"].clone())
+        };
+        assert_eq!(
+            reply(&[
+                "The",
+                " user asks 2+2. No tool needed.",
+                "</think>",
+                "Four."
+            ]),
+            (
+                "The user asks 2+2. No tool needed.".into(),
+                "Four.".into(),
+                json!("Four.")
+            )
+        );
+        let real = "The user guide is in Help.";
+        assert_eq!(reply(&["The user", " guide is in Help."]).2, json!(real));
+        let tag = "The </think> tag ends reasoning.";
+        assert_eq!(reply(&[tag]).1, tag);
     }
 
     #[test]
