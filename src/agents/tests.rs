@@ -846,11 +846,12 @@ mod claude {
             };
             assert_eq!(account().await["signed_in"], false);
             let (events, ended) = fixture
-                .call(json!({"method": "agents.sign_in", "agent": AGENT}))
+                .call(json!({"method": "agents.sign_in", "agent": AGENT, "account": "console"}))
                 .await
                 .end()
                 .await;
             assert_eq!(ended["ok"], true, "{ended}");
+            assert_eq!(fixture.requests("login"), [json!(["--console"])]);
             let page = events[0]["url"].as_str().expect("page");
             assert!(page.starts_with("https://claude.ai/oauth/authorize?"));
             let account = account().await;

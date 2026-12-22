@@ -8,7 +8,7 @@ use super::{
     process::{Dialect, Launch, Messages, Opener, Peer},
 };
 use crate::{
-    Result, ToolError,
+    Result, ToolError, fail,
     runtime::{self, ApprovalMode, Shared},
 };
 use futures_util::{StreamExt, future::LocalBoxFuture, stream::FuturesUnordered};
@@ -218,7 +218,19 @@ fn sign_in_page(link: &str) -> Option<String> {
 
 /// Signs in through the program's own browser flow. A stand-in browser records
 /// the page the program opens; the program receives and keeps the result.
-pub(super) async fn sign_in(program: &Path, folder: &Path, link: impl Fn(&str)) -> Result<()> {
+/// `account` is the kind of account to sign in to, a subscription by default.
+pub(super) async fn sign_in(
+    program: &Path,
+    folder: &Path,
+    account: Option<&str>,
+    link: impl Fn(&str),
+) -> Result<()> {
+    let option = match account {
+        None | Some("subscription") => "--claudeai",
+        Some("console") => "--console",
+        Some("sso") => "--sso",
+        Some(_) => return fail("unknown account type"),
+    };
     let unfinished = || {
         failure(
             AGENT,
@@ -226,7 +238,7 @@ pub(super) async fn sign_in(program: &Path, folder: &Path, link: impl Fn(&str)) 
         )
     };
     let browser = Opener::new(folder, "browser").ok_or_else(unfinished)?;
-    let mut launch = launch(program, &["auth", "login", "--claudeai"].map(str::to_owned));
+    let mut launch = launch(program, &["auth", "login", option].map(str::to_owned));
     launch
         .environment
         .push(("BROWSER", browser.program().to_string_lossy().into_owned()));

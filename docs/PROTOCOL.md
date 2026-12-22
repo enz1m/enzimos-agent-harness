@@ -227,7 +227,8 @@ provider to an absolute program path.
   `supported_reasoning_levels`, `default_reasoning_level` and `images`.
 - `agents.install`: `agent`. Runs the vendor's installer for this user, unless
   a recent enough program is already there.
-- `agents.sign_in`: `agent`. Streams `{event: {type: "sign_in.page", url}}` and
+- `agents.sign_in`: `agent`, and for `agent-claude` an optional `account`:
+  `subscription`, `console` or `sso`. Streams `{event: {type: "sign_in.page", url}}` and
   replies once the program reports the result. Closing the connection cancels it.
 - `agents.sign_out`: `agent`.
 

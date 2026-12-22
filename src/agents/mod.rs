@@ -1337,7 +1337,10 @@ impl Agents {
                 let program = self.usable(agent).await?;
                 match agent {
                     AgentId::Codex => codex::sign_in(&program, link).await?,
-                    AgentId::Claude => claude::sign_in(&program, &self.runtime(), link).await?,
+                    AgentId::Claude => {
+                        let account = request["account"].as_str();
+                        claude::sign_in(&program, &self.runtime(), account, link).await?;
+                    }
                     AgentId::Antigravity => {
                         antigravity::sign_in(&program, &self.state, &self.runtime(), link).await?;
                     }

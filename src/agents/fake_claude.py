@@ -24,6 +24,7 @@ if args[:1] == ["auth"]:
     if args[1] == "logout":
         open(OUT, "w").close()
         sys.exit()
+    note({"method": "login", "params": args[2:]})
     back = "http%3A%2F%2Flocalhost%3A4545%2Fcallback"
     subprocess.run([os.environ["BROWSER"], "https://claude.ai/oauth/authorize?code=true&redirect_uri=" + back])
     time.sleep(1)
