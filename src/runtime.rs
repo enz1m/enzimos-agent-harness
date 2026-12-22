@@ -151,15 +151,19 @@ const CORRECTABLE: &[(&str, &str)] = &[
     ),
     (
         "workspace path unavailable",
-        "no such file or folder in the workspace; call files_list with a null path to see what is there",
+        "That file or folder is not available in the workspace.",
     ),
     (
         "workspace text file unavailable",
-        "not a readable text file in the workspace; call files_list with a null path to see what is there",
+        "That file could not be read as text.",
     ),
     (
         "workspace folder unavailable",
-        "no such folder in the workspace; call files_list with a null path to see what is there",
+        "That folder is not available in the workspace.",
+    ),
+    (
+        "attached file unavailable",
+        "That attached file is not available in this conversation.",
     ),
     (crate::mcp::INSPECT_FIRST, crate::mcp::INSPECT_FIRST),
     (desktop::UNAVAILABLE, desktop::UNAVAILABLE),
@@ -849,6 +853,37 @@ async fn approval(
     allowed
 }
 
+// Attachments use an explicit `attachment:<n>/<name>` reference so plain names always
+// address the workspace without shadowing root files.
+fn attached_text_file(session: &Shared, path: &str) -> Option<Result<Value>> {
+    if !path.starts_with(crate::attachment::REF_PREFIX) {
+        return None;
+    }
+    let Some((target_id, target_name)) = crate::attachment::parse_reference(path) else {
+        return Some(fail("attached file unavailable"));
+    };
+    let state = session.borrow();
+    let mut id = 1usize;
+    for message in &state.messages {
+        let Some(files) = message["attachments"].as_array() else {
+            continue;
+        };
+        for file in files {
+            let Some(name) = file["name"].as_str() else {
+                continue;
+            };
+            let Some(text) = file["text"].as_str() else {
+                continue;
+            };
+            if id == target_id && name == target_name {
+                return Some(Ok(json!({"path": path, "text": text})));
+            }
+            id = id.saturating_add(1);
+        }
+    }
+    Some(fail("attached file unavailable"))
+}
+
 async fn read_workspace_file(
     session: &Shared,
     call_id: &str,
@@ -856,6 +891,9 @@ async fn read_workspace_file(
     arguments: &Value,
     path: &str,
 ) -> Result<Value> {
+    if let Some(attached) = attached_text_file(session, path) {
+        return attached;
+    }
     let target = {
         let state = session.borrow();
         let workspace = state
@@ -961,17 +999,24 @@ async fn invoke(
             session.screenshots
         }
     };
-    let (terminal, has_workspace, has_scratch, has_extensions) = {
+    let (terminal, has_workspace, documents, has_scratch, has_extensions) = {
         let session = session.borrow();
         (
             session.terminal,
             session.workspace.is_some(),
+            has_documents(&session.messages),
             session.scratch.is_some(),
             session.extensions.is_some(),
         )
     };
     let mut schemas = tools_schema(screenshots, terminal);
-    retain_available_tools(&mut schemas, has_workspace, has_scratch, has_extensions);
+    retain_available_tools(
+        &mut schemas,
+        has_workspace,
+        documents,
+        has_scratch,
+        has_extensions,
+    );
     if desktop_generation.is_some() {
         schemas.extend(desktop::schemas());
     }
@@ -1107,7 +1152,10 @@ async fn invoke(
         let requires_workspace = matches!(
             name,
             "files_list" | "file_read" | "file_write" | "file_rename" | "bash"
-        ) || (name == "command" && !flag("scratch"));
+        ) && !arguments_value["path"]
+            .as_str()
+            .is_some_and(|path| name == "file_read" && path.starts_with(crate::attachment::REF_PREFIX))
+            || (name == "command" && !flag("scratch"));
         if requires_workspace && session.borrow().workspace.is_none() {
             return fail(NO_WORKSPACE);
         }
@@ -1514,9 +1562,16 @@ fn system_message(
 
 const SCRATCH_INSTRUCTIONS: &str = " Scratch tools hold temporary drafts and scripts. Files expire after 24 hours. Use command with scratch=true to run a saved script.";
 
+fn has_documents(messages: &[Value]) -> bool {
+    messages
+        .iter()
+        .any(|message| crate::attachment::documents(message).next().is_some())
+}
+
 fn retain_available_tools(
     tools: &mut Vec<Value>,
     workspace: bool,
+    documents: bool,
     scratch: bool,
     extensions: bool,
 ) {
@@ -1525,6 +1580,7 @@ fn retain_available_tools(
         (extensions || name != "add_extension")
             && (scratch || !name.starts_with("scratch_"))
             && (workspace
+                || (documents && name == "file_read")
                 || !matches!(
                     name,
                     "files_list" | "file_read" | "file_write" | "file_rename" | "bash"
@@ -1542,7 +1598,7 @@ pub(crate) fn static_prefix(
 ) -> Option<Value> {
     // Match a new desktop chat with default permissions, before any user input.
     let mut builtin = tools_schema(Access::Off, false);
-    retain_available_tools(&mut builtin, workspace, scratch, true);
+    retain_available_tools(&mut builtin, workspace, false, scratch, true);
     let profile = Profile::for_model("local", model, "", &builtin)?;
     let mut tools: Vec<Value> = center
         .iter()
@@ -1652,6 +1708,8 @@ pub(crate) async fn run_configured(
     retain_available_tools(
         &mut tools,
         session.borrow().workspace.is_some(),
+        attachments.iter().any(|file| file["text"].is_string())
+            || has_documents(&session.borrow().messages),
         session.borrow().scratch.is_some(),
         session.borrow().extensions.is_some(),
     );
@@ -1807,7 +1865,12 @@ pub(crate) async fn run_configured(
                 && let Some(i) = active_user
                 && let Some(user) = messages[i]["content"].as_str()
             {
-                let hints = local_desktop::suggestions(user, task, &tools);
+                let hints = local_desktop::suggestions(
+                    user,
+                    task,
+                    &tools,
+                    &crate::attachment::documents(&messages[i]).collect::<Vec<_>>(),
+                );
                 if !hints.is_empty() {
                     messages[i]["content"] = json!(format!("{hints}\n\nUser request: {user}"));
                 }
@@ -1820,9 +1883,10 @@ pub(crate) async fn run_configured(
                 ));
             }
             let mut visual_content = None;
+            let mut next_attachment = 1usize;
             for (index, message) in messages.iter_mut().enumerate() {
                 let active = Some(index) == active_user;
-                crate::attachment::provider_message(message, active);
+                crate::attachment::provider_message(message, active, &mut next_attachment);
                 if active && message["content"].is_array() {
                     let parts = message["content"].as_array().unwrap();
                     visual_content = Some(message["content"].clone());
@@ -2969,4 +3033,87 @@ mod transcript_tests {
     }
 
     // Recoverable path errors may guide the model; protected paths stay private.
+}
+
+#[cfg(test)]
+mod attachment_read_tests {
+    use super::*;
+
+    fn session(workspace: Option<Workspace>, attachments: Value) -> Shared {
+        let mut session = Session::new(
+            workspace,
+            "local",
+            "lfm3-vl-2b",
+            ApprovalMode::Ask,
+            Access::Off,
+            "default",
+        )
+        .unwrap();
+        session.messages.push(json!({
+            "role": "user",
+            "content": "What is in README.md?",
+            "attachments": attachments
+        }));
+        Rc::new(RefCell::new(session))
+    }
+
+    async fn read(session: &Shared, path: &str) -> Result<Value> {
+        read_workspace_file(session, "call", "file_read", &json!({"path": path}), path).await
+    }
+
+    #[tokio::test]
+    async fn attachments_are_read_by_explicit_reference_without_a_workspace() {
+        let session = session(None, json!([{"name": "README.md", "text": "attached"}]));
+        assert_eq!(
+            read(&session, "attachment:1/README.md").await.unwrap()["text"],
+            "attached"
+        );
+        assert_eq!(
+            read(&session, "attachment:2/README.md").await.unwrap_err().0,
+            "attached file unavailable"
+        );
+        for path in ["README.md", "notes.md", "/home/user/Downloads/README.md", "../README.md"] {
+            assert_eq!(read(&session, path).await.unwrap_err().0, NO_WORKSPACE);
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_names_always_read_the_workspace_never_shadowed_by_attachments() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::create_dir(folder.path().join("project")).unwrap();
+        std::fs::write(folder.path().join("README.md"), "root").unwrap();
+        std::fs::write(folder.path().join("project/README.md"), "nested").unwrap();
+        let session = session(
+            Some(Workspace::new(folder.path(), &[]).unwrap()),
+            json!([{"name": "README.md", "text": "attached"}]),
+        );
+        assert_eq!(read(&session, "README.md").await.unwrap()["text"], "root");
+        assert_eq!(
+            read(&session, "project/README.md").await.unwrap()["text"],
+            "nested"
+        );
+        assert_eq!(
+            read(&session, "attachment:1/README.md").await.unwrap()["text"],
+            "attached"
+        );
+        assert!(read(&session, "missing/README.md").await.is_err());
+    }
+
+    #[test]
+    fn provider_message_announces_unique_attachment_references() {
+        let mut msg = json!({
+            "role": "user",
+            "content": "Compare these",
+            "attachments": [
+                {"name": "README.md", "text": "one"},
+                {"name": "README.md", "text": "two"}
+            ]
+        });
+        let mut next = 1usize;
+        crate::attachment::provider_message(&mut msg, true, &mut next);
+        let content = msg["content"].as_str().unwrap();
+        assert!(content.contains("attachment:1/README.md"));
+        assert!(content.contains("attachment:2/README.md"));
+        assert_eq!(next, 3);
+    }
 }

@@ -1275,7 +1275,7 @@ impl Service {
                                 &session.borrow().provider,
                                 &model,
                             ))
-                        && model != crate::local::Profile::VISION_MODEL
+                        && !crate::local::Profile::is_vision_model(&model, catalog.as_ref())
                     {
                         return fail(crate::attachment::VISION_REQUIRED);
                     }

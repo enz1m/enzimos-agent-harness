@@ -579,7 +579,7 @@ pub(crate) fn mail_sender(prompt: &str) -> Option<String> {
     }
 }
 
-pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value]) -> String {
+pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value], documents: &[&str]) -> String {
     let tokens = words(&unquoted(prompt));
     let has = |choices: &[&str]| tokens.iter().any(|word| choices.contains(&word.as_str()));
     let first = tokens.first().map(String::as_str);
@@ -643,7 +643,10 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value]) -> String {
     if task == Task::Rename || (has(&["change"]) && has(&["name"]) && paths(prompt).count() == 2) {
         offer("file_rename", "rename in workspace");
     } else if read {
-        for path in paths(prompt).filter(|p| p.len() <= 160).take(3) {
+        for path in paths(prompt)
+            .filter(|path| path.len() <= 160 && !documents.contains(path))
+            .take(3)
+        {
             offer("file_read", &format!("path={path:?}, read directly"));
         }
     } else if task == Task::Files && folder.is_none() {
@@ -749,13 +752,22 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value]) -> String {
         Task::Device(tool) => offer(tool.name(), "desktop request"),
         _ => {}
     }
+    // A plain name means the workspace, but an attached file's text is already here.
+    let attached: Vec<_> = paths(prompt).filter(|path| documents.contains(path)).collect();
+    let mut hints = hints.join(" then ");
+    if !attached.is_empty() {
+        if !hints.is_empty() {
+            hints.push_str(". ");
+        }
+        hints.push_str(&format!(
+            "The text of {} is attached below, so no tool is needed to read it.",
+            attached.join(" and ")
+        ));
+    }
     if hints.is_empty() {
-        String::new()
+        hints
     } else {
-        format!(
-            "Suggested local actions (optional): {}",
-            hints.join(" then ")
-        )
+        format!("Suggested local actions (optional): {hints}")
     }
 }
 
@@ -816,11 +828,13 @@ mod tests {
     #[test]
     fn known_paths_are_direct_reads_in_request_order() {
         let tools = ["file_read", "files_list"].map(|name| json!({"function":{"name":name}}));
-        let hints = suggestions("Read one.md and two.md", Task::Files, &tools);
+        let hints = suggestions("Read one.md and two.md", Task::Files, &tools, &[]);
         assert!(hints.find("one.md").unwrap() < hints.find("two.md").unwrap());
         assert_eq!(hints.matches("file_read").count(), 2);
         assert!(!hints.contains("files_list"));
-        assert!(suggestions("List the workspace", Task::Files, &tools).contains("files_list"));
+        assert!(suggestions("List the workspace", Task::Files, &tools, &[]).contains("files_list"));
+        let hints = suggestions("What is in one.md?", Task::Files, &tools, &["one.md"]);
+        assert!(hints.contains("attached") && !hints.contains("file_read"));
     }
 
     #[test]
@@ -839,6 +853,7 @@ mod tests {
             "Read the email from Dana and save a note",
             Task::Text,
             &tools,
+            &[],
         );
         assert!(hints.find("mail_search").unwrap() < hints.find("mail_read").unwrap());
         assert!(hints.find("mail_read").unwrap() < hints.find("notes_create").unwrap());
@@ -846,6 +861,7 @@ mod tests {
             "Read first.txt and second.txt then launch the app",
             Task::Files,
             &tools,
+            &[],
         );
         assert!(hints.find("first.txt").unwrap() < hints.find("second.txt").unwrap());
         assert!(hints.find("second.txt").unwrap() < hints.find("open_app").unwrap());
@@ -888,10 +904,10 @@ mod tests {
             ("Why does a battery wear out?", "plain text"),
             ("What is my battery level?", "device_status"),
         ] {
-            let hint = suggestions(request, Task::Text, &tools);
+            let hint = suggestions(request, Task::Text, &tools, &[]);
             assert!(hint.contains(expected), "{hint}");
         }
-        assert!(!suggestions("Check battery", Task::Text, &[]).contains("device_status"));
+        assert!(!suggestions("Check battery", Task::Text, &[], &[]).contains("device_status"));
     }
 
     #[test]

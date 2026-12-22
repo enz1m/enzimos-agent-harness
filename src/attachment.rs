@@ -56,6 +56,16 @@ pub(crate) fn has_images(files: &[Value]) -> bool {
     files.iter().any(|file| file["jpeg"].is_string())
 }
 
+/// The names of a message's text attachments.
+pub(crate) fn documents(message: &Value) -> impl Iterator<Item = &str> {
+    message["attachments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|file| file["text"].is_string())
+        .filter_map(|file| file["name"].as_str())
+}
+
 pub(crate) fn names(message: &Value) -> Vec<&str> {
     message["attachments"]
         .as_array()
@@ -65,7 +75,20 @@ pub(crate) fn names(message: &Value) -> Vec<&str> {
         .collect()
 }
 
-pub(crate) fn provider_message(message: &mut Value, active: bool) {
+pub(crate) const REF_PREFIX: &str = "attachment:";
+
+pub(crate) fn reference(index: usize, name: &str) -> String {
+    format!("{REF_PREFIX}{index}/{name}")
+}
+
+pub(crate) fn parse_reference(path: &str) -> Option<(usize, &str)> {
+    let rest = path.strip_prefix(REF_PREFIX)?;
+    let (id, name) = rest.split_once('/')?;
+    let index = id.parse::<usize>().ok().filter(|&n| n >= 1)?;
+    (!name.is_empty()).then_some((index, name))
+}
+
+pub(crate) fn provider_message(message: &mut Value, active: bool, next_id: &mut usize) {
     let Some(files) = message
         .as_object_mut()
         .and_then(|m| m.remove("attachments"))
@@ -77,7 +100,12 @@ pub(crate) fn provider_message(message: &mut Value, active: bool) {
     for file in files.as_array().into_iter().flatten() {
         let name = file["name"].as_str().unwrap_or_default();
         if let Some(content) = file["text"].as_str() {
-            text.push_str(&format!("\n\nAttached document {name:?}:\n{content}"));
+            let id = *next_id;
+            *next_id = next_id.saturating_add(1);
+            let ref_path = reference(id, name);
+            text.push_str(&format!(
+                "\n\nAttached document {name:?} (reference: {ref_path}):\n{content}"
+            ));
         } else if let Some(encoded) = file["jpeg"].as_str() {
             text.push_str(&format!("\n\nAttached image: {name:?}"));
             if active {

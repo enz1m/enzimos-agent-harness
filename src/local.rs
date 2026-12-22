@@ -210,6 +210,15 @@ impl Profile {
         provider == "local" && PROFILES["models"].get(model).is_some()
     }
 
+    /// The bundled vision model, or one the catalogue itself marks as such.
+    pub(crate) fn is_vision_model(model: &str, catalog: Option<&Value>) -> bool {
+        model == Self::VISION_MODEL
+            || catalog
+                .and_then(|catalog| catalog["data"].as_array())
+                .and_then(|models| models.iter().find(|entry| entry["id"] == model))
+                .is_some_and(|entry| entry["vision"] == true)
+    }
+
     pub(crate) fn for_model(
         provider: &str,
         model: &str,
@@ -266,12 +275,14 @@ impl Profile {
 pub(crate) fn pick_model(catalog: &Value, task: Task, prefer_vision: bool) -> Option<String> {
     let models = catalog["data"].as_array()?;
     let text_models = models.iter().filter(|model| model["kind"] == "llm");
-    if prefer_vision
-        && text_models
-            .clone()
-            .any(|model| model["id"] == Profile::VISION_MODEL)
-    {
-        return Some(Profile::VISION_MODEL.to_owned());
+    if prefer_vision {
+        let vision = || text_models.clone().filter_map(|model| model["id"].as_str());
+        if let Some(id) = vision()
+            .find(|id| *id == Profile::VISION_MODEL)
+            .or_else(|| vision().find(|id| Profile::is_vision_model(id, Some(catalog))))
+        {
+            return Some(id.to_owned());
+        }
     }
     let id = |entry: &Value| entry["id"].as_str().map(str::to_owned);
     let preferred = [Profile::VISION_MODEL, "minicpm5-1b"]
@@ -334,5 +345,25 @@ mod tests {
         assert!(Task::classify("¿Qué hay en mi carpeta?", false) == Task::Files);
         assert!(Task::classify("¿Puedes explicar la fotosíntesis?", false) == Task::Text);
         assert!(Task::classify("Fogalmazz meg egy születésnapi üdvözletet.", false) == Task::Text);
+    }
+}
+
+#[cfg(test)]
+mod vision_detection_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_the_catalogue_marks_other_models_as_vision_models() {
+        let mut catalog = json!({"data": [
+            {"id": "deepseek-vl-7b", "kind": "llm"},
+            {"id": "custom", "kind": "llm", "vision": true},
+            {"id": "lfm3-vl-2b", "kind": "llm"}
+        ]});
+        assert!(!Profile::is_vision_model("deepseek-vl-7b", Some(&catalog)));
+        let pick = |catalog: &Value| pick_model(catalog, Task::Full, true);
+        assert_eq!(pick(&catalog).as_deref(), Some("lfm3-vl-2b"));
+        catalog["data"].as_array_mut().unwrap().pop();
+        assert_eq!(pick(&catalog).as_deref(), Some("custom"));
     }
 }
