@@ -28,6 +28,9 @@ use tokio::{
     net::{UnixListener, UnixStream, unix::OwnedWriteHalf},
 };
 
+/// Chats the agent programs answer at the same time. Each program takes several
+/// hundred megabytes, and people lose track of more.
+const MAX_AGENT_CHATS: usize = 3;
 pub const MAX_FRAME: usize = 1024 * 1024;
 
 const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(500);
@@ -1182,6 +1185,11 @@ impl Service {
         };
         // An agent program runs outside the harness's limits and can wait for hours.
         let agent = AgentId::of(&session.borrow().provider);
+        if let Some(agent) = agent
+            && self.running_agents().count() >= MAX_AGENT_CHATS
+        {
+            return Err(crate::agents::error(agent, "too-many"));
+        }
         let active_mode = session.borrow().approval_mode;
         match request.get("approval_mode") {
             Some(mode) if ApprovalMode::parse(mode)? == active_mode => {}

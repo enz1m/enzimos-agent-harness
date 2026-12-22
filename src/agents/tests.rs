@@ -507,6 +507,36 @@ mod codex {
     }
 
     #[test]
+    fn a_fourth_chat_waits_until_another_has_ended() {
+        run(async {
+            let fixture = Fixture::new(AGENT, CODEX);
+            let mut turns = Vec::new();
+            for _ in 0..3 {
+                let id = fixture.open(AGENT).await;
+                let mut turn = fixture
+                    .call(json!({"method": "turn.start", "session_id": id, "prompt": "wait"}))
+                    .await;
+                turn.until("message.delta").await;
+                turns.push((id, turn));
+            }
+            let id = fixture.open(AGENT).await;
+            let (_, ended) = fixture.say(&id, "hello").await;
+            assert_eq!(ended["error"], "agent-too-many:agent-codex");
+            let ended = fixture
+                .ask(json!({"method": "agents.update", "agent": AGENT}))
+                .await;
+            assert_eq!(ended["error"], "agent-in-use:agent-codex");
+            let (stopped, mut turn) = turns.remove(0);
+            fixture
+                .ask(json!({"method": "turn.cancel", "session_id": stopped}))
+                .await;
+            turn.end().await;
+            let (_, ended) = fixture.say(&id, "hello").await;
+            assert_eq!(ended["ok"], true, "{ended}");
+        });
+    }
+
+    #[test]
     fn a_turn_that_only_retries_ends_by_itself() {
         run(async {
             super::super::PATIENCE.set(Duration::from_secs(2));

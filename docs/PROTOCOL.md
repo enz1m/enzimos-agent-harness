@@ -247,7 +247,8 @@ command, files or network host. A flagged command or an edit outside the
 workspace asks every time, and so does anything that reaches sign-ins, keys or
 password stores, in every mode. Without a workspace the program works in
 `Assistant` in the user's documents folder, which the harness creates and never
-cleans up. Signing in or out ends the program's idle processes,
+cleans up. Three chats can be answered by agent programs at the same time; another gets
+`agent-too-many`. Signing in or out ends the program's idle processes,
 and signing out its running turns too. Antigravity keeps this sign-in in the
 harness's state folder, apart from the terminal's; its sign-in page is the
 program's own on this computer. Desktop tools reach the program
