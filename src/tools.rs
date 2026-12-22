@@ -66,6 +66,23 @@ fn read_at(parent: &OwnedFd, name: &str) -> Result<(File, Value)> {
     ))
 }
 
+/// Unlocks explicitly: a child forked during the write inherits the descriptor,
+/// so closing it here would leave the directory locked until that child execs.
+struct WriterLock(File);
+
+impl WriterLock {
+    fn acquire(directory: File) -> Option<Self> {
+        directory.try_lock().ok()?;
+        Some(Self(directory))
+    }
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 #[allow(
     unsafe_code,
     reason = "Linux renameat2 exchanges names without discarding either inode."
@@ -262,18 +279,16 @@ impl Workspace {
             return fail("file content exceeds limit");
         }
         let (parent, name) = self.parent(relative)?;
-        let lock = File::from(
-            openat(
-                parent.as_raw_fd(),
-                ".",
-                libc::O_RDONLY | libc::O_DIRECTORY,
-                0,
-            )
-            .map_err(|_| ToolError("workspace write unavailable".into()))?,
-        );
-        if lock.try_lock().is_err() {
+        let directory = openat(
+            parent.as_raw_fd(),
+            ".",
+            libc::O_RDONLY | libc::O_DIRECTORY,
+            0,
+        )
+        .map_err(|_| ToolError("workspace write unavailable".into()))?;
+        let Some(_lock) = WriterLock::acquire(File::from(directory)) else {
             return fail("workspace directory has another writer; retry after review");
-        }
+        };
         let previous = match read_at(&parent, &name) {
             Ok(value) => Some(value),
             Err(_) => {
@@ -1060,6 +1075,16 @@ pub(crate) mod tests {
                 .to_string_lossy()
                 .starts_with(".agent-write")
         }));
+    }
+
+    #[test]
+    fn writer_lock_is_released_while_a_child_still_holds_the_descriptor() {
+        let dir = workspace_dir();
+        let directory = File::open(dir.path()).unwrap();
+        let inherited = directory.try_clone().unwrap();
+        drop(WriterLock::acquire(directory).unwrap());
+        assert!(WriterLock::acquire(File::open(dir.path()).unwrap()).is_some());
+        drop(inherited);
     }
 
     #[test]
