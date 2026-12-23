@@ -865,7 +865,7 @@ impl Record {
             json!({"call_id": id, "tool": call.tool, "status": status, "duration_ms": duration, "output": runtime::shown(output)}),
         );
         let mut s = self.session.borrow_mut();
-        runtime::keep_call(&mut s, id, &call.tool, &call.arguments, status, output);
+        runtime::keep_call(&mut s, id, &call.tool, &call.arguments, status, output, true);
         // The program's own tools read files, pages and command output.
         s.saw_outside_content(&call.tool);
     }

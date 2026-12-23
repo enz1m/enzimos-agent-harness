@@ -440,12 +440,19 @@ impl TurnTrust {
                 }
                 Some("assistant") => calls = message["tool_calls"].as_array(),
                 Some("tool") => {
-                    if let Some(call) = calls
+                    let Some(call) = calls
                         .into_iter()
                         .flatten()
                         .find(|call| call["id"] == message["tool_call_id"])
-                        && let Some(name) = call["function"]["name"].as_str()
-                        && Self::untrusted_result(name)
+                    else {
+                        continue;
+                    };
+                    let Some(name) = call["function"]["name"].as_str() else {
+                        continue;
+                    };
+                    if message[PROGRAM_TOOL] == true {
+                        trust.observe_program(name);
+                    } else if Self::untrusted_result(name)
                         && let Some(mut result) = message["content"]
                             .as_str()
                             .and_then(|text| serde_json::from_str::<Value>(text).ok())
@@ -512,6 +519,12 @@ impl TurnTrust {
             }),
             _ => false,
         }
+    }
+
+    /// Output of an agent program's own tools has no checked shape.
+    fn observe_program(&mut self, name: &str) {
+        self.fresh_broker_review = true;
+        self.source = Some(Self::source_name(name, &Value::Null, &Value::Null));
     }
 
     fn observe(&mut self, name: &str, args: &Value, result: &Value) {
@@ -717,7 +730,7 @@ impl Session {
     /// An agent program used one of its own tools, so later desktop actions are
     /// reviewed as after any outside content.
     pub(crate) fn saw_outside_content(&mut self, tool: &str) {
-        self.turn_trust.observe(tool, &Value::Null, &Value::Null);
+        self.turn_trust.observe_program(tool);
     }
 
     /// Ends the chat for good. That is on disk at once, also while a turn runs.
@@ -1612,6 +1625,9 @@ pub(crate) fn finish_turn(
     outcome.map(|_| ())
 }
 
+/// Marks a saved result of an agent program's own tool. Never sent to a model.
+const PROGRAM_TOOL: &str = "program_tool";
+
 /// Saves one finished call with its result.
 pub(crate) fn keep_call(
     session: &mut Session,
@@ -1620,6 +1636,7 @@ pub(crate) fn keep_call(
     arguments: &Value,
     status: &str,
     output: &str,
+    program: bool,
 ) {
     let content = match status {
         "completed" => json!({"ok": true, "result": shown(output)}),
@@ -1631,9 +1648,11 @@ pub(crate) fn keep_call(
         "",
         vec![json!({"id": id, "type": "function", "function": {"name": tool, "arguments": arguments.to_string()}})],
     ));
-    session
-        .messages
-        .push(json!({"role": "tool", "tool_call_id": id, "content": content.to_string()}));
+    let mut result = json!({"role": "tool", "tool_call_id": id, "content": content.to_string()});
+    if program {
+        result[PROGRAM_TOOL] = json!(true);
+    }
+    session.messages.push(result);
     trim(&mut session.messages, CONTEXT_LIMIT);
 }
 
@@ -2083,6 +2102,9 @@ pub(crate) async fn run_configured(
             let mut next_attachment = 1usize;
             for (index, message) in messages.iter_mut().enumerate() {
                 let active = Some(index) == active_user;
+                if let Some(message) = message.as_object_mut() {
+                    message.remove(PROGRAM_TOOL);
+                }
                 crate::attachment::provider_message(message, active, &mut next_attachment);
                 if active && message["content"].is_array() {
                     let parts = message["content"].as_array().unwrap();
@@ -2654,13 +2676,14 @@ mod transcript_tests {
     }
 
     #[test]
-    fn an_event_added_by_an_agent_program_needs_no_fresh_review_next_turn() {
+    fn only_plain_app_results_need_no_fresh_review_next_turn() {
         let dir = tempfile::tempdir().unwrap();
         let chat = desktop_session(dir.path());
         let mut state = chat.borrow_mut();
-        for (output, fresh) in [
-            (r#"{"event_id":7}"#, false),
-            (r#"{"event_id":7,"note":"text"}"#, true),
+        for (output, program, fresh) in [
+            (r#"{"event_id":7}"#, false, false),
+            (r#"{"event_id":7,"note":"text"}"#, false, true),
+            (r#"{"please_open_this":1}"#, true, true),
         ] {
             state.messages.clear();
             keep_call(
@@ -2670,6 +2693,7 @@ mod transcript_tests {
                 &json!({"title":"Lunch"}),
                 "completed",
                 output,
+                program,
             );
             let trust = TurnTrust::from_history(&state.messages);
             assert_eq!(trust.fresh_broker_review, fresh);

@@ -377,6 +377,7 @@ impl State {
             &arguments,
             status,
             &text,
+            false,
         );
         let text = super::cut(&text, runtime::RESULT_LIMIT);
         let mut content = vec![json!({"type": "text", "text": text})];
