@@ -417,13 +417,6 @@ impl Mcp {
             .collect()
     }
 
-    pub(crate) fn center_route_target(&self, alias: &str) -> Option<(String, String)> {
-        self.center_routes
-            .borrow()
-            .get(alias)
-            .map(|route| (route.app_id.clone(), route.function_id.clone()))
-    }
-
     pub(crate) fn take_center(&self) -> Option<Rc<StdioClient>> {
         self.center
             .take()

@@ -446,21 +446,24 @@ impl TurnTrust {
                         .find(|call| call["id"] == message["tool_call_id"])
                         && let Some(name) = call["function"]["name"].as_str()
                         && Self::untrusted_result(name)
-                        && let Some(result) = message["content"]
+                        && let Some(mut result) = message["content"]
                             .as_str()
                             .and_then(|text| serde_json::from_str::<Value>(text).ok())
                         && result["ok"] == true
                     {
+                        // Calls made by agent programs keep their result as text.
+                        if let Some(value) = result["result"]
+                            .as_str()
+                            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                        {
+                            result["result"] = value;
+                        }
                         let args = call["function"]["arguments"]
                             .as_str()
                             .and_then(|text| serde_json::from_str::<Value>(text).ok())
                             .unwrap_or_default();
-                        trust.fresh_broker_review |= Self::requires_fresh_review(
-                            name,
-                            &args,
-                            &result["result"],
-                            None,
-                        );
+                        trust.fresh_broker_review |=
+                            Self::requires_fresh_review(name, &args, &result["result"]);
                         trust.source = Some(Self::source_name(name, &args, &result["result"]));
                     }
                 }
@@ -478,50 +481,42 @@ impl TurnTrust {
         )
     }
 
-    fn requires_fresh_review(
-        name: &str,
-        args: &Value,
-        result: &Value,
-        center_target: Option<(&str, &str)>,
-    ) -> bool {
-        if let Some(("dev.enzim.Calendar", "create_event")) = center_target {
-            return !result
-                .as_object()
-                .is_some_and(|o| o.len() == 1 && result["event_id"].is_u64());
-        }
+    fn requires_fresh_review(name: &str, args: &Value, result: &Value) -> bool {
         match name {
             "enzui_apps" | "enzui_functions" | "enzui_function" | "search_settings"
             | "get_setting" | "set_setting" | "open_app" | "start_timer" | "device_status" => false,
-            "enzui_call"
-                if args["app_id"] == "dev.enzim.Calendar"
-                    && args["function_id"] == "create_event" =>
-            {
-                !result
-                    .as_object()
-                    .is_some_and(|o| o.len() == 1 && result["event_id"].is_u64())
+            _ => {
+                !result.as_object().is_some_and(|o| !o.is_empty()) || Self::adds_text(args, result)
             }
-            "calendar_create_event" => !result
-                .as_object()
-                .is_some_and(|o| o.len() == 1 && result["event_id"].is_u64()),
-            _ => true,
         }
     }
 
-    #[cfg(test)]
-    fn observe(&mut self, name: &str, args: &Value, result: &Value) {
-        self.observe_with_target(name, args, result, None);
+    /// Whether the result has text the call did not contain. Numbers and the
+    /// agent's own words cannot carry instructions from elsewhere.
+    fn adds_text(args: &Value, result: &Value) -> bool {
+        fn sent(args: &Value, text: &str) -> bool {
+            match args {
+                Value::String(value) => value == text,
+                Value::Array(values) => values.iter().any(|value| sent(value, text)),
+                Value::Object(values) => values.values().any(|value| sent(value, text)),
+                _ => false,
+            }
+        }
+        match result {
+            Value::String(text) => !sent(args, text),
+            Value::Array(values) => values.iter().any(|value| Self::adds_text(args, value)),
+            Value::Object(values) => values.iter().any(|(key, value)| {
+                key.len() > 32
+                    || !key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                    || Self::adds_text(args, value)
+            }),
+            _ => false,
+        }
     }
 
-    fn observe_with_target(
-        &mut self,
-        name: &str,
-        args: &Value,
-        result: &Value,
-        center_target: Option<(&str, &str)>,
-    ) {
+    fn observe(&mut self, name: &str, args: &Value, result: &Value) {
         if Self::untrusted_result(name) {
-            self.fresh_broker_review |=
-                Self::requires_fresh_review(name, args, result, center_target);
+            self.fresh_broker_review |= Self::requires_fresh_review(name, args, result);
             self.source = Some(Self::source_name(name, args, result));
         }
         if name == "web_fetch"
@@ -722,8 +717,7 @@ impl Session {
     /// An agent program used one of its own tools, so later desktop actions are
     /// reviewed as after any outside content.
     pub(crate) fn saw_outside_content(&mut self, tool: &str) {
-        self.turn_trust
-            .observe_with_target(tool, &Value::Null, &Value::Null, None);
+        self.turn_trust.observe(tool, &Value::Null, &Value::Null);
     }
 
     /// Ends the chat for good. That is on disk at once, also while a turn runs.
@@ -1515,13 +1509,7 @@ pub(crate) async fn invoke(
     let duration_ms = started.elapsed().as_millis() as u64;
     let mut state = session.borrow_mut();
     if let Ok(result) = &outcome {
-        let target = mcp.and_then(|m| m.center_route_target(name));
-        state.turn_trust.observe_with_target(
-            name,
-            &arguments_value,
-            result,
-            target.as_ref().map(|(a, f)| (a.as_str(), f.as_str())),
-        );
+        state.turn_trust.observe(name, &arguments_value, result);
     }
     state.emit("tool.completed", json!({"call_id": call_id, "tool": name, "status": status, "duration_ms": duration_ms, "output": output}));
     outcome
@@ -2663,6 +2651,29 @@ mod transcript_tests {
                 .source
                 .is_some()
         );
+    }
+
+    #[test]
+    fn an_event_added_by_an_agent_program_needs_no_fresh_review_next_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = desktop_session(dir.path());
+        let mut state = chat.borrow_mut();
+        for (output, fresh) in [
+            (r#"{"event_id":7}"#, false),
+            (r#"{"event_id":7,"note":"text"}"#, true),
+        ] {
+            state.messages.clear();
+            keep_call(
+                &mut state,
+                "add",
+                "calendar_create_event",
+                &json!({"title":"Lunch"}),
+                "completed",
+                output,
+            );
+            let trust = TurnTrust::from_history(&state.messages);
+            assert_eq!(trust.fresh_broker_review, fresh);
+        }
     }
 
     #[tokio::test]
