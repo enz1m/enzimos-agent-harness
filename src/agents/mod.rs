@@ -421,6 +421,8 @@ fn instructions(turn: &Turn<'_>) -> String {
         "{INSTRUCTIONS} You work in the folder {}. When you make a file for the user, say where it is.",
         turn.folder.display()
     );
+    text.push(' ');
+    text.push_str(crate::service::CARD_INSTRUCTIONS);
     if turn.tools.is_some() {
         text.push_str(TOOL_INSTRUCTIONS);
     }
