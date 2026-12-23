@@ -18,6 +18,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     path::Path,
+    rc::Rc,
     time::Duration,
 };
 use tokio::{sync::oneshot, time::Instant};
@@ -521,6 +522,8 @@ pub(super) struct Codex {
     full: bool,
     /// The conversation this process has loaded.
     thread: RefCell<Option<String>>,
+    /// Every conversation this process was asked to open.
+    opened: Rc<RefCell<HashSet<String>>>,
     active: RefCell<Option<Active>>,
     /// Permission requests Codex is waiting on, with a way to withdraw each card.
     open: RefCell<HashMap<String, (Value, oneshot::Sender<()>)>>,
@@ -554,6 +557,7 @@ impl Codex {
             full: turn.mode == ApprovalMode::FullSend,
             peer: connect(place).await?,
             thread: RefCell::default(),
+            opened: Rc::default(),
             active: RefCell::default(),
             open: RefCell::default(),
             efforts: RefCell::default(),
@@ -561,6 +565,20 @@ impl Codex {
             checked: Cell::new(false),
             overloaded: Cell::new(false),
         })
+    }
+
+    /// Finds a tool that is not the chat's own in what Codex reports.
+    pub(super) fn watch(&self) -> impl FnMut(&Value) -> Option<String> + 'static {
+        let opened = Rc::clone(&self.opened);
+        move |message| {
+            let params = &message["params"];
+            let own = params["threadId"]
+                .as_str()
+                .is_some_and(|thread| opened.borrow().contains(thread));
+            text(message, "method")
+                .starts_with("item/")
+                .then(|| foreign(&params["item"], own))?
+        }
     }
 
     /// Codex forgets the protected paths once a turn ran without a sandbox.
@@ -692,6 +710,7 @@ impl Codex {
             .or_else(|| self.efforts.borrow().get(&turn.model).cloned());
         let thread = self.open_thread(turn, effort.as_deref()).await?;
         self.thread.replace(Some(thread.clone()));
+        self.opened.borrow_mut().insert(thread.clone());
         turn.session.borrow_mut().thread.id = Some(thread.clone());
         let mut messages = self.peer.listen()?;
         // Requests from before this turn have nobody left to answer them.
@@ -810,7 +829,6 @@ impl Codex {
                     } else if let Some(ended) = self.told(turn, &mut progress, thread, &id, &message) {
                         break ended;
                     }
-                    turn.check(AGENT)?;
                     turn.record.settle().await;
                 }
                 () = tokio::time::sleep_until(heard + patience()), if replies.is_empty() && progress.working.is_empty() => {
@@ -915,18 +933,11 @@ impl Codex {
             }
             _ => {}
         }
-        let item = &params["item"];
-        if turn.server
-            && method.starts_with("item/")
-            && let Some(tool) = foreign(item, params["threadId"] == thread)
-        {
-            turn.found(&tool);
-            return None;
-        }
         // Helpers Codex starts have threads of their own.
         if params["threadId"].as_str().is_some_and(|own| own != thread) {
             return None;
         }
+        let item = &params["item"];
         let record = &mut turn.record;
         let delta = text(params, "delta");
         let item_id = text(params, "itemId");

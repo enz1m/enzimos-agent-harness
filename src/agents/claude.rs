@@ -439,7 +439,7 @@ fn order(turn: &Turn<'_>) -> (Value, String) {
 }
 
 /// The tool a message offers or calls that is not the chat's own.
-fn foreign(message: &Value) -> Option<String> {
+pub(super) fn foreign(message: &Value) -> Option<String> {
     // It says that no other tool can be loaded.
     let known = |tool: &str| is_own(tool) || tool == "DeferredToolPlaceholder";
     match message["type"].as_str()? {
@@ -715,10 +715,6 @@ impl Claude {
                     {
                         heard = Instant::now();
                     }
-                    if turn.server && let Some(tool) = foreign(&message) {
-                        turn.found(&tool);
-                    }
-                    turn.check(AGENT)?;
                     match message["type"].as_str().unwrap_or_default() {
                         "control_request" => self.asked(turn, &progress, message, &mut replies)?,
                         "control_cancel_request" => {

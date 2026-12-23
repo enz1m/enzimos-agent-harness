@@ -666,6 +666,17 @@ impl Tool {
                 })
     }
 
+    /// The parts of a report that say which tool is called.
+    fn named_by(update: &Value) -> Value {
+        let mut input = serde_json::Map::new();
+        for key in ["ServerName", "ToolName"].iter().chain(&COMMAND_KEYS) {
+            if let Some(value) = update["rawInput"].get(key) {
+                input.insert((*key).to_owned(), value.clone());
+            }
+        }
+        json!({"name": update["name"], "title": update["title"], "rawInput": input})
+    }
+
     /// The call's tool, when it is neither the chat's own nor one of those that cannot
     /// be switched off and do nothing without them.
     fn foreign(&self) -> Option<&str> {
@@ -828,6 +839,8 @@ pub(super) struct Antigravity {
     folder: PathBuf,
     /// Empty until the conversation is open.
     session: String,
+    /// The same, for the watch over its messages.
+    opened: Rc<RefCell<String>>,
     options: RefCell<Value>,
     running: Cell<bool>,
     /// Permission requests the agent is waiting on.
@@ -845,6 +858,13 @@ struct Progress {
     closed: bool,
     /// The agent wrote some of an answer.
     said: bool,
+}
+
+/// Whether a helper the agent of `own` started made this call.
+fn is_helpers(id: &str, own: &str) -> bool {
+    id.split_once(':').is_some_and(|(session, _)| {
+        session.len() == 36 && session.bytes().filter(|b| *b == b'-').count() == 4 && session != own
+    })
 }
 
 fn cancelled() -> Value {
@@ -866,10 +886,43 @@ impl Antigravity {
             about,
             folder: turn.folder.clone(),
             session: String::new(),
+            opened: Rc::default(),
             options: RefCell::default(),
             running: Cell::new(false),
             open: RefCell::default(),
         })
+    }
+
+    /// Finds a tool that is not the chat's own in what Antigravity reports.
+    pub(super) fn watch(&self) -> impl FnMut(&Value) -> Option<String> + 'static {
+        let opened = Rc::clone(&self.opened);
+        let mut tools = HashMap::<String, Tool>::new();
+        move |message| {
+            let params = &message["params"];
+            let session = opened.borrow();
+            if params["sessionId"] != session.as_str() {
+                return None;
+            }
+            let (update, asked) = match text(message, "method") {
+                "session/update" => (&params["update"], false),
+                "session/request_permission" => (&params["toolCall"], true),
+                _ => return None,
+            };
+            let id = text(update, "toolCallId");
+            let calls = matches!(
+                text(update, "sessionUpdate"),
+                "tool_call" | "tool_call_update"
+            );
+            if id.is_empty() || !(calls || asked && !id.starts_with("interaction_")) {
+                return None;
+            }
+            if is_helpers(id, &session) {
+                return Some("helper_agent".into());
+            }
+            let tool = tools.entry(id.to_owned()).or_default();
+            tool.merge(&Tool::named_by(update));
+            tool.foreign().map(str::to_owned)
+        }
     }
 
     pub(super) fn fits(&self, turn: &Turn<'_>) -> bool {
@@ -924,6 +977,7 @@ impl Antigravity {
             turn.give_history();
             answer
         };
+        self.opened.replace(self.session.clone());
         self.options.replace(opened["configOptions"].take());
         // Any other mode acts before the panel's own rules are asked.
         if !matches!(
@@ -1107,7 +1161,6 @@ impl Antigravity {
                         }
                         _ => self.withdraw(&message)?,
                     }
-                    turn.check(AGENT)?;
                     turn.record.settle().await;
                 }
                 // Every update sent before the answer has been read by now.
@@ -1223,15 +1276,6 @@ impl Antigravity {
         }
     }
 
-    /// Whether a helper the agent started made this call.
-    fn is_helpers(&self, id: &str) -> bool {
-        id.split_once(':').is_some_and(|(session, _)| {
-            session.len() == 36
-                && session.bytes().filter(|b| *b == b'-').count() == 4
-                && session != self.session
-        })
-    }
-
     fn called(&self, turn: &mut Turn<'_>, progress: &mut Progress, update: &Value) {
         let id = text(update, "toolCallId");
         if id.is_empty() {
@@ -1240,14 +1284,7 @@ impl Antigravity {
         progress.closed = false;
         let tool = progress.tools.entry(id.to_owned()).or_default();
         tool.merge(update);
-        if turn.server {
-            if self.is_helpers(id) {
-                turn.found("helper_agent");
-            } else if let Some(name) = tool.foreign() {
-                turn.found(name);
-            }
-        }
-        if self.is_helpers(id) || tool.is_own() || tool.title() == "update_steps" {
+        if is_helpers(id, &self.session) || tool.is_own() || tool.title() == "update_steps" {
             // The harness reports calls to its own tools itself.
             turn.record.end_message(None);
             return;
@@ -1312,15 +1349,16 @@ impl Antigravity {
         let Some(tool) = progress.tools.get_mut(&id) else {
             return self.peer.reply(&request, &cancelled());
         };
-        if tool.is_own() {
+        // Only the chat's own tools are for a server, under every name the call has.
+        let refused = turn.server && (is_helpers(&id, &self.session) || tool.foreign().is_some());
+        if tool.is_own() && !refused {
             return self.peer.reply(&request, &allow);
         }
         if turn.server {
-            // Only the chat's own tools are for this place.
             return self.peer.reply(&request, &deny);
         }
         let (name, arguments) = tool.shown(&turn.folder);
-        if !tool.shown && !self.is_helpers(&id) {
+        if !tool.shown && !is_helpers(&id, &self.session) {
             tool.shown = true;
             turn.record.call(&id, &name, "", "", arguments.clone());
         }

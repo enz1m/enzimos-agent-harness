@@ -599,7 +599,11 @@ pub struct Session {
     pub(crate) reread: bool,
     /// Why no agent program answers this chat any more.
     pub(crate) ended: Option<ToolError>,
+    /// Writes the chat to disk.
+    pub(crate) keep: Option<Keep>,
 }
+
+type Keep = Rc<dyn Fn(&Session)>;
 
 pub type Shared = Rc<RefCell<Session>>;
 
@@ -656,6 +660,7 @@ impl Session {
             server: false,
             reread: false,
             ended: None,
+            keep: None,
         })
     }
 
@@ -719,6 +724,16 @@ impl Session {
     pub(crate) fn saw_outside_content(&mut self, tool: &str) {
         self.turn_trust
             .observe_with_target(tool, &Value::Null, &Value::Null, None);
+    }
+
+    /// Ends the chat for good. A running turn saves it when it finishes.
+    pub(crate) fn end(&mut self, why: ToolError) {
+        self.ended.get_or_insert(why);
+        if self.task.is_none()
+            && let Some(keep) = self.keep.clone()
+        {
+            keep(self);
+        }
     }
 
     /// Reviews this turn's actions as after outside content when the program may have

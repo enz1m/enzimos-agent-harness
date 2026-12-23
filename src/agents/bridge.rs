@@ -6,7 +6,7 @@
 //! the Assistant, and pass the same consent as any other chat's.
 use super::{
     error,
-    process::{Tree, cgroup},
+    process::{Tree, cgroup, weight},
     room::{self, Room},
 };
 use crate::{
@@ -20,14 +20,22 @@ use std::{
     cell::RefCell,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
+    sync::Arc,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
-    sync::Notify,
+    sync::{Notify, Semaphore},
 };
 
 const MAX_LINE: u64 = 1024 * 1024;
+/// Memory one request may take, and the longest id that is repeated in its answer.
+const MAX_WEIGHT: usize = 8 * 1024 * 1024;
+const MAX_ID: usize = 256;
+/// Calls of a chat that run at once. The next ones wait their turn.
+const MAX_CALLS: usize = 16;
+/// Answers held for a client before its next request is read.
+const MAX_REPLIES: usize = 8;
 /// The program's name for this server.
 pub(super) const NAME: &str = "enzimos";
 const TOKEN: &str = "ENZIMOS_AGENT_BRIDGE";
@@ -54,6 +62,7 @@ struct State {
     token: String,
     tree: Weak<Tree>,
     server: bool,
+    calls: Arc<Semaphore>,
 }
 
 /// How the chat's program reaches the bridge.
@@ -296,6 +305,7 @@ impl State {
             token: runtime::token(),
             tree: Rc::downgrade(tree),
             server: session.borrow().server,
+            calls: Arc::new(Semaphore::new(MAX_CALLS)),
         })
     }
 
@@ -393,7 +403,7 @@ async fn serve(state: Rc<State>, stream: UnixStream) {
     {
         return;
     }
-    let (sender, mut replies) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let (sender, mut replies) = tokio::sync::mpsc::channel::<Value>(MAX_REPLIES);
     let writer = async {
         while let Some(reply) = replies.recv().await {
             let mut raw = reply.to_string().into_bytes();
@@ -409,6 +419,9 @@ async fn serve(state: Rc<State>, stream: UnixStream) {
             let Some(id) = message.get("id").filter(|id| !id.is_null()).cloned() else {
                 continue;
             };
+            if !(id.is_number() || id.as_str().is_some_and(|id| id.len() <= MAX_ID)) {
+                return;
+            }
             let result = match message["method"].as_str() {
                 Some("initialize") => {
                     let version = message["params"]["protocolVersion"]
@@ -432,22 +445,31 @@ async fn serve(state: Rc<State>, stream: UnixStream) {
                     json!({"tools": tools.unwrap_or_default()})
                 }
                 Some("tools/call") => {
+                    let Ok(turn) = Arc::clone(&state.calls).acquire_owned().await else {
+                        return;
+                    };
                     let (state, sender) = (Rc::clone(&state), sender.clone());
                     let params = message["params"].clone();
                     calls.spawn_local(async move {
                         let result = state.call(&params).await;
-                        let _ = sender.send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
+                        let _ = sender
+                            .send(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+                            .await;
+                        drop(turn);
                     });
                     while calls.try_join_next().is_some() {}
                     continue;
                 }
                 _ => {
-                    let _ = sender.send(json!({"jsonrpc": "2.0", "id": id,
-                        "error": {"code": -32601, "message": "Method not found"}}));
+                    let refusal = json!({"jsonrpc": "2.0", "id": id,
+                        "error": {"code": -32601, "message": "Method not found"}});
+                    let _ = sender.send(refusal).await;
                     continue;
                 }
             };
-            let _ = sender.send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
+            let _ = sender
+                .send(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+                .await;
         }
     };
     tokio::select! {
@@ -462,7 +484,7 @@ async fn read(
 ) -> Option<Value> {
     line.clear();
     let n = input.take(MAX_LINE).read_until(b'\n', line).await.ok()?;
-    (n > 0 && line.ends_with(b"\n"))
+    (n > 0 && line.ends_with(b"\n") && weight(line) <= MAX_WEIGHT)
         .then(|| serde_json::from_slice(line).ok())
         .flatten()
 }

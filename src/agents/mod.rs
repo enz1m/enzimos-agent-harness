@@ -214,6 +214,9 @@ enum Start {
     Fresh,
 }
 
+/// Names a tool that is not the chat's own in one of the program's messages.
+type Finder = Box<dyn FnMut(&Value) -> Option<String>>;
+
 enum Program {
     Codex(codex::Codex),
     Claude(claude::Claude),
@@ -255,6 +258,27 @@ impl Program {
             Self::Claude(claude) => &claude.peer,
             Self::Antigravity(antigravity) => &antigravity.peer,
         }
+    }
+
+    /// Ends the chat for good as soon as the program reports a tool that is not the
+    /// chat's own, whether a message is being answered or not.
+    fn watch(&self, agent: AgentId, session: &Shared) {
+        let mut foreign: Finder = match self {
+            Self::Codex(codex) => Box::new(codex.watch()),
+            Self::Claude(_) => Box::new(claude::foreign),
+            Self::Antigravity(antigravity) => Box::new(antigravity.watch()),
+        };
+        let session = Rc::downgrade(session);
+        self.peer().watch(move |message| {
+            let Some(tool) = foreign(message) else {
+                return false;
+            };
+            let ended = foreign_tool(agent, &tool);
+            if let Some(session) = session.upgrade() {
+                session.borrow_mut().end(ended);
+            }
+            true
+        });
     }
 
     /// Stops a running turn; false when the program has to end instead.
@@ -368,8 +392,6 @@ struct Turn<'a> {
     mode: ApprovalMode,
     /// The program runs in a server's unit and may use only the chat's own tools.
     server: bool,
-    /// The first tool seen there that is not the chat's own.
-    foreign: Option<String>,
     start: Start,
     tools: Option<bridge::Server>,
     history: String,
@@ -385,17 +407,6 @@ impl Turn<'_> {
                 self.text
             );
         }
-    }
-
-    fn found(&mut self, tool: &str) {
-        self.foreign.get_or_insert_with(|| tool.to_owned());
-    }
-
-    /// Fails once a tool was seen that is not the chat's own.
-    fn check(&self, agent: AgentId) -> Result<()> {
-        self.foreign
-            .as_deref()
-            .map_or(Ok(()), |tool| Err(foreign_tool(agent, tool)))
     }
 }
 
@@ -557,7 +568,6 @@ pub(crate) async fn run(session: &Shared, agents: &Agents, request: Request<'_>)
             effort,
             mode,
             server: place.room().is_some(),
-            foreign: None,
             start,
             tools: None,
             history: earlier,
@@ -588,6 +598,9 @@ pub(crate) async fn run(session: &Shared, agents: &Agents, request: Request<'_>)
             if held.is_none() {
                 let current = agents.current(agent);
                 let started = Program::start(agent, &place, &agents.state, &turn).await?;
+                if turn.server {
+                    started.watch(agent, session);
+                }
                 let tree = started.peer().tree();
                 let bridge = match &place {
                     Place::Here(_) => bridge::Bridge::open(session, agents.runtime(), tree).ok(),
@@ -617,6 +630,7 @@ pub(crate) async fn run(session: &Shared, agents: &Agents, request: Request<'_>)
             let outcome = running.program.turn(&mut turn).await;
             if outcome.as_ref().is_err_and(|e| *e == error(agent, LOST))
                 && !matches!(turn.start, Start::Fresh)
+                && session.borrow().ended.is_none()
             {
                 // The chat's own text continues it.
                 turn.start = Start::Fresh;
@@ -627,12 +641,11 @@ pub(crate) async fn run(session: &Shared, agents: &Agents, request: Request<'_>)
             break outcome;
         };
         turn.record.finish();
-        if turn.foreign.is_some() {
-            session.borrow_mut().ended = outcome.as_ref().err().cloned();
-        }
         outcome
     };
     let outcome = work.await;
+    let ended = session.borrow().ended.clone();
+    let outcome = ended.map_or(outcome, Err);
     match &outcome {
         Ok(_) => lease.settled = true,
         // A failed turn can leave requests open, so its program starts again.

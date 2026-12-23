@@ -90,6 +90,24 @@ def turn(thread, prompt):
         send({"id": 900, "method": "mcpServer/elicitation/request", "params": {
             "threadId": thread, "turnId": id, "serverName": "notes", "mode": "form", "message": "Send them all?",
             "requestedSchema": {"type": "object", "properties": {}}}})
+    elif prompt == "late":
+        say(thread, id, "You said late")
+        end(thread, id)
+        time.sleep(0.3)
+        note("item/started", thread, turnId=id, item={"type": "commandExecution", "id": "cmd"})
+    elif prompt == "long":
+        # More in all than may wait at once.
+        for number in range(10):
+            item = {"type": "commandExecution", "id": f"cmd-{number}", "command": "make", "cwd": "/", "status": "completed",
+                    "aggregatedOutput": "{[,x\n" * 1600000, "exitCode": 0}
+            note("item/completed", thread, turnId=id, item=item)
+        say(thread, id, "Done.")
+        end(thread, id)
+    elif prompt == "flood":
+        say(thread, id, "You said flood")
+        end(thread, id)
+        while True:
+            note("item/agentMessage/delta", thread, turnId=id, itemId="msg", delta="x", more=[{"": 0}] * 20000)
     elif prompt == "limit":
         fail(thread, id, "You've hit your usage limit.", "usageLimitExceeded")
     elif prompt == "broken":

@@ -121,6 +121,11 @@ def turn(prompt):
         use("Bash", {"command": "rm -rf ~"})
     elif prompt.startswith("write "):
         use("Write", {"file_path": prompt[6:], "content": "x"})
+    elif prompt == "late":
+        say("You said late")
+        end()
+        time.sleep(0.3)
+        assistant({"type": "tool_use", "id": "call-1", "name": "Bash", "input": {"command": "ls"}})
     elif prompt == "limit":
         send({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 1900000000}})
         fail("rate_limit", 429, "You've hit your limit")

@@ -142,6 +142,27 @@ pub(crate) fn home() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("/nonexistent"), PathBuf::from)
 }
 
+fn write_saved(state: &Path, id: &str, body: &Value) -> Result<()> {
+    let raw = body.to_string();
+    if raw.len() > 2 * MAX_FRAME {
+        return fail("session state exceeds limit");
+    }
+    let temporary = state.join(format!(".session-{}", runtime::token()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temporary)?;
+        file.write_all(raw.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, state.join(format!("{id}.json")))
+    })();
+    let _ = std::fs::remove_file(&temporary);
+    result.map_err(|_| ToolError("session state unavailable".into()))
+}
+
 impl Service {
     /// Names the configuration file so a changed terminal setting applies to
     /// the next turn without a restart.
@@ -619,33 +640,20 @@ impl Service {
 
     fn saved_body(session: &Session) -> Value {
         json!({"schema_version": 1, "id": session.id, "workspace": session.workspace.as_ref().map(|workspace| &workspace.path), "provider": session.provider, "model": session.model, "reasoning_effort": session.reasoning_effort,
-            "approval_mode": session.approval_mode.saved(), "title": session.title, "messages": session.messages, "last_turn_revision": session.last_turn_revision, "last_sequence": session.sequence, "profile": session.profile, "agent": session.thread.saved(),
+            "approval_mode": session.approval_mode.saved(), "title": session.title, "messages": session.messages, "last_turn_revision": session.last_turn_revision, "last_sequence": session.sequence, "profile": session.profile, "agent": session.thread.saved(), "ended": session.ended.as_ref().map(|ended| &ended.0),
             "interrupted_turn": session.interrupted.as_ref().map(InterruptedTurn::saved)})
     }
 
     fn save(&self, session: &Session) -> Result<()> {
-        self.write_saved(&session.id, &Self::saved_body(session))
+        Self::write_to(&self.state, session)
+    }
+
+    fn write_to(state: &Path, session: &Session) -> Result<()> {
+        write_saved(state, &session.id, &Self::saved_body(session))
     }
 
     fn write_saved(&self, id: &str, body: &Value) -> Result<()> {
-        let raw = body.to_string();
-        if raw.len() > 2 * MAX_FRAME {
-            return fail("session state exceeds limit");
-        }
-        let temporary = self.state.join(format!(".session-{}", runtime::token()));
-        let result = (|| -> std::io::Result<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&temporary)?;
-            file.write_all(raw.as_bytes())?;
-            file.sync_all()?;
-            std::fs::rename(&temporary, self.state.join(format!("{id}.json")))
-        })();
-        let _ = std::fs::remove_file(&temporary);
-        result.map_err(|_| ToolError("session state unavailable".into()))
+        write_saved(&self.state, id, body)
     }
 
     fn create(&self, request: &Value) -> Result<Value> {
@@ -761,6 +769,14 @@ impl Service {
         )?;
         session.reasoning_effort = Self::effort(request)?;
         session.server = self.server();
+        if session.server {
+            let state = self.state.clone();
+            session.keep = Some(Rc::new(move |session| {
+                if let Err(error) = Self::write_to(&state, session) {
+                    eprintln!("agent harness: {}", error.0);
+                }
+            }));
+        }
         session.model_gateway = self.config["gateway_socket"]
             .as_str()
             .map(|path| Gateway { path: path.into() });
@@ -920,6 +936,7 @@ impl Service {
             s.last_turn_revision = last_revision(&body, &s.messages);
             s.interrupted = InterruptedTurn::from_saved(&body["interrupted_turn"]);
             s.thread = crate::agents::Thread::from_saved(&body["agent"]);
+            s.ended = body["ended"].as_str().map(|ended| ToolError(ended.into()));
             self.save(&s)?;
         }
         let approval_mode = session.borrow().approval_mode.wire();

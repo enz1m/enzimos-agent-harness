@@ -1389,6 +1389,23 @@ mod antigravity {
     }
 }
 
+#[test]
+fn a_flood_ends_the_program_and_long_output_does_not() {
+    run(async {
+        let fixture = Fixture::new("agent-codex", CODEX);
+        let id = fixture.open("agent-codex").await;
+        let (events, ended) = fixture.say(&id, "long").await;
+        assert_eq!(ended["ok"], true, "{ended}");
+        assert_eq!(joined(&events, "message.delta"), "Done.");
+        let before = fixture.pid("pid");
+        assert_eq!(fixture.say(&id, "flood").await.1["ok"], true);
+        ends(before).await;
+        let (events, ended) = fixture.say(&id, "hello").await;
+        assert_eq!(ended["ok"], true, "{ended}");
+        assert_eq!(joined(&events, "message.delta"), "You said hello");
+    });
+}
+
 mod server {
     use super::*;
 
@@ -1500,6 +1517,81 @@ mod server {
                     expected.as_str()
                 );
             }
+        });
+    }
+
+    #[test]
+    fn another_tool_between_answers_ends_the_chat_for_good() {
+        run(async {
+            for (agent, script, tool) in [
+                ("agent-codex", CODEX, "commandExecution"),
+                ("agent-claude", CLAUDE, "Bash"),
+                ("agent-antigravity", ANTIGRAVITY, "command"),
+            ] {
+                let fixture = Fixture::server(agent, script);
+                let id = fixture.chat(agent).await;
+                let (_, ended) = fixture.say(&id, "late").await;
+                assert_eq!(ended["ok"], true, "{agent}: {ended}");
+                ends(fixture.pid("pid")).await;
+                // Nobody sent another message before the harness ended.
+                fixture.serve();
+                let resumed = fixture
+                    .ask(json!({"method": "session.resume", "session_id": id}))
+                    .await;
+                assert_eq!(resumed["ok"], true, "{resumed}");
+                assert_eq!(
+                    fixture.say(&id, "hello").await.1["error"],
+                    format!("agent-foreign-tool:{agent}:{tool}").as_str()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn a_request_with_two_names_is_not_allowed() {
+        run(async {
+            let agent = "agent-antigravity";
+            let fixture = Fixture::server(agent, ANTIGRAVITY);
+            let id = fixture.chat(agent).await;
+            assert_eq!(
+                fixture.say(&id, "two names").await.1["error"],
+                "agent-foreign-tool:agent-antigravity:run_command"
+            );
+            ends(fixture.pid("pid")).await;
+            assert!(
+                fixture
+                    .requests("answer")
+                    .iter()
+                    .all(|answer| answer["optionId"] != "once")
+            );
+        });
+    }
+
+    #[test]
+    fn a_client_cannot_make_the_harness_hold_long_ids() {
+        run(async {
+            let agent = "agent-codex";
+            let fixture = Fixture::server(agent, CODEX);
+            let id = fixture.chat(agent).await;
+            fixture.say(&id, "hello").await;
+            let path = fixture.config["agents"][agent]["bridge"]
+                .as_str()
+                .expect("path");
+            let (input, mut output) = UnixStream::connect(path)
+                .await
+                .expect("bridge")
+                .into_split();
+            let mut lines = BufReader::new(input).lines();
+            let hello = json!({"token": fixture.token()});
+            let ping = |id: Value| json!({"id": id, "method": "ping"});
+            let sent = format!(
+                "{hello}\n{}\n{}\n",
+                ping(json!("a")),
+                ping(json!("b".repeat(900_000)))
+            );
+            let _ = output.write_all(sent.as_bytes()).await;
+            assert!(lines.next_line().await.expect("answer").is_some());
+            assert!(!matches!(lines.next_line().await, Ok(Some(_))));
         });
     }
 

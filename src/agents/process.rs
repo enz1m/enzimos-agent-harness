@@ -23,6 +23,9 @@ const MAX_LINE: u64 = 16 * 1024 * 1024;
 const TAIL: usize = 4096;
 /// Messages held for an idle chat before the program is stopped.
 const MAX_WAITING: usize = 20_000;
+/// Memory for messages nobody has taken yet, to and from one program. Text that
+/// is read as it arrives never comes near it.
+const MAX_HELD: usize = 64 * 1024 * 1024;
 const SERVICE: &str = "enzimos-agent-harness.service";
 
 /// Where the vendors' installers put their programs.
@@ -304,6 +307,34 @@ pub(super) enum Dialect {
     Control,
 }
 
+/// About how much memory a line of JSON takes once it is parsed. Small values in
+/// objects and lists take far more than their text.
+pub(super) fn weight(line: &[u8]) -> usize {
+    let (mut quoted, mut escaped, mut total) = (false, false, line.len());
+    for byte in line {
+        if quoted {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => quoted = false,
+                _ => {}
+            }
+        } else {
+            total += match byte {
+                b'"' => {
+                    quoted = true;
+                    0
+                }
+                b'{' => 640,
+                b'[' => 128,
+                b',' => 64,
+                _ => 0,
+            };
+        }
+    }
+    total
+}
+
 /// Reads past the rest of a line; false when the program has ended.
 async fn skip_line(stdout: &mut (impl AsyncBufReadExt + Unpin)) -> bool {
     loop {
@@ -349,6 +380,8 @@ fn last_words(text: &str) -> String {
 
 type Answer = std::result::Result<Value, Value>;
 type Waiting = Rc<RefCell<HashMap<String, oneshot::Sender<Answer>>>>;
+/// Sees each of the program's own messages as it arrives; true ends the program.
+type Watch = Box<dyn FnMut(&Value) -> bool>;
 
 /// A running program: requests to it, and everything it sends by itself.
 pub(super) struct Peer {
@@ -356,7 +389,10 @@ pub(super) struct Peer {
     dialect: Dialect,
     out: mpsc::UnboundedSender<Vec<u8>>,
     waiting: Waiting,
-    incoming: RefCell<Option<mpsc::UnboundedReceiver<Value>>>,
+    incoming: RefCell<Option<mpsc::UnboundedReceiver<(usize, Value)>>>,
+    /// The weight of the messages waiting in both directions.
+    held: Rc<Cell<usize>>,
+    watch: Rc<RefCell<Option<Watch>>>,
     ended: Rc<Cell<bool>>,
     /// The program's own last words, for a failure it does not report otherwise.
     said: Rc<RefCell<Vec<u8>>>,
@@ -372,6 +408,13 @@ impl Drop for Peer {
             task.abort();
         }
     }
+}
+
+fn flooded(agent: AgentId) {
+    eprintln!(
+        "agent harness: {} was stopped: more of its messages were waiting than can be held",
+        agent.id()
+    );
 }
 
 fn answer(dialect: Dialect, message: &Value) -> Option<(String, Answer)> {
@@ -434,15 +477,20 @@ impl Peer {
         let waiting = Waiting::default();
         let tree = Rc::new(tree);
         let ended = Rc::new(Cell::new(false));
+        let held = Rc::new(Cell::new(0_usize));
+        let watch = Rc::new(RefCell::new(None::<Watch>));
         // A task of its own, so a cancelled request never leaves half a line.
+        let sent = Rc::clone(&held);
         let writer = tokio::task::spawn_local(async move {
             while let Some(line) = lines.recv().await {
                 if stdin.write_all(&line).await.is_err() || stdin.flush().await.is_err() {
                     break;
                 }
+                sent.set(sent.get().saturating_sub(line.len()));
             }
         });
         let (answers, scope, over) = (Rc::clone(&waiting), Rc::clone(&tree), Rc::clone(&ended));
+        let (load, watching) = (Rc::clone(&held), Rc::clone(&watch));
         let reader = tokio::task::spawn_local(async move {
             let mut line = Vec::new();
             loop {
@@ -461,6 +509,11 @@ impl Peer {
                     }
                     continue;
                 }
+                let size = weight(&line);
+                if load.get().saturating_add(size) > MAX_HELD {
+                    flooded(agent);
+                    break;
+                }
                 let Ok(message) = serde_json::from_slice::<Value>(&line) else {
                     continue;
                 };
@@ -470,8 +523,15 @@ impl Peer {
                     if let Some(sender) = answers.borrow_mut().remove(&id) {
                         let _ = sender.send(result);
                     }
-                } else if sender.send(message).is_err() {
-                    break;
+                } else {
+                    let ends = watching
+                        .borrow_mut()
+                        .as_mut()
+                        .is_some_and(|watch| watch(&message));
+                    if ends || sender.send((size, message)).is_err() {
+                        break;
+                    }
+                    load.set(load.get() + size);
                 }
             }
             scope.kill();
@@ -487,6 +547,8 @@ impl Peer {
             out,
             waiting,
             incoming: RefCell::new(Some(incoming)),
+            held,
+            watch,
             ended,
             said,
             next: Cell::new(0),
@@ -497,6 +559,11 @@ impl Peer {
 
     pub(super) fn tree(&self) -> &Rc<Tree> {
         &self.tree
+    }
+
+    /// Lets `watch` see every message from now on, also while nobody listens.
+    pub(super) fn watch(&self, watch: impl FnMut(&Value) -> bool + 'static) {
+        self.watch.replace(Some(Box::new(watch)));
     }
 
     /// The failure of a program that ended by itself, with its last words.
@@ -511,7 +578,16 @@ impl Peer {
     pub(super) fn send(&self, message: &Value) -> Result<()> {
         let mut raw = message.to_string().into_bytes();
         raw.push(b'\n');
-        self.out.send(raw).map_err(|_| self.stopped())
+        let held = self.held.get().saturating_add(raw.len());
+        if held > MAX_HELD {
+            // The program does not read what it is sent.
+            flooded(self.agent);
+            self.tree.kill();
+            return Err(self.stopped());
+        }
+        self.out.send(raw).map_err(|_| self.stopped())?;
+        self.held.set(held);
+        Ok(())
     }
 
     /// Sends a request; the outer error is a stopped program, the inner one its refusal.
@@ -617,16 +693,24 @@ impl Peer {
 /// Gives the message stream back to its program when a turn ends.
 pub(super) struct Messages<'a> {
     peer: &'a Peer,
-    receiver: Option<mpsc::UnboundedReceiver<Value>>,
+    receiver: Option<mpsc::UnboundedReceiver<(usize, Value)>>,
 }
 
 impl Messages<'_> {
     pub(super) async fn next(&mut self) -> Option<Value> {
-        self.receiver.as_mut()?.recv().await
+        let message = self.receiver.as_mut()?.recv().await?;
+        Some(self.taken(message))
     }
 
     pub(super) fn waiting(&mut self) -> Option<Value> {
-        self.receiver.as_mut()?.try_recv().ok()
+        let message = self.receiver.as_mut()?.try_recv().ok()?;
+        Some(self.taken(message))
+    }
+
+    fn taken(&self, (size, message): (usize, Value)) -> Value {
+        let held = &self.peer.held;
+        held.set(held.get().saturating_sub(size));
+        message
     }
 }
 

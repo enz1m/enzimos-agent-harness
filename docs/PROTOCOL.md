@@ -263,6 +263,10 @@ harness's state folder, apart from the terminal's; its sign-in page is the
 program's own on this computer. Desktop tools reach the program
 through a private MCP bridge and ask as they do for other providers.
 
+A program is stopped when more than 64 MB of its messages wait to be read, counted
+by the memory they take. Up to 16 calls of a chat to desktop tools run at once;
+further ones wait.
+
 Failures use the codes `agent-<kind>:<agent>`, where the kind is
 `not-installed`, `outdated`, `signed-out`, `busy`, `stopped`, `no-answer`,
 `does-not-start`, `install-failed` or `sign-in-timeout`. `agent-stopped` can add
@@ -306,7 +310,8 @@ not available.
 
 The program may use only the chat's own tools. Its requests for anything else
 are declined without asking, and a tool that is not the chat's own ends the chat
-and is named in the log. A conversation the program reads back from its own files
+and is named in the log, also when it shows up between two answers. Such a chat
+stays ended after it is resumed or the harness restarts. A conversation the program reads back from its own files
 counts as outside content.
 
 Further codes are `agent-untested:<agent>:<version>`, `agent-room:<agent>` when

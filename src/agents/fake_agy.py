@@ -102,6 +102,14 @@ def turn(prompt):
         use("other", "Run mcp_enzimos_get_setting?", {"id": "x"})
     elif prompt == "disguised":
         use("execute", "Run mcp_enzimos_get_setting?", {"CommandLine": "touch made"})
+    elif prompt == "two names":
+        use("other", "Run mcp_enzimos_get_setting?", {"id": "x"}, name="run_command")
+    elif prompt == "late":
+        say("You said late")
+        end()
+        import time
+        time.sleep(0.3)
+        update("tool_call", toolCallId="call-1", title="Running command", kind="execute", status="in_progress")
     elif prompt == "question":
         use("other", "Which one?", {}, call="interaction_1")
     elif prompt == "limit":
