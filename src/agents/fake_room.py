@@ -27,6 +27,11 @@ def arguments(line):
 
 while True:
     stream, _ = listener.accept()
+    leaving = os.path.join(here, "leaving")
+    if os.path.exists(leaving) and os.path.getsize(leaving):
+        os.truncate(leaving, os.path.getsize(leaving) - 1)
+        stream.close()
+        continue
     raw = b""
     while not raw.endswith(b"\n"):
         raw += stream.recv(1)

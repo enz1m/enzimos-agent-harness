@@ -82,6 +82,11 @@ impl Tree {
         tree
     }
 
+    /// The turn of a connection that no program answered.
+    pub(super) fn give_back(&self) -> Option<OwnedSemaphorePermit> {
+        self.line.take().map(|(_, turn)| turn)
+    }
+
     /// Turns true when the program was told to end or has ended.
     pub(super) fn closed(&self) -> watch::Receiver<bool> {
         self.closed.subscribe()

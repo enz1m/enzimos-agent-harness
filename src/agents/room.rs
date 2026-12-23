@@ -28,6 +28,9 @@ const MAX_ANSWER: u64 = 4096;
 const ANSWER: Duration = Duration::from_secs(60);
 /// Longer than an earlier connection may take to end.
 const TURN: Duration = Duration::from_secs(20);
+/// How long a unit may still be ending after an earlier harness has left it.
+const LEAVING: Duration = Duration::from_secs(6);
+const AGAIN: Duration = Duration::from_millis(300);
 /// The user a number of another namespace shows as.
 const NOBODY: u32 = 65534;
 
@@ -191,29 +194,43 @@ impl Runner for Errand {
             .ok()
             .and_then(std::result::Result::ok)
             .ok_or_else(|| error(agent, "in-use"))?;
-        let stream = UnixStream::connect(&self.room.socket)
-            .await
-            .map_err(broken)?
-            .into_std()
-            .map_err(broken)?;
-        let tree = Tree::connected(stream.try_clone().map_err(broken)?, turn);
-        self.room.closed.replace(Some(tree.closed()));
-        let (output, mut input) = UnixStream::from_std(stream).map_err(broken)?.into_split();
-        let mut output = BufReader::new(output);
-        let mut line = Vec::new();
-        let greeting = async {
-            input
-                .write_all(format!("{}\n", self.line).as_bytes())
-                .await?;
-            (&mut output)
-                .take(MAX_ANSWER)
-                .read_until(b'\n', &mut line)
+        let until = tokio::time::Instant::now() + LEAVING;
+        let mut turn = Some(turn);
+        let (tree, input, output, line) = loop {
+            let stream = UnixStream::connect(&self.room.socket)
                 .await
+                .map_err(broken)?
+                .into_std()
+                .map_err(broken)?;
+            let tree = Tree::connected(
+                stream.try_clone().map_err(broken)?,
+                turn.take().ok_or_else(|| error(agent, "in-use"))?,
+            );
+            self.room.closed.replace(Some(tree.closed()));
+            let (output, mut input) = UnixStream::from_std(stream).map_err(broken)?.into_split();
+            let mut output = BufReader::new(output);
+            let mut line = Vec::new();
+            let greeting = async {
+                input
+                    .write_all(format!("{}\n", self.line).as_bytes())
+                    .await?;
+                (&mut output)
+                    .take(MAX_ANSWER)
+                    .read_until(b'\n', &mut line)
+                    .await
+            };
+            let read = tokio::time::timeout(ANSWER, greeting)
+                .await
+                .map_err(|_| error(agent, "does-not-start"))?;
+            // systemd drops a connection unanswered while the unit's last one is open.
+            if line.is_empty() && tokio::time::Instant::now() < until {
+                turn = tree.give_back();
+                tokio::time::sleep(AGAIN).await;
+                continue;
+            }
+            read.map_err(broken)?;
+            break (tree, input, output, line);
         };
-        tokio::time::timeout(ANSWER, greeting)
-            .await
-            .map_err(|_| error(agent, "does-not-start"))?
-            .map_err(broken)?;
         // A connection that closes without a whole answer has none to give.
         let answer = Some(&line)
             .filter(|line| line.ends_with(b"\n"))

@@ -1494,6 +1494,17 @@ mod server {
     }
 
     #[test]
+    fn a_unit_that_is_still_ending_is_waited_for() {
+        run(async {
+            let fixture = Fixture::server("agent-codex", CODEX);
+            std::fs::write(fixture.programs.path().join("leaving"), "...").expect("write");
+            let id = fixture.chat("agent-codex").await;
+            let (_, ended) = fixture.say(&id, "hello").await;
+            assert_eq!(ended["ok"], true, "{ended}");
+        });
+    }
+
+    #[test]
     fn another_tool_ends_the_chat() {
         run(async {
             for (agent, script, prompt, tool) in [
