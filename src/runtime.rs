@@ -599,11 +599,11 @@ pub struct Session {
     pub(crate) reread: bool,
     /// Why no agent program answers this chat any more.
     pub(crate) ended: Option<ToolError>,
-    /// Writes the chat to disk.
+    /// Writes to disk why the chat was ended.
     pub(crate) keep: Option<Keep>,
 }
 
-type Keep = Rc<dyn Fn(&Session)>;
+type Keep = Rc<dyn Fn(&str, &ToolError)>;
 
 pub type Shared = Rc<RefCell<Session>>;
 
@@ -726,13 +726,11 @@ impl Session {
             .observe_with_target(tool, &Value::Null, &Value::Null, None);
     }
 
-    /// Ends the chat for good. A running turn saves it when it finishes.
+    /// Ends the chat for good. That is on disk at once, also while a turn runs.
     pub(crate) fn end(&mut self, why: ToolError) {
-        self.ended.get_or_insert(why);
-        if self.task.is_none()
-            && let Some(keep) = self.keep.clone()
-        {
-            keep(self);
+        let why = self.ended.get_or_insert(why);
+        if let Some(keep) = &self.keep {
+            keep(&self.id, why);
         }
     }
 

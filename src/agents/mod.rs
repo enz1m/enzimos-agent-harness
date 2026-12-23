@@ -482,16 +482,17 @@ fn history(messages: &[Value]) -> String {
 /// Runs one message to its end with the chat's program.
 pub(crate) async fn run(session: &Shared, agents: &Agents, request: Request<'_>) -> Result<()> {
     let agent = request.agent;
-    let ended = session.borrow().ended.clone();
-    if let Some(ended) = ended {
-        return Err(ended);
-    }
     let slot = session.borrow().agent.clone();
     // A stopped turn finishes first, so its output never lands in this one.
     let mut lease = Lease {
         slot: Some(slot.0.lock_owned().await),
         settled: true,
     };
+    // The stopped turn can have been what ended the chat.
+    let ended = session.borrow().ended.clone();
+    if let Some(ended) = ended {
+        return Err(ended);
+    }
     let (model, effort, mode) = {
         let s = session.borrow();
         (s.model.clone(), s.reasoning_effort.clone(), s.approval_mode)

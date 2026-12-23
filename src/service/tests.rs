@@ -26,6 +26,28 @@ fn call(id: &str, name: &str, arguments: Value) -> Value {
 }
 
 #[test]
+fn an_ended_chat_is_on_disk_at_once_even_when_the_chat_cannot_be_saved() {
+    let state = private();
+    let config =
+        json!({"host": "server", "providers": ["agent-codex"], "profiles": {"default": {}}});
+    let service = Service::new(config, state.path(), Some(scripted(vec![]).0), &[]).unwrap();
+    let created = service
+        .create(&json!({"provider": "agent-codex", "model": "m-1"}))
+        .unwrap();
+    let id = &created["session_id"];
+    let session = Rc::clone(&service.sessions.borrow()[id.as_str().unwrap()]);
+    let mut checkpoint = Service::saved_body(&session.borrow());
+    let long = json!({"role": "user", "content": "x".repeat(2 * MAX_FRAME)});
+    session.borrow_mut().messages.push(long);
+    session.borrow_mut().end(ToolError("why".into()));
+    assert!(service.save(&session.borrow()).is_err());
+    assert_eq!(service.stored(id).unwrap()["ended"], "why");
+    // A copy made before the end does not take it back.
+    service.write_checkpoint(&mut checkpoint, &session).unwrap();
+    assert_eq!(service.stored(id).unwrap()["ended"], "why");
+}
+
+#[test]
 fn a_users_file_does_not_make_a_server() {
     let dir = private();
     let path = dir.path().join("config.json");

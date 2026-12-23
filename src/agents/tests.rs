@@ -1548,6 +1548,29 @@ mod server {
     }
 
     #[test]
+    fn a_message_that_waits_for_a_stopped_answer_does_not_restart_an_ended_chat() {
+        run(async {
+            let agent = "agent-codex";
+            let fixture = Fixture::server(agent, CODEX);
+            let id = fixture.chat(agent).await;
+            let mut turn = fixture
+                .call(json!({"method": "turn.start", "session_id": id, "prompt": "sly"}))
+                .await;
+            turn.until("message.delta").await;
+            fixture
+                .ask(json!({"method": "turn.cancel", "session_id": id}))
+                .await;
+            assert_eq!(turn.end().await.1["status"], "cancelled");
+            let (_, ended) = fixture.say(&id, "hello").await;
+            assert_eq!(
+                ended["error"],
+                "agent-foreign-tool:agent-codex:commandExecution"
+            );
+            assert_eq!(fixture.requests("initialize").len(), 1);
+        });
+    }
+
+    #[test]
     fn a_request_with_two_names_is_not_allowed() {
         run(async {
             let agent = "agent-antigravity";

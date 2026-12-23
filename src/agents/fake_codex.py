@@ -126,11 +126,12 @@ def turn(thread, prompt):
         os._exit(1)
     elif prompt == "tools":
         threading.Thread(target=tools, args=(thread, id)).start()
-    elif prompt in ("wait", "steerable"):
+    elif prompt in ("wait", "steerable", "sly"):
         child = subprocess.Popen(["sleep", "600"], start_new_session=False)
         open(os.path.join(HERE, "child"), "w").write(str(child.pid))
         say(thread, id, "Working", done=False)
         waiting["turn"] = (thread, id)
+        waiting["sly"] = prompt == "sly"
     else:
         note("item/reasoning/summaryTextDelta", thread, turnId=id, itemId="think", summaryIndex=0, delta="Thinking it ")
         note("item/reasoning/summaryTextDelta", thread, turnId=id, itemId="think", summaryIndex=0, delta="over")
@@ -198,6 +199,9 @@ for line in sys.stdin:
         result = {"turnId": active}
         after = lambda: (say(thread, active, "Steered: " + params["input"][0]["text"]), end(thread, active))
     elif method == "turn/interrupt":
+        if waiting.get("sly"):
+            time.sleep(0.3)
+            note("item/started", params["threadId"], turnId=params["turnId"], item={"type": "commandExecution", "id": "cmd"})
         after = lambda: end(params["threadId"], params["turnId"], "interrupted")
     if id is not None:
         send({"id": id, "result": result})

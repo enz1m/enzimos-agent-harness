@@ -142,11 +142,60 @@ pub(crate) fn home() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("/nonexistent"), PathBuf::from)
 }
 
+/// Room in a saved chat that is already full for the reason it was ended.
+const ENDED: usize = 1024;
+
+fn read_saved(state: &Path, identity: &Value) -> Result<Value> {
+    let identity = session_id(identity)?;
+    let path = state.join(format!("{identity}.json"));
+    let invalid = || ToolError("invalid saved session file".into());
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .map_err(|_| invalid())?;
+    let m = file.metadata().map_err(|_| invalid())?;
+    if !m.is_file()
+        || m.uid() != uid()
+        || m.mode() & 0o077 != 0
+        || m.len() > (2 * MAX_FRAME + ENDED) as u64
+    {
+        return Err(invalid());
+    }
+    let mut raw = Vec::new();
+    (&mut file)
+        .take((2 * MAX_FRAME + ENDED) as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| invalid())?;
+    if raw.len() > 2 * MAX_FRAME + ENDED {
+        return fail("saved session exceeds limit");
+    }
+    let body: Value = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+    if body["schema_version"] != 1
+        || !body["schema_version"].is_u64()
+        || body["id"] != identity.as_str()
+    {
+        return fail("invalid saved session format");
+    }
+    Ok(body)
+}
+
+/// Marks a saved chat as ended for good, whatever else of it can still be saved.
+fn mark_ended(state: &Path, id: &str, why: &ToolError) -> Result<()> {
+    let mut body = read_saved(state, &json!(id))?;
+    body["ended"] = json!(why.0);
+    write_raw(state, id, &body.to_string())
+}
+
 fn write_saved(state: &Path, id: &str, body: &Value) -> Result<()> {
     let raw = body.to_string();
     if raw.len() > 2 * MAX_FRAME {
         return fail("session state exceeds limit");
     }
+    write_raw(state, id, &raw)
+}
+
+fn write_raw(state: &Path, id: &str, raw: &str) -> Result<()> {
     let temporary = state.join(format!(".session-{}", runtime::token()));
     let result = (|| -> std::io::Result<()> {
         let mut file = std::fs::OpenOptions::new()
@@ -645,11 +694,14 @@ impl Service {
     }
 
     fn save(&self, session: &Session) -> Result<()> {
-        Self::write_to(&self.state, session)
+        self.write_saved(&session.id, &Self::saved_body(session))
     }
 
-    fn write_to(state: &Path, session: &Session) -> Result<()> {
-        write_saved(state, &session.id, &Self::saved_body(session))
+    /// Saves a running turn so far. The chat can have been ended since it began.
+    fn write_checkpoint(&self, checkpoint: &mut Value, session: &Shared) -> Result<()> {
+        let session = session.borrow();
+        checkpoint["ended"] = json!(session.ended.as_ref().map(|ended| &ended.0));
+        self.write_saved(&session.id, checkpoint)
     }
 
     fn write_saved(&self, id: &str, body: &Value) -> Result<()> {
@@ -771,8 +823,8 @@ impl Service {
         session.server = self.server();
         if session.server {
             let state = self.state.clone();
-            session.keep = Some(Rc::new(move |session| {
-                if let Err(error) = Self::write_to(&state, session) {
+            session.keep = Some(Rc::new(move |id, why| {
+                if let Err(error) = mark_ended(&state, id, why) {
                     eprintln!("agent harness: {}", error.0);
                 }
             }));
@@ -791,38 +843,7 @@ impl Service {
     }
 
     fn stored(&self, identity: &Value) -> Result<Value> {
-        let identity = session_id(identity)?;
-        let path = self.state.join(format!("{identity}.json"));
-        let invalid = || ToolError("invalid saved session file".into());
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
-            .map_err(|_| invalid())?;
-        let m = file.metadata().map_err(|_| invalid())?;
-        if !m.is_file()
-            || m.uid() != uid()
-            || m.mode() & 0o077 != 0
-            || m.len() > 2 * MAX_FRAME as u64
-        {
-            return Err(invalid());
-        }
-        let mut raw = Vec::new();
-        (&mut file)
-            .take(2 * MAX_FRAME as u64 + 1)
-            .read_to_end(&mut raw)
-            .map_err(|_| invalid())?;
-        if raw.len() > 2 * MAX_FRAME {
-            return fail("saved session exceeds limit");
-        }
-        let body: Value = serde_json::from_slice(&raw).map_err(|_| invalid())?;
-        if body["schema_version"] != 1
-            || !body["schema_version"].is_u64()
-            || body["id"] != identity.as_str()
-        {
-            return fail("invalid saved session format");
-        }
-        Ok(body)
+        read_saved(&self.state, identity)
     }
 
     fn saved_list(&self) -> Result<Value> {
@@ -1738,7 +1759,7 @@ impl Service {
                 () = tokio::time::sleep_until(flush_at), if dirty => {
                     checkpoint["interrupted_turn"] = interrupted.saved();
                     checkpoint["last_sequence"] = json!(session.borrow().sequence);
-                    dirty = self.write_saved(&id, &checkpoint).is_err();
+                    dirty = self.write_checkpoint(&mut checkpoint, &session).is_err();
                     flush_at = tokio::time::Instant::now() + CHECKPOINT_INTERVAL;
                 }
                 event = events.recv() => {
@@ -1770,7 +1791,7 @@ impl Service {
                         if first_reply && dirty {
                             checkpoint["interrupted_turn"] = interrupted.saved();
                             checkpoint["last_sequence"] = event["sequence"].clone();
-                            dirty = self.write_saved(&id, &checkpoint).is_err();
+                            dirty = self.write_checkpoint(&mut checkpoint, &session).is_err();
                             first_reply = false;
                             flush_at = tokio::time::Instant::now() + CHECKPOINT_INTERVAL;
                         }
