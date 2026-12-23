@@ -270,6 +270,49 @@ the last line the program wrote, with secrets left out. `agent-limit:<agent>:<ti
 reset time in Unix seconds when it is known. `agent-error:<agent>:<message>`
 carries the program's own message.
 
+## In a server's dashboard
+
+`"host": "server"` makes the harness answer in a server's dashboard. The
+configuration must then belong to root, must not be writable by others and holds
+no secrets. A chat has the tools of the configured `mcp_servers` and the time:
+no files, commands, web pages, screenshots, workspaces or other approval modes.
+
+Each vendor program runs in a unit of its own, named in `agents`. The harness
+starts none itself:
+
+```json
+{
+  "host": "server",
+  "agents": {
+    "agent-codex": {
+      "socket": "/run/codex/start.sock",
+      "bridge": "/run/bridge/codex/tools.sock",
+      "uid": 990,
+      "versions": ["0.150.0"]
+    }
+  }
+}
+```
+
+The harness connects to `socket`, sends one line that says what it needs and
+reads one answer line; after that the connection is the program's input and
+output. It listens at `bridge`, where only `uid` may connect, with a token that
+is random for each connection, kept in memory and refused once the connection
+ends or while no answer runs. A version that `versions` does not list is
+refused. One program answers at a time, and an idle one is ended for the next
+chat. `agents.status` returns the last known account with `in_use` while a chat
+has the connection. `agents.install`, `agents.update` and `agents.sign_in` are
+not available.
+
+The program may use only the chat's own tools. Its requests for anything else
+are declined without asking, and a tool that is not the chat's own ends the chat
+and is named in the log. A conversation the program reads back from its own files
+counts as outside content.
+
+Further codes are `agent-untested:<agent>:<version>`, `agent-room:<agent>` when
+the unit is not set up as it should be, `agent-foreign-tool:<agent>:<tool>` and
+`agent-in-use:<agent>`.
+
 ## Skills
 
 `skills.list` discovers summaries without executing code. `skills.load` takes name

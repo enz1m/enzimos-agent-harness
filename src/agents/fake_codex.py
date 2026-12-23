@@ -46,7 +46,7 @@ def fail(thread, turn, message, info):
 
 def tools(thread, turn):
     server = config["mcp_servers.enzimos"]
-    path = server["args"][1]
+    path = os.environ.get("BRIDGE_SOCKET") or server["args"][1]
     found = []
     for name, token in (("stranger", "wrong"), ("unknown", server["env"]["ENZIMOS_AGENT_BRIDGE"])):
         peer = socket.socket(socket.AF_UNIX)

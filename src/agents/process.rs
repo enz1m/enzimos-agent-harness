@@ -14,7 +14,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
-    sync::{mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, mpsc, oneshot, watch},
 };
 
 /// One message from the program. Whole command outputs and patches arrive in one line.
@@ -53,13 +53,37 @@ pub(super) fn cgroup(pid: i32) -> Option<String> {
 }
 
 /// The process tree of one vendor program. Dropping it ends every process in it.
+#[derive(Default)]
 pub(super) struct Tree {
     group: Cell<Option<i32>>,
     unit: Option<String>,
     scope: RefCell<Option<String>>,
+    /// A program in a unit of its own, which ends with its connection.
+    line: RefCell<Option<(std::os::unix::net::UnixStream, OwnedSemaphorePermit)>>,
+    closed: watch::Sender<bool>,
 }
 
+/// How long a unit may take to end after its connection was closed.
+const CLOSING: Duration = Duration::from_secs(15);
+/// Between the end of a unit's connection and room for the next one.
+const SETTLING: Duration = Duration::from_millis(300);
+
 impl Tree {
+    /// A program reached over `line`. The next connection waits for `turn`.
+    pub(super) fn connected(
+        line: std::os::unix::net::UnixStream,
+        turn: OwnedSemaphorePermit,
+    ) -> Self {
+        let tree = Self::default();
+        tree.line.replace(Some((line, turn)));
+        tree
+    }
+
+    /// Turns true when the program was told to end or has ended.
+    pub(super) fn closed(&self) -> watch::Receiver<bool> {
+        self.closed.subscribe()
+    }
+
     /// The program's scope once systemd has moved it there.
     pub(super) fn scope(&self) -> Option<String> {
         let unit = self.unit.as_deref()?;
@@ -74,6 +98,22 @@ impl Tree {
 
     #[allow(unsafe_code, reason = "Linux syscall ABI (kill).")]
     pub(super) fn kill(&self) {
+        self.closed.send_replace(true);
+        if let Some((line, turn)) = self.line.take() {
+            let _ = line.shutdown(std::net::Shutdown::Write);
+            // The unit has ended once it closes its side.
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    if let Ok(mut rest) = tokio::net::UnixStream::from_std(line) {
+                        let mut nothing = tokio::io::sink();
+                        let ended = tokio::io::copy(&mut rest, &mut nothing);
+                        let _ = tokio::time::timeout(CLOSING, ended).await;
+                    }
+                    tokio::time::sleep(SETTLING).await;
+                    drop(turn);
+                });
+            }
+        }
         // Commands the agent left behind can have their own process groups.
         if let Some(scope) = self.scope() {
             let _ = std::fs::write(format!("/sys/fs/cgroup{scope}/cgroup.kill"), "1");
@@ -101,12 +141,12 @@ pub(super) trait Runner {
 
 /// A started program and its streams.
 pub(super) struct Running {
-    input: Box<dyn AsyncWrite + Unpin>,
-    output: Box<dyn AsyncRead + Unpin>,
-    errors: Box<dyn AsyncRead + Unpin>,
-    tree: Tree,
+    pub(super) input: Box<dyn AsyncWrite + Unpin>,
+    pub(super) output: Box<dyn AsyncRead + Unpin>,
+    pub(super) errors: Box<dyn AsyncRead + Unpin>,
+    pub(super) tree: Tree,
     /// Holds the program and waits for its end.
-    end: Pin<Box<dyn Future<Output = ()>>>,
+    pub(super) end: Pin<Box<dyn Future<Output = ()>>>,
 }
 
 /// A vendor program to start on this computer.
@@ -201,6 +241,8 @@ impl Launch {
             group: Cell::new(child.id().and_then(|pid| i32::try_from(pid).ok())),
             unit,
             scope: RefCell::default(),
+            line: RefCell::default(),
+            closed: watch::Sender::default(),
         };
         Ok((child, tree))
     }

@@ -114,6 +114,11 @@ pub(crate) fn tools_schema(screenshots: Access, terminal: bool) -> Vec<Value> {
     tools
 }
 
+/// Keeps the one built-in tool that reaches nothing of the computer or the network.
+fn retain_server_tools(tools: &mut Vec<Value>) {
+    tools.retain(|tool| tool["function"]["name"] == "local_time");
+}
+
 const NO_WORKSPACE: &str = "no workspace folder is configured; add one in Settings -> Assistant";
 pub(crate) const ACTION_DECLINED: &str = "tool action declined or approval expired";
 /// What the model hears when the user refuses a terminal command or lets its request lapse.
@@ -588,6 +593,12 @@ pub struct Session {
     /// The user's own agent program, when one answers this chat.
     pub(crate) agent: crate::agents::Slot,
     pub(crate) thread: crate::agents::Thread,
+    /// The chat is in a server's dashboard, which has none of a desktop's tools.
+    pub(crate) server: bool,
+    /// Its agent program has read the conversation back from its own files.
+    pub(crate) reread: bool,
+    /// Why no agent program answers this chat any more.
+    pub(crate) ended: Option<ToolError>,
 }
 
 pub type Shared = Rc<RefCell<Session>>;
@@ -642,6 +653,9 @@ impl Session {
             steered: Rc::default(),
             agent: crate::agents::Slot::default(),
             thread: crate::agents::Thread::default(),
+            server: false,
+            reread: false,
+            ended: None,
         })
     }
 
@@ -705,6 +719,17 @@ impl Session {
     pub(crate) fn saw_outside_content(&mut self, tool: &str) {
         self.turn_trust
             .observe_with_target(tool, &Value::Null, &Value::Null, None);
+    }
+
+    /// Reviews this turn's actions as after outside content when the program may have
+    /// changed what it read back.
+    pub(crate) fn distrust_reread(&mut self) {
+        if self.reread {
+            self.turn_trust.fresh_broker_review = true;
+            self.turn_trust
+                .source
+                .get_or_insert_with(|| "the saved chat".into());
+        }
     }
 
     /// Moves the oldest steering message into the transcript once a program has it.
@@ -1108,6 +1133,9 @@ pub(crate) async fn invoke(
         has_scratch,
         has_extensions,
     );
+    if session.borrow().server {
+        retain_server_tools(&mut schemas);
+    }
     if desktop_generation.is_some() {
         schemas.extend(desktop::schemas());
     }
@@ -1856,9 +1884,9 @@ pub(crate) async fn run_configured(
     if instructions.is_some_and(|i| i.len() > 131072) {
         return fail("skill instruction context exceeds limit");
     }
-    let (provider, screenshots, terminal) = {
+    let (provider, screenshots, terminal, server) = {
         let s = session.borrow();
-        (s.provider.clone(), s.screenshots, s.terminal)
+        (s.provider.clone(), s.screenshots, s.terminal, s.server)
     };
     let known_local = Profile::is_builtin(&provider, model);
     // The small on-device models never get the terminal.
@@ -1871,6 +1899,9 @@ pub(crate) async fn run_configured(
         },
         terminal,
     );
+    if server {
+        retain_server_tools(&mut tools);
+    }
     let mut center_schemas = Vec::new();
     let mut setting_read = None;
     let include_app_meta = !known_local || mcp.is_some_and(Mcp::has_center_overflow);
@@ -1936,8 +1967,11 @@ pub(crate) async fn run_configured(
             &full_tools,
         );
         let (instructions, profile_tools) = match &local {
+            // The profile's own instructions are about a desktop.
             Some(profile) => (
-                Some(profile.instructions.as_str()),
+                instructions
+                    .filter(|_| server)
+                    .or(Some(profile.instructions.as_str())),
                 profile.tools.as_slice(),
             ),
             None => (instructions, full_tools.as_slice()),
@@ -2023,6 +2057,7 @@ pub(crate) async fn run_configured(
             let active_user = messages.iter().rposition(|m| m["role"] == "user");
             // Keep the template's system and tool prefix reusable. Never persist hints in history.
             if known_local
+                && !server
                 && let Some(i) = active_user
                 && let Some(user) = messages[i]["content"].as_str()
             {
@@ -2563,6 +2598,37 @@ mod transcript_tests {
         assert!(trust.review_action("browser_open", true));
         assert!(trust.review_action("computer_click", true));
         assert!(!trust.review_action("file_read", false));
+    }
+
+    #[tokio::test]
+    async fn a_server_chat_has_no_desktop_tools_and_distrusts_a_reread_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = desktop_session(dir.path());
+        session.borrow_mut().server = true;
+        for (tool, arguments) in [
+            ("web_fetch", json!({"url": "https://example.com/"})),
+            ("file_read", json!({"path": "a"})),
+            ("command", json!({"argv": ["true"]})),
+        ] {
+            let result = invoke(
+                &session,
+                "call",
+                tool,
+                arguments,
+                None,
+                &mut None,
+                "m",
+                (None, None),
+            )
+            .await;
+            assert_eq!(result, Err(ToolError("unknown tool".into())), "{tool}");
+        }
+        let mut state = session.borrow_mut();
+        state.distrust_reread();
+        assert!(!state.turn_trust.review_action("x", true));
+        state.reread = true;
+        state.distrust_reread();
+        assert!(state.turn_trust.review_action("x", true));
     }
 
     #[test]

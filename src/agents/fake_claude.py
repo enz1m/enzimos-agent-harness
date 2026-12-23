@@ -93,7 +93,7 @@ def tools():
     found = []
     for name, token in (("stranger", "wrong"), ("unknown", server["env"]["ENZIMOS_AGENT_BRIDGE"])):
         peer = socket.socket(socket.AF_UNIX)
-        peer.connect(server["args"][1])
+        peer.connect(os.environ.get("BRIDGE_SOCKET") or server["args"][1])
         stream = peer.makefile("rw")
         try:
             stream.write(json.dumps({"token": token}) + "\n")
@@ -110,7 +110,7 @@ def tools():
 def turn(prompt):
     running[0] = True
     open(known, "a").write(session + "\n")
-    send({"type": "system", "subtype": "init"})
+    send({"type": "system", "subtype": "init", "tools": [f"mcp__{name}__status" for name in servers]})
     if prompt == "command":
         use("Bash", {"command": "touch made"})
     elif prompt == "moved":

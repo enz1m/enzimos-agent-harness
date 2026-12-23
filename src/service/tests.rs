@@ -25,6 +25,17 @@ fn call(id: &str, name: &str, arguments: Value) -> Value {
     json!({"id": id, "type": "function", "function": {"name": name, "arguments": arguments.to_string()}})
 }
 
+#[test]
+fn a_users_file_does_not_make_a_server() {
+    let dir = private();
+    let path = dir.path().join("config.json");
+    for (text, read) in [(r#"{"host": "server"}"#, uid() == 0), ("{}", true)] {
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(config_file(&path).is_ok(), read, "{text}");
+    }
+}
+
 struct Fixture {
     socket: PathBuf,
     workspace: tempfile::TempDir,

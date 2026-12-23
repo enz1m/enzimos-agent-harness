@@ -4,7 +4,11 @@
 //! The program starts `enzimos-agent-harness --mcp-bridge SOCKET`, which only
 //! carries lines to this process. Calls run here, where the desktop broker knows
 //! the Assistant, and pass the same consent as any other chat's.
-use super::process::{Tree, cgroup};
+use super::{
+    error,
+    process::{Tree, cgroup},
+    room::{self, Room},
+};
 use crate::{
     Result, ToolError,
     mcp::{Mcp, PROTOCOL, listed},
@@ -49,19 +53,94 @@ struct State {
     ended: Notify,
     token: String,
     tree: Weak<Tree>,
+    server: bool,
+}
+
+/// How the chat's program reaches the bridge.
+enum Entry {
+    /// A socket of the chat's own.
+    Own {
+        path: PathBuf,
+        accept: tokio::task::AbortHandle,
+    },
+    /// The one socket its unit has.
+    Shared,
 }
 
 pub(super) struct Bridge {
-    path: PathBuf,
+    entry: Entry,
     state: Rc<State>,
-    accept: tokio::task::AbortHandle,
 }
 
 impl Drop for Bridge {
     fn drop(&mut self) {
         self.end_turn();
+        if let Entry::Own { path, accept } = &self.entry {
+            accept.abort();
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// The socket a unit's program finds the tools of its chat at. It stays while
+/// connections to the program come and go.
+pub(super) struct Door {
+    current: RefCell<Weak<State>>,
+    accept: tokio::task::AbortHandle,
+}
+
+impl Drop for Door {
+    fn drop(&mut self) {
         self.accept.abort();
-        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl Door {
+    fn open(room: &Room) -> std::io::Result<Rc<Self>> {
+        use std::os::unix::fs::PermissionsExt;
+        if !room::clear(&room.bridge) {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        let listener = UnixListener::bind(&room.bridge)?;
+        // Another user connects. Its folder is closed to all others, and the
+        // peer's number is checked.
+        std::fs::set_permissions(&room.bridge, std::fs::Permissions::from_mode(0o666))?;
+        let uid = room.uid;
+        Ok(Rc::new_cyclic(|door: &Weak<Self>| {
+            let door = Weak::clone(door);
+            let accept = tokio::task::spawn_local(async move {
+                let mut clients = tokio::task::JoinSet::new();
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        // Out of descriptors; one is free again soon.
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        continue;
+                    };
+                    while clients.try_join_next().is_some() {}
+                    let Some(door) = door.upgrade() else {
+                        return;
+                    };
+                    let state = door.current.borrow().upgrade();
+                    if let Some(state) = state
+                        && clients.len() < 8
+                        && stream.peer_cred().is_ok_and(|peer| peer.uid() == uid)
+                        && let Some(mut closed) = state.tree.upgrade().map(|tree| tree.closed())
+                    {
+                        clients.spawn_local(async move {
+                            tokio::select! {
+                                biased;
+                                _ = closed.wait_for(|closed| *closed) => {}
+                                () = serve(state, stream) => {}
+                            }
+                        });
+                    }
+                }
+            });
+            Self {
+                current: RefCell::default(),
+                accept: accept.abort_handle(),
+            }
+        }))
     }
 }
 
@@ -69,6 +148,12 @@ impl Drop for Bridge {
 fn tools(session: &Shared, mcp: &Mcp) -> (Vec<Value>, Option<String>) {
     let mut tools = mcp.listing();
     let s = session.borrow();
+    if s.server {
+        for tool in &mut tools {
+            tool["_meta"] = json!({"anthropic/alwaysLoad": true});
+        }
+        return (tools, None);
+    }
     let wanted = [
         ("screenshot", s.screenshots != Access::Off),
         ("add_extension", s.extensions.is_some()),
@@ -108,13 +193,7 @@ impl Bridge {
         let listener = UnixListener::bind(&path).map_err(unavailable)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
             .map_err(unavailable)?;
-        let state = Rc::new(State {
-            session: Rc::downgrade(session),
-            active: RefCell::default(),
-            ended: Notify::new(),
-            token: runtime::token(),
-            tree: Rc::downgrade(tree),
-        });
+        let state = State::new(session, tree);
         let shared = Rc::clone(&state);
         let accept = tokio::task::spawn_local(async move {
             let mut clients = tokio::task::JoinSet::new();
@@ -131,22 +210,50 @@ impl Bridge {
         })
         .abort_handle();
         Ok(Self {
-            path,
+            entry: Entry::Own { path, accept },
             state,
-            accept,
+        })
+    }
+
+    /// Lets the program in `room` reach the chat's tools until its connection ends.
+    pub(super) fn enter(session: &Shared, room: &Room, tree: &Rc<Tree>) -> Result<Self> {
+        let unavailable = || error(room.agent, "does-not-start");
+        let state = State::new(session, tree);
+        if state.token.is_empty() {
+            return Err(unavailable());
+        }
+        let known = room.door.borrow().clone();
+        let door = if let Some(door) = known {
+            door
+        } else {
+            let door = Door::open(room).map_err(|problem| {
+                eprintln!("agent harness: {}: {problem}", room.bridge.display());
+                unavailable()
+            })?;
+            room.door.replace(Some(Rc::clone(&door)));
+            door
+        };
+        door.current.replace(Rc::downgrade(&state));
+        Ok(Self {
+            entry: Entry::Shared,
+            state,
         })
     }
 
     pub(super) fn server(&self) -> Server {
+        let (command, arguments) = match &self.entry {
+            Entry::Own { path, .. } => (
+                std::env::current_exe()
+                    .unwrap_or_else(|_| "/usr/bin/enzimos-agent-harness".into())
+                    .to_string_lossy()
+                    .into_owned(),
+                vec!["--mcp-bridge".into(), path.to_string_lossy().into_owned()],
+            ),
+            Entry::Shared => (room::HELPER.into(), vec!["--bridge".into()]),
+        };
         Server {
-            command: std::env::current_exe()
-                .unwrap_or_else(|_| "/usr/bin/enzimos-agent-harness".into())
-                .to_string_lossy()
-                .into_owned(),
-            arguments: vec![
-                "--mcp-bridge".into(),
-                self.path.to_string_lossy().into_owned(),
-            ],
+            command,
+            arguments,
             environment: (TOKEN.into(), self.state.token.clone()),
         }
     }
@@ -180,6 +287,18 @@ impl Bridge {
 }
 
 impl State {
+    /// The token is random, kept only here, and ends with the program's connection.
+    fn new(session: &Shared, tree: &Rc<Tree>) -> Rc<Self> {
+        Rc::new(Self {
+            session: Rc::downgrade(session),
+            active: RefCell::default(),
+            ended: Notify::new(),
+            token: runtime::token(),
+            tree: Rc::downgrade(tree),
+            server: session.borrow().server,
+        })
+    }
+
     /// Only a process of this chat's program may use its tools.
     fn admits(&self, stream: &UnixStream) -> bool {
         let Ok(peer) = stream.peer_cred() else {
@@ -295,8 +414,13 @@ async fn serve(state: Rc<State>, stream: UnixStream) {
                     let version = message["params"]["protocolVersion"]
                         .as_str()
                         .unwrap_or(PROTOCOL);
+                    let title = if state.server {
+                        "enzimOS server"
+                    } else {
+                        "enzimOS desktop"
+                    };
                     json!({"protocolVersion": version, "capabilities": {"tools": {}},
-                        "serverInfo": {"name": NAME, "title": "enzimOS desktop", "version": env!("CARGO_PKG_VERSION")}})
+                        "serverInfo": {"name": NAME, "title": title, "version": env!("CARGO_PKG_VERSION")}})
                 }
                 Some("ping") => json!({}),
                 Some("tools/list") => {

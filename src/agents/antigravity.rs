@@ -5,6 +5,7 @@ use super::{
     Account, AgentId, FLUSH, Grant, PRIVATE, Permission, Start, Turn, Verdict, bridge, error,
     failure, inside, limit, named_paths, permission,
     process::{Dialect, Launch, Messages, Opener, Peer, Runner},
+    room::{self, Place},
 };
 use crate::{
     Result, ToolError,
@@ -166,11 +167,18 @@ fn google() -> Value {
 }
 
 /// Starts the program signed in; `signed-out` when there is no sign-in to use.
-async fn connect(launch: &Launch) -> Result<(Peer, Value)> {
-    let peer = Peer::start(AGENT, launch, Dialect::Rpc).await?;
+async fn connect(runner: &impl Runner) -> Result<(Peer, Value)> {
+    let peer = Peer::start(AGENT, runner, Dialect::Rpc).await?;
     let ready = hello(&peer).await?;
     request(&peer, SIGN_IN, google()).await?;
     Ok((peer, ready))
+}
+
+async fn open(place: &Place, state: &Path) -> Result<(Peer, Value)> {
+    match place {
+        Place::Here(program) => connect(&server(program, &home(state)?)).await,
+        Place::Room(room) => connect(&room.errand(room::plain("chat"))).await,
+    }
 }
 
 /// The plan's windows. Gemini and the other companies' models are metered apart.
@@ -213,21 +221,26 @@ fn windows(usage: &Value) -> Vec<Value> {
     rows
 }
 
-pub(super) async fn account(program: &Path, state: &Path) -> Result<Account> {
-    let home = home(state)?;
-    match connect(&server(program, &home)).await {
+pub(super) async fn account(place: &Place, state: &Path) -> Result<Account> {
+    match open(place, state).await {
         Ok(_) => {}
         Err(e) if e == error(AGENT, "signed-out") => return Ok(Account::default()),
         Err(e) => return Err(e),
     }
-    let mut usage = launch(program, &home, &["usage", "--json"]);
-    usage
-        .environment
-        .push(("HOME", home.to_string_lossy().into_owned()));
-    usage.folder.clone_from(&home);
+    let limit = Duration::from_secs(20);
+    let usage = match place {
+        Place::Here(program) => {
+            let home = home(state)?;
+            let mut usage = launch(program, &home, &["usage", "--json"]);
+            usage
+                .environment
+                .push(("HOME", home.to_string_lossy().into_owned()));
+            usage.folder.clone_from(&home);
+            usage.output(limit).await
+        }
+        Place::Room(room) => room.errand(room::plain("usage")).output(limit).await,
+    };
     let limits = usage
-        .output(Duration::from_secs(20))
-        .await
         .ok()
         .and_then(|(_, output)| serde_json::from_str::<Value>(output.trim()).ok())
         .filter(|usage| usage["status"] == "SUCCESS")
@@ -284,10 +297,18 @@ async fn configure(peer: &Peer, session: &str, id: &str, value: &str) -> Result<
     Ok(Some(answer["configOptions"].take()).filter(Value::is_array))
 }
 
-pub(super) async fn models(program: &Path, state: &Path) -> Result<Vec<Value>> {
-    let home = home(state)?;
-    let (peer, _) = connect(&server(program, &home)).await?;
-    let mut opened = request(&peer, "session/new", json!({"cwd": home, "mcpServers": []})).await?;
+pub(super) async fn models(place: &Place, state: &Path) -> Result<Vec<Value>> {
+    let (peer, _) = open(place, state).await?;
+    let folder = match place {
+        Place::Here(_) => home(state)?,
+        Place::Room(room) => room.folder(),
+    };
+    let mut opened = request(
+        &peer,
+        "session/new",
+        json!({"cwd": folder, "mcpServers": []}),
+    )
+    .await?;
     let session = text(&opened, "sessionId").to_owned();
     let mut options = opened["configOptions"].take();
     let (default, listed) = model_choice(&options).map_or_else(Default::default, |models| {
@@ -350,7 +371,7 @@ fn sign_in_page(link: &str) -> Option<String> {
 /// Signs in through the program's own browser flow. A stand-in for the desktop's
 /// opener records the page; the program receives and keeps the result.
 pub(super) async fn sign_in(
-    program: &Path,
+    place: &Place,
     state: &Path,
     folder: &Path,
     link: impl Fn(&str),
@@ -360,6 +381,9 @@ pub(super) async fn sign_in(
             AGENT,
             "Antigravity could not finish sign-in. Start sign-in again.",
         )
+    };
+    let Place::Here(program) = place else {
+        return Err(unfinished());
     };
     let home = home(state)?;
     let scratch = Opener::new(folder, "xdg-open").ok_or_else(unfinished)?;
@@ -406,9 +430,15 @@ pub(super) async fn sign_in(
     }
 }
 
-pub(super) async fn sign_out(program: &Path, state: &Path) -> Result<()> {
-    let home = home(state)?;
-    let peer = Peer::start(AGENT, &server(program, &home), Dialect::Rpc).await?;
+pub(super) async fn sign_out(place: &Place, state: &Path) -> Result<()> {
+    let peer = match place {
+        Place::Here(program) => {
+            Peer::start(AGENT, &server(program, &home(state)?), Dialect::Rpc).await?
+        }
+        Place::Room(room) => {
+            Peer::start(AGENT, &room.errand(room::plain("chat")), Dialect::Rpc).await?
+        }
+    };
     hello(&peer).await?;
     request(&peer, "logout", json!({})).await?;
     match request(&peer, SIGN_IN, google()).await {
@@ -636,6 +666,24 @@ impl Tool {
                 })
     }
 
+    /// The call's tool, when it is neither the chat's own nor one of those that cannot
+    /// be switched off and do nothing without them.
+    fn foreign(&self) -> Option<&str> {
+        let name = match text(&self.fields, "name") {
+            "" => self.title(),
+            name => name,
+        };
+        let known = matches!(
+            name,
+            "list_resources" | "read_resource" | "manage_task" | "update_steps"
+        );
+        let named = name
+            .strip_prefix("mcp_")
+            .and_then(|rest| rest.strip_prefix(bridge::NAME))
+            .is_some_and(|rest| rest.starts_with('_'));
+        (!known && !(named && self.is_own())).then_some(name)
+    }
+
     /// The files the call names, or none when a part of it names no file.
     fn paths(&self) -> Option<Vec<&str>> {
         let mut paths = Vec::new();
@@ -804,10 +852,15 @@ fn cancelled() -> Value {
 }
 
 impl Antigravity {
-    pub(super) async fn start(program: &Path, state: &Path, turn: &Turn<'_>) -> Result<Self> {
-        let mut launch = server(program, &home(state)?);
-        launch.folder.clone_from(&turn.folder);
-        let (peer, about) = connect(&launch).await?;
+    pub(super) async fn start(place: &Place, state: &Path, turn: &Turn<'_>) -> Result<Self> {
+        let (peer, about) = match place {
+            Place::Here(program) => {
+                let mut launch = server(program, &home(state)?);
+                launch.folder.clone_from(&turn.folder);
+                connect(&launch).await?
+            }
+            Place::Room(_) => open(place, state).await?,
+        };
         Ok(Self {
             peer,
             about,
@@ -833,6 +886,10 @@ impl Antigravity {
         let extra = &self.about["agentCapabilities"]["_meta"]["antigravity"];
         if extra["systemPrompt"]["append"] == true {
             meta["systemPrompt"] = json!({"append": super::instructions(turn)});
+        }
+        if turn.server {
+            // The lazy form needs a tool that is switched off there.
+            meta["forceAllToolsEager"] = json!(true);
         }
         let version = text(&self.about["agentInfo"], "version");
         let mut servers = Vec::new();
@@ -1050,6 +1107,7 @@ impl Antigravity {
                         }
                         _ => self.withdraw(&message)?,
                     }
+                    turn.check(AGENT)?;
                     turn.record.settle().await;
                 }
                 // Every update sent before the answer has been read by now.
@@ -1182,6 +1240,13 @@ impl Antigravity {
         progress.closed = false;
         let tool = progress.tools.entry(id.to_owned()).or_default();
         tool.merge(update);
+        if turn.server {
+            if self.is_helpers(id) {
+                turn.found("helper_agent");
+            } else if let Some(name) = tool.foreign() {
+                turn.found(name);
+            }
+        }
         if self.is_helpers(id) || tool.is_own() || tool.title() == "update_steps" {
             // The harness reports calls to its own tools itself.
             turn.record.end_message(None);
@@ -1249,6 +1314,10 @@ impl Antigravity {
         };
         if tool.is_own() {
             return self.peer.reply(&request, &allow);
+        }
+        if turn.server {
+            // Only the chat's own tools are for this place.
+            return self.peer.reply(&request, &deny);
         }
         let (name, arguments) = tool.shown(&turn.folder);
         if !tool.shown && !self.is_helpers(&id) {

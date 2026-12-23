@@ -6,6 +6,7 @@ use super::{
     Account, AgentId, FLUSH, Grant, PRIVATE, Permission, Start, Turn, Verdict, bridge, error,
     failure, inside, limit, named_paths, patience, permission,
     process::{Dialect, Launch, Messages, Opener, Peer, Runner},
+    room::{self, Place},
 };
 use crate::{
     Result, ToolError, fail,
@@ -92,24 +93,41 @@ fn stream() -> Vec<String> {
 }
 
 /// Starts the program without a conversation, to ask about the account.
-async fn probe(program: &Path) -> Result<(Peer, Value)> {
-    let mut arguments = stream();
-    arguments.extend(["--setting-sources=user", "--no-session-persistence"].map(str::to_owned));
-    let peer = Peer::start(AGENT, &launch(program, &arguments), Dialect::Control).await?;
+async fn probe(place: &Place) -> Result<(Peer, Value)> {
+    let peer = match place {
+        Place::Here(program) => {
+            let mut arguments = stream();
+            arguments
+                .extend(["--setting-sources=user", "--no-session-persistence"].map(str::to_owned));
+            Peer::start(AGENT, &launch(program, &arguments), Dialect::Control).await?
+        }
+        // Claude keeps no record of a conversation without a message.
+        Place::Room(room) => {
+            let mut line = room::plain("chat");
+            line["model"] = json!("default");
+            line["start"] = json!("fresh");
+            line["session"] = json!(uuid());
+            Peer::start(AGENT, &room.errand(line), Dialect::Control).await?
+        }
+    };
     let ready = peer.request("initialize", json!({}), ANSWER).await?;
     Ok((peer, ready))
 }
 
-async fn signed_in(program: &Path) -> bool {
-    let arguments = ["auth", "status", "--json"].map(str::to_owned);
-    launch(program, &arguments)
-        .output(Duration::from_secs(30))
-        .await
-        .is_ok_and(|(code, output)| {
-            code == Some(0)
-                && serde_json::from_str::<Value>(output.trim())
-                    .is_ok_and(|status| status["loggedIn"] == true)
-        })
+async fn signed_in(place: &Place) -> Result<bool> {
+    let limit = Duration::from_secs(30);
+    let answer = match place {
+        Place::Here(program) => {
+            let arguments = ["auth", "status", "--json"].map(str::to_owned);
+            launch(program, &arguments).output(limit).await
+        }
+        Place::Room(room) => Ok(room.errand(room::plain("status")).output(limit).await?),
+    };
+    Ok(answer.is_ok_and(|(code, output)| {
+        code == Some(0)
+            && serde_json::from_str::<Value>(output.trim())
+                .is_ok_and(|status| status["loggedIn"] == true)
+    }))
 }
 
 fn windows(usage: &Value) -> Vec<Value> {
@@ -127,11 +145,11 @@ fn windows(usage: &Value) -> Vec<Value> {
         .collect()
 }
 
-pub(super) async fn account(program: &Path) -> Result<Account> {
-    if !signed_in(program).await {
+pub(super) async fn account(place: &Place) -> Result<Account> {
+    if !signed_in(place).await? {
         return Ok(Account::default());
     }
-    let (peer, ready) = probe(program).await?;
+    let (peer, ready) = probe(place).await?;
     let own = |key: &str| ready["account"][key].as_str().map(str::to_owned);
     let limits = peer
         .ask(
@@ -152,11 +170,11 @@ pub(super) async fn account(program: &Path) -> Result<Account> {
     })
 }
 
-pub(super) async fn models(program: &Path) -> Result<Vec<Value>> {
-    if !signed_in(program).await {
+pub(super) async fn models(place: &Place) -> Result<Vec<Value>> {
+    if !signed_in(place).await? {
         return Err(error(AGENT, "signed-out"));
     }
-    let (_peer, ready) = probe(program).await?;
+    let (_peer, ready) = probe(place).await?;
     let rows = ready["models"].as_array().cloned().unwrap_or_default();
     let default = rows
         .iter()
@@ -214,7 +232,7 @@ fn sign_in_page(link: &str) -> Option<String> {
 /// the page the program opens; the program receives and keeps the result.
 /// `account` is the kind of account to sign in to, a subscription by default.
 pub(super) async fn sign_in(
-    program: &Path,
+    place: &Place,
     folder: &Path,
     account: Option<&str>,
     link: impl Fn(&str),
@@ -230,6 +248,9 @@ pub(super) async fn sign_in(
             AGENT,
             "Claude Code could not finish sign-in. Start sign-in again.",
         )
+    };
+    let Place::Here(program) = place else {
+        return Err(unfinished());
     };
     let browser = Opener::new(folder, "browser").ok_or_else(unfinished)?;
     let mut launch = launch(program, &["auth", "login", option].map(str::to_owned));
@@ -253,18 +274,24 @@ pub(super) async fn sign_in(
     if finished.is_err() {
         return Err(error(AGENT, "sign-in-timeout"));
     }
-    if signed_in(program).await {
+    if signed_in(place).await? {
         Ok(())
     } else {
         Err(unfinished())
     }
 }
 
-pub(super) async fn sign_out(program: &Path) -> Result<()> {
-    let _ = launch(program, &["auth", "logout"].map(str::to_owned))
-        .output(Duration::from_secs(30))
-        .await;
-    if signed_in(program).await {
+pub(super) async fn sign_out(place: &Place) -> Result<()> {
+    let limit = Duration::from_secs(30);
+    let _ = match place {
+        Place::Here(program) => {
+            launch(program, &["auth", "logout"].map(str::to_owned))
+                .output(limit)
+                .await
+        }
+        Place::Room(room) => room.errand(room::plain("sign-out")).output(limit).await,
+    };
+    if signed_in(place).await? {
         return Err(failure(AGENT, "Claude Code did not sign out."));
     }
     Ok(())
@@ -375,6 +402,74 @@ impl Setup {
     }
 }
 
+fn thinks(turn: &Turn<'_>) -> bool {
+    turn.known
+        .as_ref()
+        .is_none_or(|known| known["adaptive_thinking"] != false)
+}
+
+/// What the program's unit is told about the conversation, and its new identifier.
+fn order(turn: &Turn<'_>) -> (Value, String) {
+    let mut line = room::plain("chat");
+    line["model"] = json!(turn.model);
+    if let Some(effort) = &turn.effort {
+        line["effort"] = json!(effort);
+    }
+    if thinks(turn) {
+        line["thinking"] = json!("adaptive");
+    }
+    let session = match &turn.start {
+        Start::Resume(id) => {
+            line["start"] = json!("resume");
+            id.clone()
+        }
+        Start::Fork(id, last) => {
+            line["start"] = json!("fork");
+            line["from"] = json!(id);
+            line["last"] = json!(last);
+            uuid()
+        }
+        Start::Fresh => {
+            line["start"] = json!("fresh");
+            uuid()
+        }
+    };
+    line["session"] = json!(session);
+    (line, session)
+}
+
+/// The tool a message offers or calls that is not the chat's own.
+fn foreign(message: &Value) -> Option<String> {
+    // It says that no other tool can be loaded.
+    let known = |tool: &str| is_own(tool) || tool == "DeferredToolPlaceholder";
+    match message["type"].as_str()? {
+        "system" if message["subtype"] == "init" => {
+            let Some(tools) = message["tools"].as_array() else {
+                return Some("unknown".into());
+            };
+            let mut names = tools.iter().map(|tool| tool.as_str().unwrap_or("unknown"));
+            names.find(|tool| !known(tool)).map(str::to_owned)
+        }
+        "assistant" if message["parent_tool_use_id"].is_string() => Some("helper_agent".into()),
+        "assistant" => {
+            message["message"]["content"]
+                .as_array()?
+                .iter()
+                .find_map(|block| match block["type"].as_str() {
+                    Some("text" | "thinking" | "redacted_thinking") => None,
+                    Some("tool_use") if known(text(block, "name")) => None,
+                    // The service runs some tools itself.
+                    kind => block["name"]
+                        .as_str()
+                        .or(kind)
+                        .or(Some("unknown"))
+                        .map(str::to_owned),
+                })
+        }
+        _ => None,
+    }
+}
+
 type Reply = (Value, Option<Value>);
 type Replies = FuturesUnordered<LocalBoxFuture<'static, Reply>>;
 
@@ -415,7 +510,28 @@ impl Claude {
             && matches!(&turn.start, Start::Resume(id) if *id == self.session)
     }
 
-    pub(super) async fn start(program: &Path, turn: &Turn<'_>) -> Result<Self> {
+    pub(super) async fn start(place: &Place, turn: &Turn<'_>) -> Result<Self> {
+        let (peer, session) = match place {
+            Place::Here(program) => Self::launch(program, turn).await?,
+            Place::Room(room) => {
+                let (line, session) = order(turn);
+                let peer = Peer::start(AGENT, &room.errand(line), Dialect::Control).await?;
+                (peer, session)
+            }
+        };
+        Ok(Self {
+            peer,
+            setup: Setup::of(turn),
+            session,
+            ready: false,
+            continues: Cell::new(!matches!(turn.start, Start::Fresh)),
+            resuming: Cell::new(!matches!(turn.start, Start::Fresh)),
+            running: false,
+            open: RefCell::default(),
+        })
+    }
+
+    async fn launch(program: &Path, turn: &Turn<'_>) -> Result<(Peer, String)> {
         let mut arguments = stream();
         arguments.extend(
             [
@@ -430,11 +546,7 @@ impl Claude {
         );
         arguments.push(format!("--disallowedTools={UNSUPPORTED}"));
         arguments.push(format!("--model={}", turn.model));
-        if turn
-            .known
-            .as_ref()
-            .is_none_or(|known| known["adaptive_thinking"] != false)
-        {
+        if thinks(turn) {
             arguments.push("--thinking=adaptive".into());
         }
         if let Some(effort) = &turn.effort {
@@ -463,16 +575,8 @@ impl Claude {
         };
         let mut launch = launch(program, &arguments);
         launch.folder.clone_from(&turn.folder);
-        Ok(Self {
-            peer: Peer::start(AGENT, &launch, Dialect::Control).await?,
-            setup: Setup::of(turn),
-            session,
-            ready: false,
-            continues: Cell::new(!matches!(turn.start, Start::Fresh)),
-            resuming: Cell::new(!matches!(turn.start, Start::Fresh)),
-            running: false,
-            open: RefCell::default(),
-        })
+        let peer = Peer::start(AGENT, &launch, Dialect::Control).await?;
+        Ok((peer, session))
     }
 
     async fn prepare(&mut self, turn: &Turn<'_>) -> Result<()> {
@@ -611,6 +715,10 @@ impl Claude {
                     {
                         heard = Instant::now();
                     }
+                    if turn.server && let Some(tool) = foreign(&message) {
+                        turn.found(&tool);
+                    }
+                    turn.check(AGENT)?;
                     match message["type"].as_str().unwrap_or_default() {
                         "control_request" => self.asked(turn, &progress, message, &mut replies)?,
                         "control_cancel_request" => {
@@ -976,6 +1084,10 @@ impl Claude {
             }
             _ => return self.peer.refuse(&request, "Not supported by this client."),
         };
+        if turn.server {
+            // Only the chat's own tools are for this place.
+            return self.peer.reply(&request, &answer(Verdict::Deny));
+        }
         let (withdraw, withdrawn) = oneshot::channel();
         self.open.borrow_mut().insert(
             text(&request, "request_id").to_owned(),

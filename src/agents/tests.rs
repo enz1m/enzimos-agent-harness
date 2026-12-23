@@ -10,6 +10,7 @@ use tokio::{
 const CODEX: &str = include_str!("fake_codex.py");
 const CLAUDE: &str = include_str!("fake_claude.py");
 const ANTIGRAVITY: &str = include_str!("fake_agy.py");
+const ROOM: &str = include_str!("fake_room.py");
 
 struct Fixture {
     socket: PathBuf,
@@ -17,6 +18,8 @@ struct Fixture {
     workspace: tempfile::TempDir,
     state: tempfile::TempDir,
     config: Value,
+    /// A server's unit for the program.
+    _room: Option<tokio::process::Child>,
     _run: tempfile::TempDir,
 }
 
@@ -28,15 +31,43 @@ fn private() -> tempfile::TempDir {
 
 impl Fixture {
     fn new(agent: &str, script: &str) -> Self {
+        Self::build(agent, script, false)
+    }
+
+    /// A harness on a server, with the program behind a stand-in for its unit.
+    fn server(agent: &str, script: &str) -> Self {
+        Self::build(agent, script, true)
+    }
+
+    fn build(agent: &str, script: &str, server: bool) -> Self {
         let (programs, workspace, state, run) = (private(), private(), private(), private());
         let program = programs.path().join("agent");
         std::fs::write(&program, script).expect("fake program");
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("mode");
-        let config = json!({
+        let mut config = json!({
             "providers": ["local", agent],
             "agent_programs": {(agent): program},
             "gateway_socket": run.path().join("no-gateway.sock"),
             "profiles": {"default": {"workspace_roots": [workspace.path()]}},
+        });
+        let room = server.then(|| {
+            let (socket, bridge) = (run.path().join("unit.sock"), run.path().join("tools.sock"));
+            config["host"] = json!("server");
+            config["agents"] = json!({(agent): {"socket": socket, "bridge": bridge,
+                "uid": crate::uid(), "versions": ["9.9.9"]}});
+            let room = tokio::process::Command::new("/usr/bin/python3")
+                .args(["-c", ROOM, agent])
+                .args([&socket, &program, &bridge])
+                .kill_on_drop(true)
+                .spawn()
+                .expect("unit");
+            for _ in 0..200 {
+                if socket.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            room
         });
         let fixture = Self {
             socket: run.path().join("harness.sock"),
@@ -44,6 +75,7 @@ impl Fixture {
             workspace,
             state,
             config,
+            _room: room,
             _run: run,
         };
         fixture.serve();
@@ -1353,6 +1385,166 @@ mod antigravity {
                 opened["_meta"]["antigravity"]["eagerMcpServers"],
                 json!(["enzimos"])
             );
+        });
+    }
+}
+
+mod server {
+    use super::*;
+
+    const PROGRAMS: [(&str, &str); 3] = [
+        ("agent-codex", CODEX),
+        ("agent-claude", CLAUDE),
+        ("agent-antigravity", ANTIGRAVITY),
+    ];
+
+    impl Fixture {
+        async fn chat(&self, agent: &str) -> String {
+            let created = self
+                .ask(json!({"method": "session.create", "provider": agent, "model": "m-1"}))
+                .await;
+            created["result"]["session_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{created}"))
+                .to_owned()
+        }
+
+        /// The token the program was given last.
+        fn token(&self) -> String {
+            self.received()
+                .iter()
+                .rev()
+                .find_map(|message| {
+                    let params = &message["params"];
+                    [
+                        &params["config"]["mcp_servers.enzimos"]["env"]["ENZIMOS_AGENT_BRIDGE"],
+                        &params["servers"]["enzimos"]["env"]["ENZIMOS_AGENT_BRIDGE"],
+                        &params["mcpServers"][0]["env"][0]["value"],
+                    ]
+                    .into_iter()
+                    .find_map(Value::as_str)
+                    .map(str::to_owned)
+                })
+                .expect("token")
+        }
+
+        /// What the tools socket answers someone with `token`.
+        async fn call_tool(&self, agent: &str, token: &str) -> Option<Value> {
+            let path = self.config["agents"][agent]["bridge"]
+                .as_str()
+                .expect("path");
+            let (input, mut output) = UnixStream::connect(path).await.ok()?.into_split();
+            let call = json!({"id": 1, "method": "tools/call", "params": {"name": "x"}});
+            let hello = json!({"token": token});
+            output
+                .write_all(format!("{hello}\n{call}\n").as_bytes())
+                .await
+                .ok()?;
+            let line = BufReader::new(input).lines().next_line().await.ok()??;
+            serde_json::from_str(&line).ok()
+        }
+    }
+
+    #[test]
+    fn a_token_ends_with_the_connection_to_the_program() {
+        run(async {
+            for (agent, script) in PROGRAMS {
+                let fixture = Fixture::server(agent, script);
+                let first = fixture.chat(agent).await;
+                let (events, ended) = fixture.say(&first, "hello").await;
+                assert_eq!(ended["ok"], true, "{agent}: {ended}");
+                assert_eq!(joined(&events, "message.delta"), "You said hello");
+                let old = fixture.token();
+                // The chat is idle: the program is known, but nothing runs.
+                let idle = fixture.call_tool(agent, &old).await.expect("answer");
+                assert_eq!(idle["result"]["isError"], true, "{idle}");
+                assert!(fixture.call_tool(agent, "").await.is_none());
+                let second = fixture.chat(agent).await;
+                assert_eq!(fixture.say(&second, "hello").await.1["ok"], true);
+                assert!(fixture.call_tool(agent, &old).await.is_none(), "{agent}");
+                assert!(fixture.call_tool(agent, &fixture.token()).await.is_some());
+                // The first chat goes on where it was, in a new connection.
+                let (events, ended) = fixture.say(&first, "again").await;
+                assert_eq!(ended["ok"], true, "{agent}: {ended}");
+                assert_eq!(joined(&events, "message.delta"), "You said again");
+                let lines = std::fs::read_to_string(fixture.programs.path().join("lines"));
+                assert!(!lines.expect("lines").contains(&old));
+                let _ = fixture
+                    .ask(json!({"method": "session.delete", "session_id": first}))
+                    .await;
+            }
+        });
+    }
+
+    #[test]
+    fn another_tool_ends_the_chat() {
+        run(async {
+            for (agent, script, prompt, tool) in [
+                ("agent-codex", CODEX, "command", "commandExecution"),
+                ("agent-claude", CLAUDE, "command", "Bash"),
+                ("agent-antigravity", ANTIGRAVITY, "run ls", "command"),
+            ] {
+                let fixture = Fixture::server(agent, script);
+                let id = fixture.chat(agent).await;
+                let (events, ended) = fixture.say(&id, prompt).await;
+                let expected = format!("agent-foreign-tool:{agent}:{tool}");
+                assert_eq!(ended["error"], expected.as_str());
+                assert!(
+                    events
+                        .iter()
+                        .all(|event| event["type"] != "approval.requested")
+                );
+                ends(fixture.pid("pid")).await;
+                assert_eq!(
+                    fixture.say(&id, "hello").await.1["error"],
+                    expected.as_str()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn a_program_that_was_not_tested_is_not_offered() {
+        run(async {
+            let agent = "agent-codex";
+            let fixture = Fixture::server(agent, CODEX);
+            for (version, code) in [
+                ("9.9.10", "agent-untested:agent-codex:9.9.10"),
+                ("room", "agent-room:agent-codex"),
+            ] {
+                std::fs::write(fixture.programs.path().join("version"), version).expect("version");
+                let id = fixture.chat(agent).await;
+                assert_eq!(fixture.say(&id, "hello").await.1["error"], code);
+                let status = fixture
+                    .ask(json!({"method": "agents.status", "agent": agent}))
+                    .await;
+                assert_eq!(status["result"][0]["error"], code);
+            }
+        });
+    }
+
+    #[test]
+    fn a_request_of_the_program_is_refused_without_asking() {
+        run(async {
+            let agent = "agent-codex";
+            let fixture = Fixture::server(agent, CODEX);
+            let id = fixture.chat(agent).await;
+            let (events, ended) = fixture.say(&id, "edit a.txt").await;
+            assert_eq!(ended["ok"], true, "{ended}");
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event["type"] != "approval.requested")
+            );
+            let answers = fixture.received();
+            assert!(
+                answers
+                    .iter()
+                    .any(|answer| answer["result"]["decision"] == "decline")
+            );
+            let started = fixture.requests("thread/start").remove(0);
+            assert_eq!(started["sandbox"], "read-only");
+            assert_eq!(started["config"]["agents.enabled"], false);
         });
     }
 }

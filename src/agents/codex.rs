@@ -6,6 +6,7 @@ use super::{
     Account, AgentId, FLUSH, Grant, PRIVATE, Permission, Start, Turn, Verdict, bridge, error,
     failure, limit, patience, permission,
     process::{Dialect, Launch, Messages, Peer},
+    room::{self, Place},
 };
 use crate::{
     Result, ToolError,
@@ -30,9 +31,16 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_default()
 }
 
-async fn connect(program: &Path) -> Result<Peer> {
-    let launch = Launch::new(program, &["app-server"]);
-    let peer = Peer::start(AGENT, &launch, Dialect::Rpc).await?;
+async fn connect(place: &Place) -> Result<Peer> {
+    let peer = match place {
+        Place::Here(program) => {
+            let launch = Launch::new(program, &["app-server"]);
+            Peer::start(AGENT, &launch, Dialect::Rpc).await?
+        }
+        Place::Room(room) => {
+            Peer::start(AGENT, &room.errand(room::plain("chat")), Dialect::Rpc).await?
+        }
+    };
     peer.request(
         "initialize",
         json!({
@@ -83,8 +91,8 @@ fn windows(limits: &Value) -> Vec<Value> {
         .collect()
 }
 
-pub(super) async fn account(program: &Path) -> Result<Account> {
-    let peer = connect(program).await?;
+pub(super) async fn account(place: &Place) -> Result<Account> {
+    let peer = connect(place).await?;
     let read = peer
         .request("account/read", json!({"refreshToken": false}), ANSWER)
         .await?;
@@ -131,8 +139,8 @@ async fn list_models(peer: &Peer) -> Result<Vec<Value>> {
     Ok(models)
 }
 
-pub(super) async fn models(program: &Path) -> Result<Vec<Value>> {
-    let peer = connect(program).await?;
+pub(super) async fn models(place: &Place) -> Result<Vec<Value>> {
+    let peer = connect(place).await?;
     let read = peer
         .request("account/read", json!({"refreshToken": false}), ANSWER)
         .await?;
@@ -159,14 +167,14 @@ pub(super) async fn models(program: &Path) -> Result<Vec<Value>> {
 }
 
 /// Signs in through Codex's own browser flow. Codex receives and keeps the result.
-pub(super) async fn sign_in(program: &Path, link: impl Fn(&str)) -> Result<()> {
+pub(super) async fn sign_in(place: &Place, link: impl Fn(&str)) -> Result<()> {
     let unfinished = || {
         failure(
             AGENT,
             "Codex could not finish ChatGPT sign-in. Start again.",
         )
     };
-    let peer = connect(program).await?;
+    let peer = connect(place).await?;
     let started = peer
         .request(
             "account/login/start",
@@ -219,8 +227,8 @@ pub(super) async fn sign_in(program: &Path, link: impl Fn(&str)) -> Result<()> {
     }
 }
 
-pub(super) async fn sign_out(program: &Path) -> Result<()> {
-    let peer = connect(program).await?;
+pub(super) async fn sign_out(place: &Place) -> Result<()> {
+    let peer = connect(place).await?;
     peer.request("account/logout", Value::Null, Duration::from_secs(30))
         .await?;
     Ok(())
@@ -470,6 +478,34 @@ fn patch(changes: &Value) -> (&'static str, Value, String) {
     }
 }
 
+/// The tool behind an item, when it is neither the chat's own nor one of those that
+/// cannot be switched off and do nothing without them.
+fn foreign(item: &Value, own_thread: bool) -> Option<String> {
+    let kind = item["type"].as_str()?;
+    if !own_thread {
+        return Some("helper_agent".into());
+    }
+    let (server, tool) = (text(item, "server"), text(item, "tool"));
+    match kind {
+        "agentMessage" | "contextCompaction" | "plan" | "reasoning" | "userMessage" => None,
+        // The sandbox and the refused request leave a patch without effect.
+        "fileChange" => None,
+        "mcpToolCall" if server == bridge::NAME => None,
+        "mcpToolCall"
+            if server == "codex"
+                && matches!(
+                    tool,
+                    "list_mcp_resources" | "list_mcp_resource_templates" | "read_mcp_resource"
+                ) =>
+        {
+            None
+        }
+        "mcpToolCall" => Some(format!("{server}/{tool}")),
+        "dynamicToolCall" => Some(tool.to_owned()),
+        other => Some(other.to_owned()),
+    }
+}
+
 #[derive(Default)]
 struct Active {
     thread: String,
@@ -513,10 +549,10 @@ struct Progress {
 }
 
 impl Codex {
-    pub(super) async fn start(program: &Path, turn: &Turn<'_>) -> Result<Self> {
+    pub(super) async fn start(place: &Place, turn: &Turn<'_>) -> Result<Self> {
         Ok(Self {
             full: turn.mode == ApprovalMode::FullSend,
-            peer: connect(program).await?,
+            peer: connect(place).await?,
             thread: RefCell::default(),
             active: RefCell::default(),
             open: RefCell::default(),
@@ -570,7 +606,12 @@ impl Codex {
         if let Some(effort) = effort {
             config["model_reasoning_effort"] = json!(effort);
         }
-        if !self.full {
+        if turn.server {
+            // The other built-in tools are switched off where the program starts.
+            config["web_search"] = json!("disabled");
+            config["agents.enabled"] = json!(false);
+            config["project_doc_max_bytes"] = json!(0);
+        } else if !self.full {
             // Reading needs no approval inside Codex's sandbox.
             let denied: serde_json::Map<_, _> = turn
                 .private
@@ -599,6 +640,8 @@ impl Codex {
         });
         if self.full {
             common["sandbox"] = json!("danger-full-access");
+        } else if turn.server {
+            common["sandbox"] = json!("read-only");
         }
         let existing = match &turn.start {
             Start::Resume(id) => Some(("thread/resume", id, None)),
@@ -767,6 +810,7 @@ impl Codex {
                     } else if let Some(ended) = self.told(turn, &mut progress, thread, &id, &message) {
                         break ended;
                     }
+                    turn.check(AGENT)?;
                     turn.record.settle().await;
                 }
                 () = tokio::time::sleep_until(heard + patience()), if replies.is_empty() && progress.working.is_empty() => {
@@ -855,7 +899,6 @@ impl Codex {
     ) -> Option<Value> {
         let method = message["method"].as_str().unwrap_or_default();
         let params = &message["params"];
-        let record = &mut turn.record;
         match method {
             "account/rateLimits/updated" => {
                 let read = windows(params);
@@ -872,11 +915,19 @@ impl Codex {
             }
             _ => {}
         }
+        let item = &params["item"];
+        if turn.server
+            && method.starts_with("item/")
+            && let Some(tool) = foreign(item, params["threadId"] == thread)
+        {
+            turn.found(&tool);
+            return None;
+        }
         // Helpers Codex starts have threads of their own.
         if params["threadId"].as_str().is_some_and(|own| own != thread) {
             return None;
         }
-        let item = &params["item"];
+        let record = &mut turn.record;
         let delta = text(params, "delta");
         let item_id = text(params, "itemId");
         match method {
@@ -1204,6 +1255,10 @@ impl Codex {
             }
             _ => return self.peer.refuse(&request, "Not supported by this client."),
         };
+        if turn.server {
+            // Only the chat's own tools are for this place.
+            return self.peer.reply(&request, &answer(Verdict::Deny));
+        }
         let (withdraw, withdrawn) = oneshot::channel();
         self.open
             .borrow_mut()
