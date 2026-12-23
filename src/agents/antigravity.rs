@@ -4,7 +4,7 @@
 use super::{
     Account, AgentId, FLUSH, Grant, PRIVATE, Permission, Start, Turn, Verdict, bridge, error,
     failure, inside, limit, named_paths, permission,
-    process::{Dialect, Launch, Messages, Opener, Peer},
+    process::{Dialect, Launch, Messages, Opener, Peer, Runner},
 };
 use crate::{
     Result, ToolError,
@@ -167,7 +167,7 @@ fn google() -> Value {
 
 /// Starts the program signed in; `signed-out` when there is no sign-in to use.
 async fn connect(launch: &Launch) -> Result<(Peer, Value)> {
-    let peer = Peer::start(AGENT, launch, Dialect::Rpc)?;
+    let peer = Peer::start(AGENT, launch, Dialect::Rpc).await?;
     let ready = hello(&peer).await?;
     request(&peer, SIGN_IN, google()).await?;
     Ok((peer, ready))
@@ -382,7 +382,7 @@ pub(super) async fn sign_in(
     launch
         .environment
         .push(("PATH", path.to_string_lossy().into_owned()));
-    let peer = Peer::start(AGENT, &launch, Dialect::Rpc)?;
+    let peer = Peer::start(AGENT, &launch, Dialect::Rpc).await?;
     hello(&peer).await?;
     let wait = peer.ask(SIGN_IN, google(), Some(Duration::from_secs(300)));
     tokio::pin!(wait);
@@ -408,7 +408,7 @@ pub(super) async fn sign_in(
 
 pub(super) async fn sign_out(program: &Path, state: &Path) -> Result<()> {
     let home = home(state)?;
-    let peer = Peer::start(AGENT, &server(program, &home), Dialect::Rpc)?;
+    let peer = Peer::start(AGENT, &server(program, &home), Dialect::Rpc).await?;
     hello(&peer).await?;
     request(&peer, "logout", json!({})).await?;
     match request(&peer, SIGN_IN, google()).await {

@@ -32,7 +32,7 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
 
 async fn connect(program: &Path) -> Result<Peer> {
     let launch = Launch::new(program, &["app-server"]);
-    let peer = Peer::start(AGENT, &launch, Dialect::Rpc)?;
+    let peer = Peer::start(AGENT, &launch, Dialect::Rpc).await?;
     peer.request(
         "initialize",
         json!({

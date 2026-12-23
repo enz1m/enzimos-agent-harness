@@ -257,6 +257,77 @@ fn an_agent_without_a_chosen_folder_works_in_the_documents() {
     }
 }
 
+#[test]
+fn each_program_keeps_its_command_line_and_folder() {
+    run(async {
+        for (agent, script) in [
+            ("agent-codex", CODEX),
+            ("agent-claude", CLAUDE),
+            ("agent-antigravity", ANTIGRAVITY),
+        ] {
+            let fixture = Fixture::new(agent, script);
+            let id = fixture.open(agent).await;
+            assert_eq!(fixture.say(&id, "hello").await.1["ok"], true);
+            let process = PathBuf::from(format!("/proc/{}", fixture.pid("pid")));
+            let line = std::fs::read_to_string(process.join("cmdline")).expect("command line");
+            let program = fixture.programs.path().join("agent");
+            let arguments: Vec<_> = line
+                .trim_end_matches('\0')
+                .split('\0')
+                .skip_while(|part| program != std::path::Path::new(part))
+                .skip(1)
+                .filter(|part| !part.starts_with("--session-id="))
+                .collect();
+            let home = PathBuf::from(std::env::var_os("HOME").expect("home"));
+            let profile = arguments.get(2).copied().unwrap_or_default().to_owned();
+            assert!(
+                agent != "agent-antigravity"
+                    || std::path::Path::new(&profile).starts_with(fixture.state.path()),
+                "{profile}"
+            );
+            let (expected, folder) = match agent {
+                "agent-codex" => (vec!["app-server"], home),
+                "agent-claude" => (
+                    vec![
+                        "--output-format",
+                        "stream-json",
+                        "--verbose",
+                        "--input-format",
+                        "stream-json",
+                        "--include-partial-messages",
+                        "--strict-mcp-config",
+                        "--thinking-display=summarized",
+                        "--permission-prompt-tool=stdio",
+                        "--permission-mode=default",
+                        "--setting-sources=user",
+                        r#"--settings={"showThinkingSummaries":true}"#,
+                        "--disallowedTools=AskUserQuestion,EnterPlanMode,ExitPlanMode,CronCreate,ScheduleWakeup",
+                        "--model=m-1",
+                        "--thinking=adaptive",
+                    ],
+                    fixture.workspace.path().to_path_buf(),
+                ),
+                _ => (
+                    vec![
+                        "acp",
+                        "--gemini-dir",
+                        &profile,
+                        "--app-data-dir",
+                        "antigravity-cli",
+                    ],
+                    fixture.workspace.path().to_path_buf(),
+                ),
+            };
+            assert_eq!(arguments, expected, "{agent}");
+            assert_eq!(
+                std::fs::read_link(process.join("cwd")).expect("folder"),
+                folder,
+                "{agent}"
+            );
+        }
+    });
+}
+
 mod codex {
     use super::*;
     const AGENT: &str = "agent-codex";

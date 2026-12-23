@@ -7,12 +7,13 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     path::{Path, PathBuf},
+    pin::Pin,
     process::Stdio,
     rc::Rc,
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     sync::{mpsc, oneshot},
 };
 
@@ -90,7 +91,25 @@ impl Drop for Tree {
     }
 }
 
-/// A vendor program to start.
+/// How a vendor program is started and reached.
+pub(super) trait Runner {
+    /// Starts the program for a conversation.
+    async fn start(&self, agent: AgentId) -> Result<Running>;
+    /// Runs the program to its end and returns its exit code and output.
+    async fn output(&self, limit: Duration) -> Result<(Option<i32>, String)>;
+}
+
+/// A started program and its streams.
+pub(super) struct Running {
+    input: Box<dyn AsyncWrite + Unpin>,
+    output: Box<dyn AsyncRead + Unpin>,
+    errors: Box<dyn AsyncRead + Unpin>,
+    tree: Tree,
+    /// Holds the program and waits for its end.
+    end: Pin<Box<dyn Future<Output = ()>>>,
+}
+
+/// A vendor program to start on this computer.
 pub(super) struct Launch {
     pub(super) program: PathBuf,
     pub(super) arguments: Vec<String>,
@@ -113,7 +132,7 @@ impl Launch {
     /// Starts the program outside the harness's own resource limits. It ends with
     /// the harness and gains no privileges.
     #[allow(unsafe_code, reason = "Fork-child setup must run before exec.")]
-    pub(super) fn spawn(
+    fn spawn(
         &self,
         stdin: Stdio,
         stdout: Stdio,
@@ -185,9 +204,26 @@ impl Launch {
         };
         Ok((child, tree))
     }
+}
 
-    /// Runs the program to its end and returns its exit code and output.
-    pub(super) async fn output(&self, limit: Duration) -> Result<(Option<i32>, String)> {
+impl Runner for Launch {
+    async fn start(&self, agent: AgentId) -> Result<Running> {
+        let unavailable = || super::error(agent, "stopped");
+        let (mut child, tree) = self
+            .spawn(Stdio::piped(), Stdio::piped(), Stdio::piped())
+            .map_err(|_| super::error(agent, "not-installed"))?;
+        Ok(Running {
+            input: Box::new(child.stdin.take().ok_or_else(unavailable)?),
+            output: Box::new(child.stdout.take().ok_or_else(unavailable)?),
+            errors: Box::new(child.stderr.take().ok_or_else(unavailable)?),
+            tree,
+            end: Box::pin(async move {
+                let _ = child.wait().await;
+            }),
+        })
+    }
+
+    async fn output(&self, limit: Duration) -> Result<(Option<i32>, String)> {
         let unavailable = || ToolError("agent program unavailable".into());
         let (mut child, tree) = self
             .spawn(Stdio::null(), Stdio::piped(), Stdio::null())
@@ -326,14 +362,19 @@ fn answer(dialect: Dialect, message: &Value) -> Option<(String, Answer)> {
 }
 
 impl Peer {
-    pub(super) fn start(agent: AgentId, launch: &Launch, dialect: Dialect) -> Result<Self> {
-        let unavailable = || super::error(agent, "stopped");
-        let (mut child, tree) = launch
-            .spawn(Stdio::piped(), Stdio::piped(), Stdio::piped())
-            .map_err(|_| super::error(agent, "not-installed"))?;
-        let mut stdin = child.stdin.take().ok_or_else(unavailable)?;
-        let mut stdout = BufReader::new(child.stdout.take().ok_or_else(unavailable)?);
-        let mut stderr = child.stderr.take().ok_or_else(unavailable)?;
+    pub(super) async fn start(
+        agent: AgentId,
+        runner: &impl Runner,
+        dialect: Dialect,
+    ) -> Result<Self> {
+        let Running {
+            input: mut stdin,
+            output,
+            errors: mut stderr,
+            tree,
+            end,
+        } = runner.start(agent).await?;
+        let mut stdout = BufReader::new(output);
         let said = Rc::new(RefCell::new(Vec::new()));
         let tail = Rc::clone(&said);
         let mut listener = tokio::task::spawn_local(async move {
@@ -396,7 +437,7 @@ impl Peer {
             // Dropping the senders ends every request and the message stream.
             over.set(true);
             answers.borrow_mut().clear();
-            let _ = child.wait().await;
+            end.await;
         });
         Ok(Self {
             agent,

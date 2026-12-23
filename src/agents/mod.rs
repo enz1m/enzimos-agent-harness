@@ -201,7 +201,7 @@ impl Program {
     async fn start(agent: AgentId, path: &Path, state: &Path, turn: &Turn<'_>) -> Result<Self> {
         Ok(match agent {
             AgentId::Codex => Self::Codex(codex::Codex::start(path, turn).await?),
-            AgentId::Claude => Self::Claude(claude::Claude::start(path, turn)?),
+            AgentId::Claude => Self::Claude(claude::Claude::start(path, turn).await?),
             AgentId::Antigravity => {
                 Self::Antigravity(antigravity::Antigravity::start(path, state, turn).await?)
             }

@@ -5,7 +5,7 @@
 use super::{
     Account, AgentId, FLUSH, Grant, PRIVATE, Permission, Start, Turn, Verdict, bridge, error,
     failure, inside, limit, named_paths, patience, permission,
-    process::{Dialect, Launch, Messages, Opener, Peer},
+    process::{Dialect, Launch, Messages, Opener, Peer, Runner},
 };
 use crate::{
     Result, ToolError, fail,
@@ -94,14 +94,8 @@ fn stream() -> Vec<String> {
 /// Starts the program without a conversation, to ask about the account.
 async fn probe(program: &Path) -> Result<(Peer, Value)> {
     let mut arguments = stream();
-    arguments.extend(
-        [
-            "--setting-sources=user",
-            "--no-session-persistence",
-        ]
-        .map(str::to_owned),
-    );
-    let peer = Peer::start(AGENT, &launch(program, &arguments), Dialect::Control)?;
+    arguments.extend(["--setting-sources=user", "--no-session-persistence"].map(str::to_owned));
+    let peer = Peer::start(AGENT, &launch(program, &arguments), Dialect::Control).await?;
     let ready = peer.request("initialize", json!({}), ANSWER).await?;
     Ok((peer, ready))
 }
@@ -421,7 +415,7 @@ impl Claude {
             && matches!(&turn.start, Start::Resume(id) if *id == self.session)
     }
 
-    pub(super) fn start(program: &Path, turn: &Turn<'_>) -> Result<Self> {
+    pub(super) async fn start(program: &Path, turn: &Turn<'_>) -> Result<Self> {
         let mut arguments = stream();
         arguments.extend(
             [
@@ -470,7 +464,7 @@ impl Claude {
         let mut launch = launch(program, &arguments);
         launch.folder.clone_from(&turn.folder);
         Ok(Self {
-            peer: Peer::start(AGENT, &launch, Dialect::Control)?,
+            peer: Peer::start(AGENT, &launch, Dialect::Control).await?,
             setup: Setup::of(turn),
             session,
             ready: false,
