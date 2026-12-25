@@ -1432,3 +1432,39 @@ async fn a_restart_keeps_finished_and_unfinished_actions_for_the_retry() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn a_long_chat_exports_its_items_without_the_raw_messages() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (complete, _) = scripted(vec![runtime::assistant("answer", vec![])]);
+            let fixture = start_with(json!({}), complete).await;
+            let id = session(&fixture).await;
+            request(
+                &fixture.socket,
+                json!({"method":"turn.start","session_id":id,"prompt":"question"}),
+            )
+            .await;
+            let saved = fixture._dirs[0].path().join(format!("{id}.json"));
+            let mut body: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+            let long = "a".repeat(55 * 1024);
+            body["messages"] = (0..5)
+                .flat_map(|_| {
+                    [
+                        json!({"role": "user", "content": long}),
+                        runtime::assistant(&long, vec![]),
+                    ]
+                })
+                .collect();
+            std::fs::write(&saved, body.to_string()).unwrap();
+            let exported = request(
+                &fixture.socket,
+                json!({"method":"session.export","session_id":id}),
+            )
+            .await;
+            let chat = &exported[0]["result"];
+            assert_eq!(chat["items"].as_array().unwrap().len(), 10);
+            assert!(chat.get("messages").is_none());
+        })
+        .await;
+}

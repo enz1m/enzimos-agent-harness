@@ -107,7 +107,8 @@ and every 30 minutes. `command` can use the scratch directory with
 - `session.export`, `session.delete`: session_id. An export adds `title` and
   `items`: the transcript as a client shows it (`user`, `assistant` and `tool`
   records with tool, arguments, output and status). User items list attachment
-  names. Send `items_only: true` to omit the raw messages. The export also
+  names. Send `items_only: true` to omit the raw messages; a chat too long for one
+  frame omits them too. The export also
   returns `last_turn_revision` for the latest successful turn when available.
   If execution was interrupted, the export includes the saved prompt, up to 32
   KiB of reply text, and `interrupted: true`. The interrupted turn can be retried

@@ -1052,6 +1052,12 @@ impl Service {
                     body["messages"] = json!(messages);
                 }
                 body["title"] = json!(saved_title(&body).or(title));
+                // A long chat fits one frame only once; the items hold its text.
+                if body.to_string().len() > MAX_FRAME - 4096
+                    && let Some(body) = body.as_object_mut()
+                {
+                    body.remove("messages");
+                }
                 return Ok(body);
             }
             "session.set_reasoning_effort" => {
