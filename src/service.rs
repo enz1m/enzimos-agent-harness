@@ -743,6 +743,8 @@ impl Service {
     fn write_checkpoint(&self, checkpoint: &mut Value, session: &Shared) -> Result<()> {
         let session = session.borrow();
         checkpoint["ended"] = json!(session.ended.as_ref().map(|ended| &ended.0));
+        // A new message continues what the program itself recorded.
+        checkpoint["agent"] = session.thread.saved();
         self.write_saved(&session.id, checkpoint)
     }
 

@@ -520,6 +520,26 @@ mod codex {
     }
 
     #[test]
+    fn a_new_message_after_a_restart_in_the_first_turn_continues_the_conversation() {
+        run(async {
+            let fixture = Fixture::new(AGENT, CODEX);
+            let id = fixture.open(AGENT).await;
+            let mut cut = fixture
+                .call(json!({"method": "turn.start", "session_id": id, "prompt": "wait"}))
+                .await;
+            cut.until("message.delta").await;
+            fixture.serve();
+            fixture
+                .ask(json!({"method": "session.resume", "session_id": id}))
+                .await;
+            let (_, ended) = fixture.say(&id, "hello").await;
+            assert_eq!(ended["ok"], true);
+            assert_eq!(fixture.requests("thread/start").len(), 1);
+            assert_eq!(fixture.requests("thread/resume")[0]["threadId"], "thread-1");
+        });
+    }
+
+    #[test]
     fn stop_interrupts_codex_and_closing_the_chat_ends_its_processes() {
         run(async {
             let fixture = Fixture::new(AGENT, CODEX);
