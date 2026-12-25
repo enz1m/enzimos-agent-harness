@@ -324,7 +324,10 @@ the unit is not set up as it should be, `agent-foreign-tool:<agent>:<tool>` and
 `skills.list` discovers summaries without executing code. `skills.load` takes name
 and SHA256. When a selected skill changed or is gone, `skills.load` and
 `turn.start` fail with the error `skill-changed` (before `turn.started`): list
-skills again. Every other failure is `request-unavailable`. `skills.create` takes an explicitly enabled directory, name, description
+skills again. `provider-not-approved` names a provider missing from `providers`,
+which is read again for each new chat. `provider-unavailable`,
+`provider-context-limit` and `provider-refused:<message>` tell why an online
+provider or a server gave no answer. Every other failure is `request-unavailable`. `skills.create` takes an explicitly enabled directory, name, description
 and instructions. It creates a new private folder/SKILL.md and refuses overwrite.
 Creation is a user control-plane operation and is never a model tool. Skills add
 instructions to a turn, never file/command/network authority.

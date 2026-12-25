@@ -22,6 +22,13 @@ pub(crate) const LOCAL_MODEL_MISSING: &str = "local-model-missing";
 pub(crate) const LOCAL_MODEL_BUSY: &str = "local-model-busy";
 pub(crate) const LOCAL_MODEL_OUT_OF_MEMORY: &str = "local-model-out-of-memory";
 
+/// The chosen provider is not on the Assistant's list.
+pub(crate) const PROVIDER_NOT_APPROVED: &str = "provider-not-approved";
+/// The chosen provider cannot be reached or gave no usable answer.
+pub(crate) const PROVIDER_UNAVAILABLE: &str = "provider-unavailable";
+/// The request does not fit the chosen model.
+pub(crate) const PROVIDER_CONTEXT_LIMIT: &str = "provider-context-limit";
+
 const LIMIT: usize = 2 * 1024 * 1024;
 
 // The local inference service's refusals that the user can act on, from
@@ -39,6 +46,37 @@ fn local_failure(status: u16, error: &Value) -> Option<&'static str> {
         }
         503 if error["code"] == "model-out-of-memory" => Some(LOCAL_MODEL_OUT_OF_MEMORY),
         _ => None,
+    }
+}
+
+// Why an online provider or a server turned a request down, with its own words
+// after `provider-refused:` when it gave any.
+fn online_failure(status: Option<u16>, error: &Value) -> String {
+    let message = error
+        .as_str()
+        .or_else(|| error["message"].as_str())
+        .unwrap_or_default();
+    let words: String = message
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(300)
+        .collect();
+    let words = words.trim();
+    let lower = message.to_ascii_lowercase();
+    if [&error["code"], &error["type"]]
+        .iter()
+        .any(|code| *code == "context_length_exceeded" || *code == "exceed_context_size_error")
+        || lower.contains("maximum context length")
+        || lower.contains("exceeds the available context size")
+    {
+        PROVIDER_CONTEXT_LIMIT.into()
+    } else if words.is_empty()
+        || matches!(status, Some(502 | 503))
+        || lower.starts_with("your server's ai isn't available")
+    {
+        PROVIDER_UNAVAILABLE.into()
+    } else {
+        format!("provider-refused:{words}")
     }
 }
 
@@ -244,11 +282,11 @@ impl Assembler {
             let chunk: Value = serde_json::from_str(data)
                 .map_err(|_| ToolError("invalid provider response".into()))?;
             if let Some(error) = chunk.get("error") {
-                return fail(if image_error(error) {
-                    IMAGE_REJECTED
+                return Err(ToolError(if image_error(error) {
+                    IMAGE_REJECTED.into()
                 } else {
-                    "selected provider response unavailable"
-                });
+                    online_failure(None, error)
+                }));
             }
             let choice = &chunk["choices"][0];
             self.output_limit |= choice["finish_reason"] == "length";
@@ -504,7 +542,9 @@ impl Gateway {
                     .await
                     .ok()
                     .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
-                    .map_or(Value::Null, |value| value["error"].clone());
+                    .map_or(Value::Null, |mut value| {
+                        value.get_mut("error").map(Value::take).unwrap_or(value)
+                    });
                 if let Some(code) = local.then(|| local_failure(status, &error)).flatten() {
                     return fail(code);
                 }
@@ -514,7 +554,7 @@ impl Gateway {
                 if status == 504 {
                     return fail(PROVIDER_TIMEOUT);
                 }
-                return fail("selected provider unavailable");
+                return Err(ToolError(online_failure(Some(status), &error)));
             }
             let streamed = headers
                 .get("content-type")
@@ -533,7 +573,7 @@ impl Gateway {
                 })
                 .await?;
                 if !assembler.done {
-                    return fail("selected provider response unavailable");
+                    return fail(PROVIDER_UNAVAILABLE);
                 }
                 return Ok(assembler.finish());
             }
@@ -555,7 +595,9 @@ impl Gateway {
                 | LOCAL_MODEL_MISSING
                 | LOCAL_MODEL_BUSY
                 | LOCAL_MODEL_OUT_OF_MEMORY => error,
-                _ => ToolError("selected provider response unavailable".into()),
+                _ if local => ToolError("selected provider response unavailable".into()),
+                code if code.starts_with("provider-") => error,
+                _ => ToolError(PROVIDER_UNAVAILABLE.into()),
             })
     }
 }
@@ -600,6 +642,27 @@ mod tests {
         assert_eq!(reply(&["The user", " guide is in Help."]).2, json!(real));
         let tag = "The </think> tag ends reasoning.";
         assert_eq!(reply(&[tag]).1, tag);
+    }
+
+    #[test]
+    fn an_online_failure_keeps_the_providers_reason() {
+        let own = json!({"code": "ai-off", "message": "Local AI is off on\nthis server."});
+        for (status, error, code) in [
+            (403, own, "provider-refused:Local AI is off on this server."),
+            (
+                400,
+                json!({"type": "exceed_context_size_error", "message": "too many tokens"}),
+                PROVIDER_CONTEXT_LIMIT,
+            ),
+            (
+                503,
+                json!("selected provider unavailable"),
+                PROVIDER_UNAVAILABLE,
+            ),
+            (500, Value::Null, PROVIDER_UNAVAILABLE),
+        ] {
+            assert_eq!(online_failure(Some(status), &error), code);
+        }
     }
 
     #[test]

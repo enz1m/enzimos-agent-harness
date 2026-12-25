@@ -251,16 +251,14 @@ impl Service {
         self.config_path.replace(Some(path.to_path_buf()));
     }
 
-    // Read when a chat opens, so an account added in Settings works at once.
-    fn agent_added(&self, provider: &str) -> bool {
+    // Read when a chat opens, so a provider or account chosen in Settings works
+    // at once. An unreadable file leaves only the local provider.
+    fn current_config(&self) -> Value {
         let watched = self.config_path.borrow().clone();
-        let config = match watched {
+        match watched {
             Some(path) => config_file(&path).unwrap_or_default(),
             None => self.config.clone(),
-        };
-        config["providers"]
-            .as_array()
-            .is_some_and(|providers| providers.contains(&json!(provider)))
+        }
     }
 
     /// Names the private runtime folder that agent programs reach desktop tools through.
@@ -804,9 +802,10 @@ impl Service {
             }
             Some(_) => return fail("invalid workspace"),
         };
+        let config = self.current_config();
         let provider = match request
             .get("provider")
-            .or_else(|| self.config.get("default_provider"))
+            .or_else(|| config.get("default_provider"))
         {
             None => "local".to_owned(),
             Some(name) => name
@@ -814,20 +813,12 @@ impl Service {
                 .ok_or_else(|| ToolError("invalid provider".into()))?
                 .to_owned(),
         };
-        let providers = self
-            .config
-            .get("providers")
-            .cloned()
-            .unwrap_or(json!(["local"]));
-        let approved = if AgentId::of(&provider).is_some() {
-            self.agent_added(&provider)
-        } else {
-            providers
-                .as_array()
-                .is_some_and(|p| p.contains(&json!(provider)))
+        let approved = match config["providers"].as_array() {
+            Some(providers) => providers.contains(&json!(provider)),
+            None => config["providers"].is_null() && provider == "local",
         };
         if !approved {
-            return fail("provider not approved");
+            return fail(crate::provider::PROVIDER_NOT_APPROVED);
         }
         let model = match request.get("model") {
             None | Some(Value::Null) if provider == "local" => "",
@@ -1316,12 +1307,13 @@ impl Service {
                 let saved = self.stored(&json!(id))?;
                 (saved["provider"].clone(), saved["model"].clone())
             } else {
+                let config = self.current_config();
                 (
-                    self.config
+                    config
                         .get("default_provider")
                         .cloned()
                         .unwrap_or(json!("local")),
-                    self.config["enzui"]["model"].clone(),
+                    config["enzui"]["model"].clone(),
                 )
             };
         if provider != "local" || self.active.get() != 0 {
@@ -2072,7 +2064,6 @@ impl Service {
             use crate::provider::{
                 GATEWAY_UNAVAILABLE, LOCAL_MODEL_BUSY, LOCAL_MODEL_MISSING,
                 LOCAL_MODEL_OUT_OF_MEMORY, LOCAL_MODELS_UNAVAILABLE, ONLINE_PROVIDER_TIMEOUT,
-                PROVIDER_TIMEOUT,
             };
             let code = match error.0.as_str() {
                 Skills::CHANGED
@@ -2081,7 +2072,6 @@ impl Service {
                 | LOCAL_MODEL_MISSING
                 | LOCAL_MODEL_BUSY
                 | LOCAL_MODEL_OUT_OF_MEMORY
-                | PROVIDER_TIMEOUT
                 | ONLINE_PROVIDER_TIMEOUT
                 | crate::screenshot::ACCESS_OFF
                 | crate::screenshot::VISION_REQUIRED
@@ -2094,7 +2084,7 @@ impl Service {
                 | runtime::PROMPT_TOO_LONG
                 | "local-context-limit"
                 | "stale-turn-revision" => error.0.as_str(),
-                error if error.starts_with("agent-") => error,
+                error if error.starts_with("agent-") || error.starts_with("provider-") => error,
                 _ => "request-unavailable",
             };
             let _ = Self::send(&mut writer, &json!({"ok": false, "error": code})).await;

@@ -58,6 +58,29 @@ fn a_users_file_does_not_make_a_server() {
     }
 }
 
+#[test]
+fn a_provider_chosen_in_settings_works_without_a_restart() {
+    let (state, dir) = (private(), private());
+    let path = dir.path().join("config.json");
+    let config = |providers: Value, default: &str| json!({"providers": providers, "default_provider": default, "profiles": {"default": {}}});
+    let write = |config: &Value| {
+        std::fs::write(&path, config.to_string()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let first = config(json!(["local"]), "local");
+    write(&first);
+    let service = Service::new(first, state.path(), Some(scripted(vec![]).0), &[]).unwrap();
+    service.watch_config(&path);
+    let refused = service.create(&json!({"provider": "server-1", "model": "m"}));
+    assert_eq!(refused.unwrap_err().0, "provider-not-approved");
+    write(&config(json!(["local", "server-1"]), "server-1"));
+    let created = service.create(&json!({"model": "m"})).unwrap();
+    assert_eq!(
+        service.stored(&created["session_id"]).unwrap()["provider"],
+        "server-1"
+    );
+}
+
 struct Fixture {
     socket: PathBuf,
     workspace: tempfile::TempDir,
