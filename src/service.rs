@@ -76,11 +76,13 @@ impl InterruptedTurn {
         {
             return None;
         }
+        let mut progress = value["progress"].as_array().cloned().unwrap_or_default();
+        runtime::close_lost_batch(&mut progress);
         Some(Self {
             user: user.clone(),
             reply: reply.to_owned(),
             reply_full: reply.len() == CHECKPOINT_REPLY_BYTES,
-            progress: value["progress"].as_array().cloned().unwrap_or_default(),
+            progress,
             replacing: value["replacing"] == true,
             thread: crate::agents::Thread::from_saved(&value["thread"]),
         })
@@ -107,6 +109,18 @@ impl InterruptedTurn {
             .rposition(|m| m["role"] != "assistant" || m.get("tool_calls").is_some())
             .map_or(0, |last| last + 1);
         self.progress[..end].to_vec()
+    }
+
+    /// Takes what followed the question in `messages`.
+    fn record(&mut self, messages: &[Value]) {
+        if let Some(index) = messages.iter().rposition(|m| m == &self.user) {
+            self.progress = messages[index + 1..].to_vec();
+        }
+    }
+
+    fn clear_reply(&mut self) {
+        self.reply.clear();
+        self.reply_full = false;
     }
 
     fn append_text(&mut self, text: &str) {
@@ -1534,6 +1548,8 @@ impl Service {
         let mut interrupted = InterruptedTurn::new(&prompt, &attachments, replace.is_some());
         let mut checkpoint;
         let rollback;
+        let resumed_results;
+        let results = |m: &[Value]| m.iter().filter(|m| m["role"] == "tool").count();
         {
             let mut s = session.borrow_mut();
             interrupted.thread = s.thread.clone();
@@ -1542,6 +1558,7 @@ impl Service {
                 interrupted.thread = previous.thread.clone();
             }
             s.resumed = Some(interrupted.progress.clone());
+            resumed_results = results(&interrupted.progress);
             checkpoint = Self::saved_body(&s);
             if !retry
                 && replace.is_none()
@@ -1783,9 +1800,8 @@ impl Service {
         };
         session.borrow_mut().task = Some(task.abort_handle());
         let mut task = task;
-        let mut reply_start = 0;
         let mut dirty = false;
-        let mut first_reply = true;
+        let mut flush_now = true;
         let mut flush_at = tokio::time::Instant::now();
         let outcome = loop {
             tokio::select! {
@@ -1807,32 +1823,24 @@ impl Service {
                         let previous_len = interrupted.reply.len();
                         match event["type"].as_str() {
                             Some("message.delta") => {
-                                if reply_start != 0 && reply_start == previous_len {
-                                    interrupted.append_text("\n\n");
-                                }
                                 interrupted.append_text(event["text"].as_str().unwrap_or_default());
                             }
-                            Some("message.completed") => {
-                                if let Some(content) = event["content"].as_str().filter(|s| !s.is_empty())
-                                    && !interrupted.reply_full
-                                {
-                                    interrupted.reply.truncate(reply_start);
-                                    if reply_start != 0 {
-                                        interrupted.append_text("\n\n");
-                                    }
-                                    interrupted.append_text(content);
-                                    dirty = true;
+                            Some("message.completed" | "tool.completed") => {
+                                if event["type"] == "message.completed" {
+                                    interrupted.clear_reply();
                                 }
-                                reply_start = interrupted.reply.len();
+                                interrupted.record(&session.borrow().messages);
+                                // Saved at once: a retry must not repeat an action.
+                                (dirty, flush_now) = (true, true);
                             }
                             _ => {}
                         }
                         dirty |= previous_len != interrupted.reply.len();
-                        if first_reply && dirty {
+                        if flush_now && dirty {
                             checkpoint["interrupted_turn"] = interrupted.saved();
                             checkpoint["last_sequence"] = event["sequence"].clone();
                             dirty = self.write_checkpoint(&mut checkpoint, &session).is_err();
-                            first_reply = false;
+                            flush_now = false;
                             flush_at = tokio::time::Instant::now() + CHECKPOINT_INTERVAL;
                         }
                         if Self::send(writer, &json!({"event": event})).await.is_err() {
@@ -1845,24 +1853,12 @@ impl Service {
             }
         };
         // The task can finish before its last deltas reach the writer.
-        interrupted.reply.drain(..reply_start);
-        if reply_start != 0 {
-            interrupted.reply = interrupted
-                .reply
-                .strip_prefix("\n\n")
-                .unwrap_or(&interrupted.reply)
-                .to_owned();
-            interrupted.reply_full = false;
-        }
         while let Ok(event) = events.try_recv() {
             match event["type"].as_str() {
                 Some("message.delta") => {
                     interrupted.append_text(event["text"].as_str().unwrap_or_default())
                 }
-                Some("message.completed") => {
-                    interrupted.reply.clear();
-                    interrupted.reply_full = false;
-                }
+                Some("message.completed") => interrupted.clear_reply(),
                 _ => {}
             }
             if outcome.is_some() {
@@ -1909,8 +1905,7 @@ impl Service {
                     .then(|| s.messages.iter().rposition(|m| m == &interrupted.user))
                     .flatten();
                 let progress = start.map_or(vec![], |i| s.messages[i + 1..].to_vec());
-                let results = |m: &[Value]| m.iter().filter(|m| m["role"] == "tool").count();
-                let acted = results(&progress) > results(&interrupted.progress);
+                let acted = results(&progress) > resumed_results;
                 let keep = if stopped {
                     retry && acted
                 } else {

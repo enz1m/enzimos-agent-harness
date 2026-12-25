@@ -1367,3 +1367,68 @@ async fn retry_after_a_failed_stream_keeps_finished_actions() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn a_restart_keeps_finished_and_unfinished_actions_for_the_retry() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let step = Cell::new(0);
+            let complete: Complete = Rc::new(move |_, _| {
+                step.set(step.get() + 1);
+                let step = step.get();
+                Box::pin(async move {
+                    Ok(match step {
+                        1 => runtime::assistant(
+                            "",
+                            vec![call("one", "file_read", json!({"path": "note"}))],
+                        ),
+                        _ => runtime::assistant(
+                            "",
+                            vec![call(
+                                "two",
+                                "file_write",
+                                json!({"path": "x", "text": "x", "expected_sha256": null}),
+                            )],
+                        ),
+                    })
+                })
+            });
+            let fixture = start_with(json!({"allow_writes": true}), complete).await;
+            std::fs::write(fixture.workspace.path().join("note"), "text").unwrap();
+            let id = session(&fixture).await;
+            let socket = fixture.socket.clone();
+            let start = json!({"method":"turn.start","session_id":id,"prompt":"question"});
+            tokio::task::spawn_local(async move { request(&socket, start).await });
+            // The second action still waits when the service is replaced.
+            approval_requested(&fixture, &id).await;
+
+            let (complete, seen) = scripted(vec![runtime::assistant("done", vec![])]);
+            let restarted = Service::new(
+                json!({"providers": ["local"], "profiles": {"default": {
+                    "workspace_roots": [fixture.workspace.path()]
+                }}}),
+                fixture._dirs[0].path(),
+                Some(complete),
+                &[],
+            )
+            .unwrap();
+            let run = private();
+            let socket = run.path().join("restarted.sock");
+            tokio::task::spawn_local(restarted.serve(bind(&socket).unwrap()));
+            for method in ["session.resume", "turn.retry"] {
+                request(&socket, json!({"method": method, "session_id": id})).await;
+            }
+            let seen = seen.borrow();
+            let results: Vec<_> = seen[0]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .map(|m| (m["tool_call_id"].clone(), m["content"].to_string()))
+                .collect();
+            assert_eq!(results.len(), 2);
+            assert!(results[0].0 == "one" && results[0].1.contains("text"));
+            assert!(results[1].0 == "two" && results[1].1.contains("may already have happened"));
+        })
+        .await;
+}

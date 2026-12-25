@@ -274,6 +274,21 @@ fn size(messages: &[Value]) -> usize {
 /// Answer every call of an unfinished tool batch so the transcript stays a
 /// valid provider conversation after a cancel, disconnect or failure.
 pub fn close_batch(messages: &mut Vec<Value>) {
+    close_batch_as(
+        messages,
+        &json!({"ok": false, "error": "tool-call-cancelled"}),
+    );
+}
+
+/// Completes a batch whose results were lost with the service.
+pub(crate) fn close_lost_batch(messages: &mut Vec<Value>) {
+    close_batch_as(
+        messages,
+        &json!({"ok": false, "error": "tool-call-cancelled", "hint": "The result was lost. The action may already have happened. Check before doing it again."}),
+    );
+}
+
+fn close_batch_as(messages: &mut Vec<Value>, result: &Value) {
     let Some(start) = messages.iter().rposition(|m| m["role"] == "assistant") else {
         return;
     };
@@ -290,7 +305,7 @@ pub fn close_batch(messages: &mut Vec<Value>) {
         .map(str::to_owned)
         .collect::<Vec<_>>();
     for id in missing {
-        messages.push(json!({"role": "tool", "tool_call_id": id, "content": json!({"ok": false, "error": "tool-call-cancelled"}).to_string()}));
+        messages.push(json!({"role": "tool", "tool_call_id": id, "content": result.to_string()}));
     }
 }
 
@@ -2246,6 +2261,8 @@ pub(crate) async fn run_configured(
                 }
                 continue;
             }
+            // The calls are saved before the first one runs.
+            tokio::task::yield_now().await;
             let mut used_desktop_tool = false;
             let mut guidance = None;
             let mut device_answer = None;
