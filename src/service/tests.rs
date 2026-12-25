@@ -1311,3 +1311,59 @@ fn resuming_workspace_session_revalidates_profile_roots() {
         assert_eq!(err.0, "workspace outside approved profile roots");
     }));
 }
+
+#[tokio::test]
+async fn retry_after_a_failed_stream_keeps_finished_actions() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let steps = seen.clone();
+            let complete: Complete = Rc::new(move |body, delta| {
+                steps.borrow_mut().push(body);
+                let step = steps.borrow().len();
+                Box::pin(async move {
+                    match step {
+                        1 => Ok(runtime::assistant(
+                            "",
+                            vec![call("one", "file_read", json!({"path": "note"}))],
+                        )),
+                        2 => {
+                            delta("content", "part");
+                            fail("stream ended")
+                        }
+                        _ => Ok(runtime::assistant("done", vec![])),
+                    }
+                })
+            });
+            let fixture = start_with(json!({}), complete).await;
+            std::fs::write(fixture.workspace.path().join("note"), "text").unwrap();
+            let id = session(&fixture).await;
+            let socket = &fixture.socket;
+            request(
+                socket,
+                json!({"method":"turn.start","session_id":id,"prompt":"question"}),
+            )
+            .await;
+            let export = json!({"method":"session.export","session_id":id});
+            let roles = |chat: &Value| {
+                chat["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| m["role"].as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            };
+            let saved = request(socket, export).await;
+            assert_eq!(saved[0]["result"]["interrupted"], true);
+            assert_eq!(
+                roles(&saved[0]["result"]),
+                ["user", "assistant", "tool", "assistant"]
+            );
+            request(socket, json!({"method":"turn.retry","session_id":id})).await;
+            assert_eq!(
+                roles(&seen.borrow()[2]),
+                ["system", "user", "assistant", "tool"]
+            );
+        })
+        .await;
+}

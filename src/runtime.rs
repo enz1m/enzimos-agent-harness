@@ -585,6 +585,8 @@ pub struct Session {
     pub messages: Vec<Value>,
     pub(crate) last_turn_revision: Option<u64>,
     pub(crate) interrupted: Option<crate::service::InterruptedTurn>,
+    /// What the turn being retried had already done, until the turn begins.
+    pub(crate) resumed: Option<Vec<Value>>,
     pub events: VecDeque<Value>,
     event_sizes: VecDeque<usize>,
     event_bytes: usize,
@@ -652,6 +654,7 @@ impl Session {
             model_gateway: None,
             last_turn_revision: None,
             interrupted: None,
+            resumed: None,
             events: VecDeque::new(),
             event_sizes: VecDeque::new(),
             event_bytes: 0,
@@ -1573,6 +1576,7 @@ pub(crate) fn begin_turn(
         user["attachments"] = json!(attachments);
     }
     messages.push(user);
+    messages.extend(s.resumed.take().unwrap_or_default());
     trim(&mut messages, CONTEXT_LIMIT);
     if size(&messages) > CONTEXT_LIMIT {
         return fail("session context exceeds limit");

@@ -481,6 +481,31 @@ fn history(messages: &[Value]) -> String {
     said.join("\n\n")
 }
 
+/// Tells a program that is asked again what the interrupted turn already did.
+fn finished_actions(messages: &[Value]) -> Option<String> {
+    let calls = messages
+        .iter()
+        .filter_map(|m| m["tool_calls"].as_array())
+        .flatten();
+    let done: Vec<_> = calls
+        .filter_map(|call| {
+            let result = messages.iter().find(|m| m["tool_call_id"] == call["id"])?;
+            Some(format!(
+                "- {} {}\n  {}",
+                call["function"]["name"].as_str()?,
+                cut(call["function"]["arguments"].as_str()?, 2048),
+                cut(result["content"].as_str()?, 2048),
+            ))
+        })
+        .collect();
+    (!done.is_empty()).then(|| {
+        format!(
+            "This request was interrupted after the actions below. Continue from their results and do not repeat them.\n{}",
+            done.join("\n")
+        )
+    })
+}
+
 /// Runs one message to its end with the chat's program.
 pub(crate) async fn run(session: &Shared, agents: &Agents, request: Request<'_>) -> Result<()> {
     let agent = request.agent;
@@ -499,6 +524,7 @@ pub(crate) async fn run(session: &Shared, agents: &Agents, request: Request<'_>)
         let s = session.borrow();
         (s.model.clone(), s.reasoning_effort.clone(), s.approval_mode)
     };
+    let resumed = session.borrow().resumed.clone().unwrap_or_default();
     let guard = runtime::begin_turn(
         session,
         request.prompt,
@@ -509,7 +535,7 @@ pub(crate) async fn run(session: &Shared, agents: &Agents, request: Request<'_>)
     )?;
     let (start, earlier) = {
         let mut s = session.borrow_mut();
-        let earlier = history(&s.messages[..s.messages.len().saturating_sub(1)]);
+        let earlier = history(&s.messages[..s.messages.len().saturating_sub(1 + resumed.len())]);
         let recorded = s.thread.id.clone();
         if request.replace.is_some() {
             s.thread.turns.pop();
@@ -546,6 +572,9 @@ pub(crate) async fn run(session: &Shared, agents: &Agents, request: Request<'_>)
     }
     if !request.skills.is_empty() {
         text = format!("{}\n\n{text}", request.skills);
+    }
+    if let Some(done) = finished_actions(&resumed) {
+        text = format!("{text}\n\n{done}");
     }
     let work = async {
         if agents.busy.borrow().get(&agent) == Some(&true) {

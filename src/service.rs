@@ -41,7 +41,10 @@ pub(crate) struct InterruptedTurn {
     user: Value,
     reply: String,
     reply_full: bool,
+    progress: Vec<Value>,
     replacing: bool,
+    /// The program's conversation before this turn, where a retry starts.
+    thread: crate::agents::Thread,
 }
 
 impl InterruptedTurn {
@@ -54,7 +57,9 @@ impl InterruptedTurn {
             user,
             reply: String::new(),
             reply_full: false,
+            progress: Vec::new(),
             replacing,
+            thread: crate::agents::Thread::default(),
         }
     }
 
@@ -75,20 +80,33 @@ impl InterruptedTurn {
             user: user.clone(),
             reply: reply.to_owned(),
             reply_full: reply.len() == CHECKPOINT_REPLY_BYTES,
+            progress: value["progress"].as_array().cloned().unwrap_or_default(),
             replacing: value["replacing"] == true,
+            thread: crate::agents::Thread::from_saved(&value["thread"]),
         })
     }
 
     fn saved(&self) -> Value {
-        json!({"user": self.user, "reply": self.reply, "replacing": self.replacing})
+        json!({"user": self.user, "reply": self.reply, "replacing": self.replacing, "progress": self.progress, "thread": self.thread.saved()})
     }
 
     fn append_to(&self, messages: &mut Vec<Value>) {
         messages.push(self.user.clone());
+        messages.extend_from_slice(&self.progress);
         if !self.reply.is_empty() {
             messages.push(runtime::assistant(&self.reply, vec![]));
         }
         runtime::trim(messages, runtime::CONTEXT_LIMIT);
+    }
+
+    /// The turn so far without a closing reply, which the retry writes again.
+    fn finished(&self) -> Vec<Value> {
+        let end = self
+            .progress
+            .iter()
+            .rposition(|m| m["role"] != "assistant" || m.get("tool_calls").is_some())
+            .map_or(0, |last| last + 1);
+        self.progress[..end].to_vec()
     }
 
     fn append_text(&mut self, text: &str) {
@@ -1518,6 +1536,12 @@ impl Service {
         let rollback;
         {
             let mut s = session.borrow_mut();
+            interrupted.thread = s.thread.clone();
+            if retry && let Some(previous) = &s.interrupted {
+                interrupted.progress = previous.finished();
+                interrupted.thread = previous.thread.clone();
+            }
+            s.resumed = Some(interrupted.progress.clone());
             checkpoint = Self::saved_body(&s);
             if !retry
                 && replace.is_none()
@@ -1537,6 +1561,9 @@ impl Service {
                     s.thread.clone(),
                 )
             });
+            if retry {
+                s.thread = interrupted.thread.clone();
+            }
             if !retry && replace.is_none() && s.interrupted.take().is_some() {
                 s.messages = checkpoint["messages"]
                     .as_array()
@@ -1817,7 +1844,27 @@ impl Service {
                 }
             }
         };
+        // The task can finish before its last deltas reach the writer.
+        interrupted.reply.drain(..reply_start);
+        if reply_start != 0 {
+            interrupted.reply = interrupted
+                .reply
+                .strip_prefix("\n\n")
+                .unwrap_or(&interrupted.reply)
+                .to_owned();
+            interrupted.reply_full = false;
+        }
         while let Ok(event) = events.try_recv() {
+            match event["type"].as_str() {
+                Some("message.delta") => {
+                    interrupted.append_text(event["text"].as_str().unwrap_or_default())
+                }
+                Some("message.completed") => {
+                    interrupted.reply.clear();
+                    interrupted.reply_full = false;
+                }
+                _ => {}
+            }
             if outcome.is_some() {
                 let _ = Self::send(writer, &json!({"event": event})).await;
             }
@@ -1840,6 +1887,7 @@ impl Service {
         let completed = matches!(&outcome, Some(Ok(Ok(()))));
         {
             let mut s = session.borrow_mut();
+            let began = s.resumed.take().is_none();
             let restore = |s: &mut Session, (messages, revision, title, thread)| {
                 s.thread = thread;
                 s.messages = messages;
@@ -1856,8 +1904,30 @@ impl Service {
                     return Err(error);
                 }
             } else {
+                let stopped = matches!(&outcome, Some(Err(join)) if join.is_cancelled());
+                let start = began
+                    .then(|| s.messages.iter().rposition(|m| m == &interrupted.user))
+                    .flatten();
+                let progress = start.map_or(vec![], |i| s.messages[i + 1..].to_vec());
+                let results = |m: &[Value]| m.iter().filter(|m| m["role"] == "tool").count();
+                let acted = results(&progress) > results(&interrupted.progress);
+                let keep = if stopped {
+                    retry && acted
+                } else {
+                    !interrupted.reply.is_empty() || rollback.is_some() && acted
+                };
+                if keep && let Some(start) = start {
+                    interrupted.progress = progress;
+                    s.messages.truncate(start);
+                }
+                let left = s.thread.clone();
                 if let Some(rollback) = rollback {
                     restore(&mut s, rollback);
+                }
+                if keep {
+                    // A new message continues what the program itself recorded.
+                    s.thread = left;
+                    s.interrupted = Some(interrupted);
                 }
                 self.save(&s)?;
             }
