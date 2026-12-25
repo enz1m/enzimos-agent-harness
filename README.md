@@ -12,7 +12,7 @@ the desktop shell, and pauses for approval when an action needs it.
 <table>
   <tr>
     <td align="center"><a href="docs/screenshots/tool-activity.webp"><img src="docs/screenshots/tool-activity.webp" width="360" alt="Assistant conversation with each Mail and Calendar tool call listed with its duration"></a><br><sub>Tool activity in a reply</sub></td>
-    <td align="center"><a href="docs/screenshots/approval.webp"><img src="docs/screenshots/approval.webp" width="360" alt="An approval prompt asking whether the Assistant may change a setting"></a><br><sub>Approval before a change</sub></td>
+    <td align="center"><a href="docs/screenshots/approval.webp"><img src="docs/screenshots/approval.webp" width="360" alt="An approval prompt asking whether the Assistant may read calendar events"></a><br><sub>Approval before an app is used</sub></td>
   </tr>
 </table>
 
