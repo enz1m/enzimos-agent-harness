@@ -253,7 +253,11 @@ fn self_contained(prompt: &str) -> bool {
     };
     if !matches!(
         *first,
-        "what"
+        "name"
+            | "list"
+            | "give"
+            | "suggest"
+            | "what"
             | "what's"
             | "whats"
             | "who"
@@ -871,6 +875,8 @@ mod tests {
     fn general_questions_suggest_direct_answers() {
         for prompt in [
             "What is 17 plus 26?",
+            "Name three seaside towns.",
+            "Give two examples of trees.",
             "Translate 'open the calendar' into Spanish.",
             "What does CPU stand for?",
             "What is the difference between RAM and storage?",
@@ -881,6 +887,7 @@ mod tests {
         }
         for prompt in [
             "Translate 'good night' into Spanish and save it as a note.",
+            "List my calendar events.",
             "Explain only what the ferry email says.",
             "What does the error in build.log mean?",
             "What is the difference between plan-a.txt and plan-b.txt?",
