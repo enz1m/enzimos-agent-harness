@@ -11,6 +11,12 @@
     "qwen3.5-9b-iq2-m": " Answer concisely and call tools directly when needed. Do not repeat failed tool calls with identical arguments."
   },
   "model_sampling": {
+    "lfm3-vl-2b": {
+      "chat_template_kwargs": {
+        "enable_thinking": true
+      },
+      "reasoning_budget_tokens": 32
+    },
     "gemma-4-e4b": {
       "temperature": 0.15,
       "top_p": 0.95,
