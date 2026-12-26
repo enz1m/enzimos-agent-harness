@@ -189,9 +189,8 @@ pub struct Assembler {
     pub done: bool,
 }
 
-// With thinking turned off, the on-device model can still reason aloud before a
-// chat's first answer. Such text always opens this way and ends in a bare tag.
-const REASONING_OPENING: &str = "The user ";
+// Some local templates omit the opening tag on the first turn.
+const REASONING_OPENINGS: [&str; 2] = ["<think>", "The user "];
 const REASONING_END: &str = "</think>";
 
 impl Assembler {
@@ -209,14 +208,33 @@ impl Assembler {
         };
         held.push_str(text);
         let start = held.trim_start();
-        if !start.starts_with(REASONING_OPENING) && !REASONING_OPENING.starts_with(start) {
+        if !REASONING_OPENINGS
+            .iter()
+            .any(|prefix| start.starts_with(prefix) || prefix.starts_with(start))
+        {
             return (String::new(), held);
         }
         if let Some((reasoning, answer)) = held.split_once(REASONING_END) {
-            return (reasoning.to_owned(), answer.trim_start().to_owned());
+            // A standalone example or a quoted closing tag is answer text.
+            if reasoning.contains('`') {
+                return (String::new(), held);
+            }
+            if !answer.trim().is_empty() {
+                return (reasoning.to_owned(), answer.to_owned());
+            }
         }
         self.held = Some(held);
         (String::new(), String::new())
+    }
+
+    fn filter_message(message: &mut Value) {
+        if let Some(text) = message["content"].as_str() {
+            let mut parser = Self::new(true);
+            let (_, answer) = parser.answer(text);
+            if parser.held.is_none() {
+                message["content"] = json!(answer);
+            }
+        }
     }
 
     /// Feed received bytes; returns the reasoning and content text they added.
@@ -483,6 +501,7 @@ impl Gateway {
             });
         let local = body["provider"] == "local";
         let raw = body.to_string();
+        let parse_notes = local && !raw.contains("<think>") && !raw.contains("</think>");
         if raw.len() > LIMIT {
             return fail("provider request exceeds limit");
         }
@@ -520,7 +539,7 @@ impl Gateway {
                 .get("content-type")
                 .is_some_and(|t| t.starts_with("text/event-stream"));
             if streamed {
-                let mut assembler = Assembler::new(local);
+                let mut assembler = Assembler::new(parse_notes);
                 read_body_with(&mut reader, &headers, LIMIT, &mut |bytes| {
                     let (reasoning, content) = assembler.feed(bytes)?;
                     if !reasoning.is_empty() {
@@ -540,10 +559,14 @@ impl Gateway {
             let data = read_body(&mut reader, &headers, LIMIT).await?;
             let response: Value = serde_json::from_slice(&data)
                 .map_err(|_| ToolError("invalid provider response".into()))?;
-            response["choices"][0]
+            let mut message = response["choices"][0]
                 .get("message")
                 .cloned()
-                .ok_or_else(|| ToolError("invalid provider response".into()))
+                .ok_or_else(|| ToolError("invalid provider response".into()))?;
+            if parse_notes {
+                Assembler::filter_message(&mut message);
+            }
+            Ok(message)
         };
         tokio::time::timeout(Duration::from_secs(180), exchange)
             .await
@@ -581,7 +604,11 @@ mod tests {
                 shown.0 += &reasoning;
                 shown.1 += &content;
             }
-            (shown.0, shown.1, stream.finish()["content"].clone())
+            let mut message = json!({"content": parts.concat()});
+            Assembler::filter_message(&mut message);
+            let answer = stream.finish()["content"].clone();
+            assert_eq!(answer, message["content"]);
+            (shown.0, shown.1, answer)
         };
         assert_eq!(
             reply(&[
@@ -596,6 +623,26 @@ mod tests {
                 json!("Four.")
             )
         );
+        assert_eq!(
+            reply(&[" <th", "ink>Plan</th", "ink>\nThe answer is four."]).2,
+            json!("\nThe answer is four.")
+        );
+        for literal in [
+            "<think>example</think>",
+            "The user can type `</think>` here.",
+            "The user can use this:\n```\n</think>\n```",
+        ] {
+            assert_eq!(reply(&[literal]).2, json!(literal));
+        }
+        let block = "<think>Plan</think>    code";
+        for split in 0..=block.len() {
+            assert_eq!(
+                reply(&[&block[..split], &block[split..]]).2,
+                json!("    code")
+            );
+        }
+        let literal = "Write `<think>example</think>` in the documentation.";
+        assert_eq!(reply(&[literal]).1, literal);
         let real = "The user guide is in Help.";
         assert_eq!(reply(&["The user", " guide is in Help."]).2, json!(real));
         let tag = "The </think> tag ends reasoning.";
