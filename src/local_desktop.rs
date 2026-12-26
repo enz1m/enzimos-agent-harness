@@ -579,6 +579,29 @@ pub(crate) fn mail_sender(prompt: &str) -> Option<String> {
     }
 }
 
+// Calendar reports local wall-clock minutes, including 1440 at the end of a day.
+pub(crate) fn calendar_times(result: &mut Value) {
+    let Some(events) = result.get_mut("events").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for event in events {
+        let Some(fields) = event.as_object_mut() else {
+            continue;
+        };
+        for (key, label) in [("start_minute", "local_start"), ("end_minute", "local_end")] {
+            if fields.get("all_day") == Some(&Value::Bool(true)) {
+                fields.remove(key);
+            } else if let Some(minutes @ 0..=1440) = fields.get(key).and_then(Value::as_u64) {
+                fields.remove(key);
+                fields.insert(
+                    label.into(),
+                    json!(format!("{:02}:{:02}", minutes / 60, minutes % 60)),
+                );
+            }
+        }
+    }
+}
+
 pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value], documents: &[&str]) -> String {
     let tokens = words(&unquoted(prompt));
     let has = |choices: &[&str]| tokens.iter().any(|word| choices.contains(&word.as_str()));
@@ -679,6 +702,7 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value], documents: 
         offer("notes_create", reason);
     }
     if has(&["calendar", "scheduled"]) && !has(&["launch", "open", "bring", "add", "create"]) {
+        offer("calendar_list_events", "use local dates for from and to");
         offer("calendar_list", "use today or tomorrow for day");
     }
     if timer {
@@ -824,6 +848,24 @@ pub(crate) fn excerpt(text: &str, question: &str, path: &str, limit: usize) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calendar_times_preserve_local_minutes_and_all_day_events() {
+        let mut result = json!({"events": [
+            {"title":"Practice","start_minute":580,"end_minute":1140},
+            {"all_day":true,"start_minute":0,"end_minute":1440},
+            {"start_minute":1380,"end_minute":1440}
+        ]});
+        calendar_times(&mut result);
+        assert_eq!(
+            result,
+            json!({"events": [
+                {"title":"Practice","local_start":"09:40","local_end":"19:00"},
+                {"all_day":true},
+                {"local_start":"23:00","local_end":"24:00"}
+            ]})
+        );
+    }
 
     #[test]
     fn known_paths_are_direct_reads_in_request_order() {

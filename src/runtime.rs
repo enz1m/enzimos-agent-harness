@@ -2350,6 +2350,15 @@ pub(crate) async fn run_configured(
                             )
                             .await;
                             if known_local && let Ok(value) = &mut outcome {
+                                if name == "calendar_list_events"
+                                    || (name == "enzui_call"
+                                        && arguments.get("app_id").and_then(Value::as_str)
+                                            == Some("dev.enzim.Calendar")
+                                        && arguments.get("function_id").and_then(Value::as_str)
+                                            == Some("list_events"))
+                                {
+                                    local_desktop::calendar_times(value);
+                                }
                                 evidence.record(name, &arguments, value);
                                 if let Some(seconds) = seconds {
                                     if !value.is_object() {
