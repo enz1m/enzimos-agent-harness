@@ -1719,6 +1719,13 @@ async fn infer(
         let provider = request["provider"].as_str().unwrap_or_default();
         let model = request["model"].as_str().unwrap_or_default();
         match Box::pin(gateway.supports_effort(provider, model, &level)).await {
+            // Explicit Instant must keep the same tool continuation as the
+            // default. Forwarding it would close the template before generation.
+            Ok(true)
+                if level == "instant"
+                    && provider == "local"
+                    && model == "minicpm5-1b"
+                    && request["chat_template_kwargs"]["enable_thinking"] == true => {}
             Ok(true) => {
                 request["reasoning_effort"] = json!(level);
                 if matches!(level.as_str(), "low" | "medium" | "high")
