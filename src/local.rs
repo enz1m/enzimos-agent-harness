@@ -3,12 +3,7 @@ use crate::device;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
-const EXAMPLES: &str = r#"Examples using available tools
-What is autosave? → It saves work automatically. (No tool.)
-Which time zone is this computer using? → local_time({}), then answer from the result.
-Quote the opening of the chapter named in index.txt. → file_read({"path":"index.txt"}), then file_read with the chapter path from the result."#;
-
-const LOCAL_CONTEXT: &str = "This computer runs enzimOS, an Arch Linux desktop. Use Store or flatpak for apps, pacman for system packages and Settings for preferences. Answer general questions directly. Only act when requested. You may ignore suggestions and choose any available tools. Report actions only from successful results. The command sandbox cannot run in the user's terminal.";
+const LOCAL_CONTEXT: &str = "Answer general questions directly from your knowledge. Choose familiar, accurate examples that fit the requested category. Use tools for live information and requested actions. Suggestions are optional. Only act when requested. The command sandbox cannot run in the user's terminal. Confirm actions from successful results. This desktop uses enzimOS (Arch Linux), Store, flatpak, pacman and Settings.";
 
 pub(crate) const DESKTOP_CONTEXT: &str = "This computer runs enzimOS, an Arch Linux desktop. Install apps with the Store app or `flatpak install`, system packages with `sudo pacman -S`, and change options in the enzimOS Settings app. Use your tools first. Never give Windows or macOS steps or keys.";
 
@@ -230,7 +225,7 @@ impl Profile {
         }
         let model_prompt = PROFILES["models"].get(model)?.as_str()?;
         let mut instructions = format!(
-            "{LOCAL_CONTEXT} {}{model_prompt}\n{EXAMPLES}",
+            "{} {LOCAL_CONTEXT}{model_prompt}",
             PROFILES["prompt"].as_str()?
         );
         if !full_instructions.is_empty() {
