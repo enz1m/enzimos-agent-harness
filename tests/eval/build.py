@@ -46,7 +46,7 @@ with tempfile.TemporaryDirectory() as tmp:
     runtime.write_text(text + (here / "driver.rs").read_text())
     with (root / "src/mcp.rs").open("a") as out:
         if has_center_route and has_select_app_tools:
-            out.write("""
+            fixture = """
 impl Mcp {
     pub(crate) fn fixture_tools(&self, tools: &Value) {
         for tool in tools.as_array().unwrap() {
@@ -128,7 +128,18 @@ impl Mcp {
         check_one_of_required(&route.one_of_required, arguments)
     }
 }
-""")
+"""
+            if "struct Described" in mcp_src:
+                fixture = fixture.replace(
+                    "CenterRoute {",
+                    """CenterRoute {
+                        described: Described {
+                            description: tool["function"]["description"].as_str().unwrap_or_default().into(),
+                            schema: tool["function"]["parameters"].clone(),
+                            read_only: reads_only(&tool["function"]),
+                        },""",
+                ).replace("DiscoveredFunction {", "DiscoveredFunction { read_only: reads_only(f),")
+            out.write(fixture)
         elif has_center_route:
             out.write("""
 impl Mcp {

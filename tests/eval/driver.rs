@@ -25,7 +25,7 @@ async fn fixture_turns() {
         }
         let session = Rc::new(RefCell::new(
             Session::new(
-                Workspace::new(dir.path(), &[]).unwrap(),
+                Workspace::new(dir.path(), &[]).unwrap().into(),
                 case["provider"].as_str().unwrap(),
                 model,
                 ApprovalMode::WorkspaceEdits,
