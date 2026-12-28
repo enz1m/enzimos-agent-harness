@@ -42,6 +42,8 @@ impl Fixture {
     fn build(agent: &str, script: &str, server: bool) -> Self {
         let (programs, workspace, state, run) = (private(), private(), private(), private());
         let program = programs.path().join("agent");
+        let keys = programs.path().join("keys");
+        std::fs::create_dir(&keys).expect("protected folder");
         std::fs::write(&program, script).expect("fake program");
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("mode");
         let mut config = json!({
@@ -49,6 +51,7 @@ impl Fixture {
             "agent_programs": {(agent): program},
             "gateway_socket": run.path().join("no-gateway.sock"),
             "profiles": {"default": {"workspace_roots": [workspace.path()]}},
+            "protected_paths": [keys],
         });
         let room = server.then(|| {
             let (socket, bridge) = (run.path().join("unit.sock"), run.path().join("tools.sock"));
@@ -1151,9 +1154,10 @@ mod antigravity {
             let (events, ended) = full("read /etc/hostname").await.end().await;
             assert_eq!(ended["ok"], true);
             assert!(events.iter().all(|e| e["type"] != "approval.requested"));
+            let sweep = format!("search {}", fixture.programs.path().display());
             for prompt in [
                 "read ~/.ssh/x",
-                "search ~",
+                &sweep,
                 "run cat ~/.codex/auth.json",
                 "list keys",
             ] {
