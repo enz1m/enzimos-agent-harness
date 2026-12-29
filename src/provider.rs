@@ -22,6 +22,9 @@ pub(crate) const LOCAL_MODEL_MISSING: &str = "local-model-missing";
 pub(crate) const LOCAL_MODEL_BUSY: &str = "local-model-busy";
 pub(crate) const LOCAL_MODEL_OUT_OF_MEMORY: &str = "local-model-out-of-memory";
 
+/// The local model wrote a reply its runtime could not read.
+pub(crate) const LOCAL_REPLY_UNREADABLE: &str = "local-reply-unreadable";
+
 /// The chosen provider is not on the Assistant's list.
 pub(crate) const PROVIDER_NOT_APPROVED: &str = "provider-not-approved";
 /// The chosen provider cannot be reached or gave no usable answer.
@@ -45,6 +48,9 @@ fn local_failure(status: u16, error: &Value) -> Option<&'static str> {
             Some(LOCAL_MODEL_BUSY)
         }
         503 if error["code"] == "model-out-of-memory" => Some(LOCAL_MODEL_OUT_OF_MEMORY),
+        500 if message.starts_with("The model produced output that does not match") => {
+            Some(LOCAL_REPLY_UNREADABLE)
+        }
         _ => None,
     }
 }
@@ -215,6 +221,7 @@ pub type Delta = std::rc::Rc<dyn Fn(&str, &str)>;
 /// `chat.completion.chunk`) into the one assistant message it describes.
 #[derive(Default)]
 pub struct Assembler {
+    local: bool,
     /// The start of a local reply that may still turn out to be reasoning.
     held: Option<String>,
     line: Vec<u8>,
@@ -235,6 +242,7 @@ const REASONING_END: &str = "</think>";
 impl Assembler {
     fn new(local: bool) -> Self {
         Self {
+            local,
             held: local.then(String::new),
             ..Self::default()
         }
@@ -282,6 +290,11 @@ impl Assembler {
             let chunk: Value = serde_json::from_str(data)
                 .map_err(|_| ToolError("invalid provider response".into()))?;
             if let Some(error) = chunk.get("error") {
+                if self.local
+                    && let Some(code) = local_failure(500, error)
+                {
+                    return fail(code);
+                }
                 return Err(ToolError(if image_error(error) {
                     IMAGE_REJECTED.into()
                 } else {
@@ -594,7 +607,8 @@ impl Gateway {
                 | PROVIDER_TIMEOUT
                 | LOCAL_MODEL_MISSING
                 | LOCAL_MODEL_BUSY
-                | LOCAL_MODEL_OUT_OF_MEMORY => error,
+                | LOCAL_MODEL_OUT_OF_MEMORY
+                | LOCAL_REPLY_UNREADABLE => error,
                 _ if local => ToolError("selected provider response unavailable".into()),
                 code if code.starts_with("provider-") => error,
                 _ => ToolError(PROVIDER_UNAVAILABLE.into()),

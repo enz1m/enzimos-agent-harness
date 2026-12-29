@@ -147,7 +147,8 @@ and every 30 minutes. `command` can use the scratch directory with
   local context, output, or tool-loop limit, or a malformed or empty completion.
   Replies are streamed: `reasoning.delta` and `message.delta` carry `text` as it
   arrives, `reasoning.completed` carries `duration_ms`, and `message.completed`
-  carries the whole `content`. Built-in local models buffer answer text until
+  carries the whole `content`. With `discarded: true` the text streamed since the
+  last completed message belongs to a dropped reply and is removed. Built-in local models buffer answer text until
   sentence boundaries to check for unconfirmed action claims. A claim without
   a successful action can cause one corrective completion within the existing
   turn budget. This does not grant tool permissions. Local timers use integer

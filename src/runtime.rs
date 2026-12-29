@@ -121,6 +121,25 @@ fn retain_server_tools(tools: &mut Vec<Value>) {
 
 const NO_WORKSPACE: &str = "no workspace folder is configured; add one in Settings -> Assistant";
 pub(crate) const ACTION_DECLINED: &str = "tool action declined or approval expired";
+const UNREADABLE_REPLY: &str =
+    "I couldn't complete the next step, so I stopped. Try asking again in different words.";
+/// Takes back streamed text of a reply that is dropped. A client that does not know
+/// `discarded` closes the text, so the next reply still stands apart from it.
+fn discard_shown(session: &mut Session, shown: &str) {
+    if shown.is_empty() {
+        return;
+    }
+    let mut closed = shown.to_owned();
+    if !shown.trim_end().ends_with(['.', '!', '?', ':', '…']) {
+        session.emit("message.delta", json!({"text": "…"}));
+        closed.push('…');
+    }
+    session.emit(
+        "message.completed",
+        json!({"content": closed, "discarded": true}),
+    );
+}
+
 /// What the model hears when the user refuses a terminal command or lets its request lapse.
 pub(crate) const COMMAND_DENIED: &str = "The user denied this command or did not approve it in time. Do not retry it or a variant of it; explain what you wanted to do and ask the user how to proceed.";
 /// The user turned terminal commands off while the turn was running.
@@ -278,6 +297,13 @@ pub fn close_batch(messages: &mut Vec<Value>) {
         messages,
         &json!({"ok": false, "error": "tool-call-cancelled"}),
     );
+}
+
+// Whether the arguments are one complete JSON object.
+fn readable_call(call: &Value) -> bool {
+    call["function"]["arguments"]
+        .as_str()
+        .is_some_and(|text| serde_json::from_str::<Map<String, Value>>(text).is_ok())
 }
 
 /// Completes a batch whose results were lost with the service.
@@ -2045,6 +2071,7 @@ pub(crate) async fn run_configured(
         let mut setting_call = None;
         let mut correction = None;
         let mut corrected = false;
+        let mut unreadable = 0;
         for step in 0..max_steps {
             let mut messages = {
                 let mut s = session.borrow_mut();
@@ -2137,7 +2164,8 @@ pub(crate) async fn run_configured(
                     messages[i]["content"] = json!(format!("{hints}\n\nUser request: {user}"));
                 }
             }
-            if let Some(action) = correction.take() {
+            let asked_correction = correction.take();
+            if let Some(action) = &asked_correction {
                 // A transient instruction, never a fabricated user or tool message.
                 let correction = format!(
                     "You did not {action}. If requested, call the tool or say you did not perform the action. Do not claim success without a successful tool result."
@@ -2157,6 +2185,15 @@ pub(crate) async fn run_configured(
                 let active = Some(index) == active_user;
                 if let Some(message) = message.as_object_mut() {
                     message.remove(PROGRAM_TOOL);
+                }
+                // The local runtime refuses a whole chat over one saved call it cannot read.
+                if provider == "local" {
+                    let calls = message.get_mut("tool_calls").and_then(Value::as_array_mut);
+                    for call in calls.into_iter().flatten() {
+                        if !readable_call(call) {
+                            call["function"]["arguments"] = json!("{}");
+                        }
+                    }
                 }
                 crate::attachment::provider_message(message, active, &mut next_attachment);
                 if active && message["content"].is_array() {
@@ -2204,8 +2241,12 @@ pub(crate) async fn run_configured(
                     );
                 }
             };
+            // Text of this reply that was already streamed; only local replies can be dropped.
+            let shown = Rc::new(RefCell::new(String::new()));
             let delta: Delta = {
                 let (session, thinking) = (session.clone(), thinking.clone());
+                let shown = shown.clone();
+                let on_device = provider == "local";
                 let draft = known_local.then(|| (evidence.clone(), RefCell::new(String::new())));
                 Rc::new(move |kind: &str, text: &str| {
                     let mut s = session.borrow_mut();
@@ -2225,9 +2266,13 @@ pub(crate) async fn run_configured(
                                 && proof.unconfirmed(&pending[..=end]).is_none()
                             {
                                 let accepted: String = pending.drain(..=end).collect();
+                                shown.borrow_mut().push_str(&accepted);
                                 s.emit("message.delta", json!({"text":accepted}));
                             }
                         } else {
+                            if on_device {
+                                shown.borrow_mut().push_str(text);
+                            }
                             s.emit("message.delta", json!({"text": text}));
                         }
                     }
@@ -2255,10 +2300,34 @@ pub(crate) async fn run_configured(
                 }
             }
             let inference = Instant::now();
+            let visual = image.take();
             let message =
-                complete_step(session, model, complete, request, image.take(), delta).await;
+                complete_step(session, model, complete, request, visual.clone(), delta).await;
             session.borrow_mut().inference_ms += inference.elapsed().as_millis() as u64;
             close_thinking(&mut session.borrow_mut(), &thinking);
+            // Nothing from a reply with an unreadable call is kept or run.
+            let broken = match &message {
+                Err(error) => error.0 == crate::provider::LOCAL_REPLY_UNREADABLE,
+                Ok(message) => {
+                    provider == "local"
+                        && message["tool_calls"]
+                            .as_array()
+                            .is_some_and(|calls| !calls.iter().all(readable_call))
+                }
+            };
+            if broken {
+                discard_shown(&mut session.borrow_mut(), &shown.take());
+                unreadable += 1;
+                if unreadable <= 2 && step + 1 < max_steps {
+                    image = visual;
+                    correction = asked_correction;
+                    continue;
+                }
+                let mut s = session.borrow_mut();
+                s.messages.push(assistant(UNREADABLE_REPLY, vec![]));
+                s.emit("message.completed", json!({"content": UNREADABLE_REPLY}));
+                return Ok(());
+            }
             let mut message = message?;
             incomplete |= message
                 .as_object_mut()
@@ -2280,6 +2349,7 @@ pub(crate) async fn run_configured(
                     .and_then(|text| evidence.unconfirmed(text))
             {
                 if !corrected && step + 1 < max_steps {
+                    discard_shown(&mut session.borrow_mut(), &shown.take());
                     corrected = true;
                     correction = Some(action);
                     continue;
@@ -2301,6 +2371,16 @@ pub(crate) async fn run_configured(
             {
                 let mut s = session.borrow_mut();
                 s.messages.push(message.clone());
+                let content = message["content"].as_str().unwrap_or_default();
+                // Clients take the completed text only when nothing was streamed.
+                let shown = shown.take();
+                match content.strip_prefix(shown.as_str()) {
+                    Some(rest) if !shown.is_empty() && !rest.is_empty() => {
+                        s.emit("message.delta", json!({"text": rest}));
+                    }
+                    None => discard_shown(&mut s, &shown),
+                    _ => {}
+                }
                 s.emit(
                     "message.completed",
                     json!({"content": message.get("content")}),
@@ -3290,6 +3370,103 @@ mod transcript_tests {
                 .unwrap()
                 .contains("couldn't confirm")
         );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_local_call_is_retried_and_never_run_or_kept() {
+        let good = r#"{"path":"notes"}"#;
+        for (replies, asked, finished) in [
+            (vec![r#"{"path":"2027-03"#, good], 3, true),
+            (vec!["", "unreadable reply", "[]"], 3, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("notes")).unwrap();
+            let chat = desktop_session(dir.path());
+            chat.borrow_mut().messages = vec![
+                json!({"role":"user","content":"Earlier."}),
+                assistant(
+                    "",
+                    vec![json!({"id":"old","type":"function",
+                    "function":{"name":"files_list","arguments":"{\"path"}})],
+                ),
+                json!({"role":"tool","tool_call_id":"old","content":"{}"}),
+            ];
+            let attempts = Rc::new(std::cell::Cell::new(0));
+            let counter = attempts.clone();
+            let complete: Complete = Rc::new(move |body, delta| {
+                let n = counter.replace(counter.get() + 1);
+                let reply = replies.get(n).copied();
+                Box::pin(async move {
+                    for message in body["messages"].as_array().unwrap() {
+                        for call in message["tool_calls"].as_array().into_iter().flatten() {
+                            assert!(readable_call(call));
+                        }
+                    }
+                    match reply {
+                        None => Ok(assistant("Done.", vec![])),
+                        Some("unreadable reply") => fail(crate::provider::LOCAL_REPLY_UNREADABLE),
+                        // A complete call beside the broken one must not run either.
+                        Some(arguments) => Ok(assistant(
+                            {
+                                delta("content", "I will look.");
+                                "I will look."
+                            },
+                            [("a", good), ("b", arguments)]
+                                .into_iter()
+                                .skip(usize::from(arguments == good))
+                                .map(|(id, arguments)| {
+                                    json!({"id":id,"type":"function",
+                                    "function":{"name":"files_list","arguments":arguments}})
+                                })
+                                .collect(),
+                        )),
+                    }
+                })
+            });
+            run_configured(
+                &chat,
+                "List the notes folder.",
+                &complete,
+                None,
+                6,
+                TurnProfile {
+                    instructions: None,
+                    model: Profile::VISION_MODEL,
+                    task: Task::Files,
+                    attachments: vec![],
+                    replace: None,
+                    verified_desktop: false,
+                    context_tokens: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(attempts.get(), asked);
+            let state = chat.borrow();
+            let ran = state.messages[4..]
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .count();
+            assert_eq!(ran, usize::from(finished));
+            // A client adds up deltas and uses the completed text only without any.
+            let (mut rows, mut live) = (Vec::new(), String::new());
+            for event in &state.events {
+                match event["type"].as_str().unwrap() {
+                    "message.delta" => live.push_str(event["text"].as_str().unwrap()),
+                    "message.completed" if event["discarded"] == true => live.clear(),
+                    "message.completed" if live.is_empty() => {
+                        rows.push(event["content"].as_str().unwrap().to_owned());
+                    }
+                    "message.completed" => rows.push(std::mem::take(&mut live)),
+                    _ => {}
+                }
+            }
+            let end = if finished { "Done." } else { UNREADABLE_REPLY };
+            let shown: &[&str] = if finished { &["I will look.", end] } else { &[end] };
+            assert_eq!(rows, shown);
+            let last = &state.messages.last().unwrap()["content"];
+            assert_eq!(last, end);
+        }
     }
 
     #[tokio::test]
