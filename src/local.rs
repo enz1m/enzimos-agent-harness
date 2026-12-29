@@ -281,7 +281,7 @@ impl Profile {
                 request.extend(override_sampling.clone());
             }
             // MiniCPM can narrate tool results in the answer. Let its template
-            // close the reasoning section naturally, with room for the reply.
+            // close the reasoning section naturally.
             if model.as_deref() == Some("minicpm5-1b")
                 && request
                     .get("messages")
@@ -290,7 +290,6 @@ impl Profile {
                     .is_some_and(|last| last["role"] == "tool")
             {
                 request.insert("chat_template_kwargs".into(), json!({"enable_thinking": true}));
-                request.insert("max_tokens".into(), json!(512));
             }
         }
     }

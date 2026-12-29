@@ -2181,6 +2181,8 @@ pub(crate) async fn run_configured(
         verified_desktop,
     )?;
     let mut incomplete = false;
+    // The answer is good as far as it goes, and the person can ask for the rest.
+    let mut cut_short = false;
     let steps = Box::pin(async {
         let mut task = task;
         let mut seen = HashSet::new();
@@ -2488,7 +2490,9 @@ pub(crate) async fn run_configured(
             if broken {
                 discard_shown(&mut session.borrow_mut(), &shown.take());
                 unreadable += 1;
-                if unreadable <= 2 && step + 1 < max_steps {
+                // A call that was cut at the output limit would be cut again.
+                let cut = message.is_ok_and(|message| message["finish_reason"] == "length");
+                if !cut && unreadable <= 2 && step + 1 < max_steps {
                     image = visual;
                     correction = asked_correction;
                     continue;
@@ -2499,7 +2503,7 @@ pub(crate) async fn run_configured(
                 return Ok(());
             }
             let mut message = message?;
-            incomplete |= message
+            cut_short = message
                 .as_object_mut()
                 .and_then(|message| message.remove("finish_reason"))
                 .is_some_and(|reason| reason == "length");
@@ -2955,8 +2959,15 @@ pub(crate) async fn run_configured(
     let mut s = session.borrow_mut();
     close_batch(&mut s.messages);
 
-    if known_local && incomplete {
-        s.emit("turn.local_limit", json!({}));
+    if known_local && (incomplete || cut_short) {
+        s.emit(
+            "turn.local_limit",
+            if incomplete {
+                json!({})
+            } else {
+                json!({"reason": "length"})
+            },
+        );
     }
     let duration_ms = guard.started.elapsed().as_millis() as u64;
     let inference_ms = s.inference_ms;
@@ -3911,6 +3922,57 @@ mod transcript_tests {
             std::fs::read_to_string(dir.path().join("new.txt")).unwrap(),
             "new"
         );
+    }
+
+    #[tokio::test]
+    async fn an_answer_cut_at_the_output_limit_is_kept_without_an_error() {
+        let session = Rc::new(RefCell::new(
+            Session::new(
+                None,
+                "local",
+                "lfm3-vl-2b",
+                ApprovalMode::Ask,
+                Access::Off,
+                "default",
+            )
+            .unwrap(),
+        ));
+        let complete: Complete = Rc::new(|_, delta| {
+            Box::pin(async move {
+                delta("content", "Tea is a drink. It is");
+                let mut reply = assistant("Tea is a drink. It is", vec![]);
+                reply["finish_reason"] = json!("length");
+                Ok(reply)
+            })
+        });
+        run_configured(
+            &session,
+            "Explain tea in detail.",
+            &complete,
+            None,
+            2,
+            TurnProfile {
+                instructions: None,
+                model: "lfm3-vl-2b",
+                task: Task::Text,
+                attachments: Vec::new(),
+                replace: None,
+                verified_desktop: false,
+                context_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+        let state = session.borrow();
+        assert_eq!(
+            state.messages.last().unwrap(),
+            &assistant("Tea is a drink. It is", vec![])
+        );
+        let notice = state
+            .events
+            .iter()
+            .find(|event| event["type"] == "turn.local_limit");
+        assert_eq!(notice.unwrap()["reason"], "length");
     }
 
     #[tokio::test]

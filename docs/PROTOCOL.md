@@ -148,7 +148,9 @@ and every 30 minutes. `command` can use the scratch directory with
   screenshots setting when enabled. If supplied, both settings must match.
   Events include turn and tool lifecycle, approval requests and resolutions, and
   failures. `turn.started` carries the model ID. `turn.local_limit` signals a
-  local context, output, or tool-loop limit, or a malformed or empty completion.
+  local context or tool-loop limit, or a malformed or empty completion. With
+  `reason: "length"` the answer itself is good but was cut at the output limit, or
+  because it kept repeating itself; the client can offer to continue it.
   Replies are streamed: `reasoning.delta` and `message.delta` carry `text` as it
   arrives, `reasoning.completed` carries `duration_ms`, and `message.completed`
   carries the whole `content`. With `discarded: true` the text streamed since the

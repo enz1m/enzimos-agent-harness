@@ -32,6 +32,9 @@ pub(crate) const PROVIDER_UNAVAILABLE: &str = "provider-unavailable";
 /// The request does not fit the chosen model.
 pub(crate) const PROVIDER_CONTEXT_LIMIT: &str = "provider-context-limit";
 
+/// A local reply went on repeating itself and was cut off.
+const LOCAL_REPLY_LOOPS: &str = "local-reply-loops";
+
 const LIMIT: usize = 2 * 1024 * 1024;
 const REPLY_SILENCE: Duration = Duration::from_secs(180);
 
@@ -257,6 +260,18 @@ pub struct Assembler {
 const REASONING_OPENING: &str = "The user ";
 const REASONING_END: &str = "</think>";
 
+/// Whether the last 1,000 bytes or more are one piece of text over and over.
+fn loops(text: &str) -> bool {
+    let text = text.as_bytes();
+    (1..=500).any(|unit| {
+        let length = (4 * unit).max(1000);
+        text.len() >= length && {
+            let tail = &text[text.len() - length..];
+            tail[unit..] == tail[..length - unit]
+        }
+    })
+}
+
 impl Assembler {
     fn new(local: bool) -> Self {
         Self {
@@ -364,6 +379,16 @@ impl Assembler {
             }
         }
         Ok((reasoning, content))
+    }
+
+    /// A small model can get stuck, in its answer or in a tool call.
+    fn loops(&self) -> bool {
+        let call = self.calls.last();
+        self.local
+            && (loops(&self.content)
+                || call
+                    .and_then(|call| call["function"]["arguments"].as_str())
+                    .is_some_and(loops))
     }
 
     /// The assistant message the stream described; reasoning stays out of it.
@@ -611,7 +636,7 @@ impl Gateway {
                 .is_some_and(|t| t.starts_with("text/event-stream"));
             if streamed {
                 let mut assembler = Assembler::new(local);
-                read_body_with(&mut reader, &headers, LIMIT, &mut |bytes| {
+                let read = read_body_with(&mut reader, &headers, LIMIT, &mut |bytes| {
                     heard.set(tokio::time::Instant::now());
                     let (reasoning, content) = assembler.feed(bytes)?;
                     if !reasoning.is_empty() {
@@ -620,10 +645,18 @@ impl Gateway {
                     if !content.is_empty() {
                         delta("content", &content);
                     }
+                    if assembler.loops() {
+                        return fail(LOCAL_REPLY_LOOPS);
+                    }
                     Ok(())
                 })
-                .await?;
-                if !assembler.done {
+                .await;
+                match read {
+                    // Leaving here closes the connection, which stops the model.
+                    Err(error) if error.0 == LOCAL_REPLY_LOOPS => assembler.output_limit = true,
+                    read => read?,
+                }
+                if !assembler.done && !assembler.output_limit {
                     return fail(PROVIDER_UNAVAILABLE);
                 }
                 return Ok(assembler.finish());
