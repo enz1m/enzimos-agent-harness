@@ -2310,20 +2310,54 @@ pub(crate) async fn run_configured(
             }
             let active_user = messages.iter().rposition(|m| m["role"] == "user");
             // Keep the template's system and tool prefix reusable. Never persist hints in history.
-            if known_local
-                && !server
-                && let Some(i) = active_user
-                && let Some(user) = messages[i]["content"].as_str()
-            {
-                let hints = local_desktop::suggestions(
-                    user,
+            let suggest = |message: &Value| {
+                local_desktop::suggestions(
+                    message["content"].as_str().unwrap_or_default(),
                     task,
                     &tools,
-                    &crate::attachment::documents(&messages[i]).collect::<Vec<_>>(),
-                );
-                let hints = local_desktop::picture_suggestions(hints, &messages[i]);
-                if !hints.is_empty() {
-                    messages[i]["content"] = json!(format!("{hints}\n\nUser request: {user}"));
+                    &crate::attachment::documents(message).collect::<Vec<_>>(),
+                )
+            };
+            let mut earlier_picture = None;
+            if let Some(i) = active_user
+                && !server
+                && provider == "local"
+            {
+                let mut hints = if known_local {
+                    suggest(&messages[i])
+                } else {
+                    String::new()
+                };
+                let picture = local_desktop::earlier_picture(&messages, i);
+                earlier_picture = picture.filter(|picture| {
+                    session.borrow().image_side.is_some()
+                        && local_desktop::may_concern_picture(&messages, *picture, i, &hints)
+                });
+                // The runtime reuses the picture it has read only if that turn is sent as before.
+                let mut hinted = Vec::new();
+                if let Some(i) = earlier_picture {
+                    let sent =
+                        local_desktop::picture_suggestions(suggest(&messages[i]), &messages[i]);
+                    hinted.push((i, sent));
+                    hints = local_desktop::earlier_picture_suggestions(hints);
+                } else {
+                    if let Some(late) = &mut late_system
+                        && let Some(gone) = picture.and_then(|picture| {
+                            local_desktop::picture_gone(&messages[picture], &hints)
+                        })
+                    {
+                        late.push_str(&format!(" {gone}"));
+                    }
+                    hints = local_desktop::picture_suggestions(hints, &messages[i]);
+                }
+                hinted.push((i, hints));
+                for (i, hints) in hinted {
+                    if known_local
+                        && !hints.is_empty()
+                        && let Some(user) = messages[i]["content"].as_str()
+                    {
+                        messages[i]["content"] = json!(format!("{hints}\n\nUser request: {user}"));
+                    }
                 }
             }
             let asked_correction = correction.take();
@@ -2341,10 +2375,12 @@ pub(crate) async fn run_configured(
                     last["content"] = json!(format!("{text}\n\nNote: {correction}"));
                 }
             }
-            let mut visual_content = None;
+            // Pictures by the place of their message counted from the end, which trimming keeps.
+            let mut visual_content = Vec::new();
+            let count = messages.len();
             let mut next_attachment = 1usize;
             for (index, message) in messages.iter_mut().enumerate() {
-                let active = Some(index) == active_user;
+                let active = Some(index) == active_user || Some(index) == earlier_picture;
                 if let Some(message) = message.as_object_mut() {
                     message.remove(PROGRAM_TOOL);
                 }
@@ -2360,7 +2396,7 @@ pub(crate) async fn run_configured(
                 crate::attachment::provider_message(message, active, &mut next_attachment);
                 if active && message["content"].is_array() {
                     let parts = message["content"].as_array().unwrap();
-                    visual_content = Some(message["content"].clone());
+                    visual_content.push((count - index, message["content"].clone()));
                     message["content"] = parts.last().unwrap()["text"].clone();
                 }
             }
@@ -2376,9 +2412,10 @@ pub(crate) async fn run_configured(
                 let limit = (Profile::MESSAGE_BYTES * tokens / 4608).saturating_sub(overhead);
                 // A picture takes a token for every 32 × 32 pixels.
                 let pictures = visual_content
-                    .as_ref()
-                    .and_then(Value::as_array)
-                    .map_or(0, |parts| parts.len() - 1)
+                    .iter()
+                    .filter_map(|(_, content)| content.as_array())
+                    .map(|parts| parts.len() - 1)
+                    .sum::<usize>()
                     + usize::from(image.is_some());
                 let side = session
                     .borrow()
@@ -2392,15 +2429,20 @@ pub(crate) async fn run_configured(
                     return fail("local-context-limit");
                 }
             }
-            if let Some(content) = visual_content
-                && let Some(user) = messages.iter_mut().rev().find(|m| m["role"] == "user")
-            {
-                user["content"] = content;
+            for (place, content) in visual_content {
+                if let Some(i) = messages.len().checked_sub(place) {
+                    messages[i]["content"] = content;
+                }
             }
             if let Some(late) = late_system
                 && let Some(i) = messages.iter().rposition(|m| m["role"] == "user")
             {
                 messages.insert(i + 1, json!({"role":"system","content":late}));
+                if let Some(i) =
+                    earlier_picture.and_then(|i| (messages.len() - 1).checked_sub(count - i))
+                {
+                    messages.insert(i + 1, json!({"role":"system","content":local_date(&today)}));
+                }
             }
             messages.insert(0, system);
             // The first answer text or end of reply closes the reasoning stream.
@@ -4034,6 +4076,64 @@ mod transcript_tests {
         assert_eq!(requests[0]["tools"], prefix["tools"]);
         assert_eq!(requests[0]["chat_template_kwargs"], prefix["chat_template_kwargs"]);
         assert!(requests[1].get("public_prefix").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_reuses_the_picture_and_a_later_one_learns_it_is_gone() {
+        let mut session = Session::new(
+            None,
+            "local",
+            "lfm3-vl-2b",
+            ApprovalMode::Ask,
+            Access::Off,
+            "default",
+        )
+        .unwrap();
+        session.shows_images("lfm3-vl-2b", Some(1024));
+        let session = Rc::new(RefCell::new(session));
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&requests);
+        let complete: Complete = Rc::new(move |body, _| {
+            seen.borrow_mut()
+                .push(body["messages"].as_array().unwrap().clone());
+            Box::pin(async { Ok(assistant("A bench.", vec![])) })
+        });
+        for (prompt, attachments) in [
+            (
+                "What is this?",
+                vec![json!({"name": "a.jpg", "jpeg": "AAAA"})],
+            ),
+            ("What color is it?", vec![]),
+            ("What is the capital of Ireland?", vec![]),
+            ("What stands behind it?", vec![]),
+        ] {
+            run_configured(
+                &session,
+                prompt,
+                &complete,
+                None,
+                2,
+                TurnProfile {
+                    instructions: None,
+                    model: "lfm3-vl-2b",
+                    task: Task::Text,
+                    attachments,
+                    replace: None,
+                    verified_desktop: false,
+                    context_tokens: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let requests = requests.borrow();
+        assert!(requests[0][1]["content"].is_array());
+        for follow_up in &requests[1..3] {
+            assert_eq!(follow_up[..3], requests[0][..3]);
+        }
+        let last = json!(requests[3]).to_string();
+        assert!(!last.contains("image_url"));
+        assert!(last.contains("is no longer attached"));
     }
 
     // Recoverable path errors may guide the model; protected paths stay private.

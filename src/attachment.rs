@@ -170,7 +170,12 @@ pub(crate) fn provider_message(message: &mut Value, active: bool, next_id: &mut 
                 "\n\nAttached document {name:?} (reference: {ref_path}):\n{content}"
             ));
         } else if let Some(encoded) = file["jpeg"].as_str() {
-            text.push_str(&format!("\n\nAttached image: {name:?}"));
+            let state = if active {
+                "Attached image"
+            } else {
+                "Image shown here earlier, no longer attached"
+            };
+            text.push_str(&format!("\n\n{state}: {name:?}"));
             if let Some(recognized) = file["recognized"].as_str().filter(|text| !text.is_empty()) {
                 text.push_str(&format!("\n\nText recognized in {name:?}:\n{recognized}"));
             }

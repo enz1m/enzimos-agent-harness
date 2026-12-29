@@ -717,6 +717,8 @@ pub(crate) fn calendar_times(result: &mut Value) {
 
 const GENERAL: &str = "Suggested local actions (optional): None needed for a general question. Answer in plain text from your knowledge without calling tools unless the user needs a live result.";
 
+const EARLIER_PICTURE: &str = "Suggested local actions (optional): None needed for a general question. Answer in plain text from your knowledge without calling tools, or from the picture earlier in this chat if the question is about it, unless the user needs a live result.";
+
 /// A question beside a picture is about the picture; a request keeps its suggestions.
 pub(crate) fn picture_suggestions(hints: String, message: &Value) -> String {
     let files = message["attachments"]
@@ -742,6 +744,63 @@ pub(crate) fn picture_suggestions(hints: String, message: &Value) -> String {
         "Answer in plain text from the attached picture without calling tools."
     };
     format!("Suggested local actions (optional): None needed. {source}")
+}
+
+/// The newest message with a picture before `messages[active]`, unless that one brings files.
+pub(crate) fn earlier_picture(messages: &[Value], active: usize) -> Option<usize> {
+    if messages[active]["attachments"]
+        .as_array()
+        .is_some_and(|files| !files.is_empty())
+    {
+        return None;
+    }
+    messages[..active].iter().rposition(|message| {
+        let files = message["attachments"].as_array();
+        files.is_some_and(|files| crate::attachment::has_images(files))
+    })
+}
+
+/// Whether the request in `messages[active]` may be about the picture in `messages[picture]`.
+/// `hints` are the suggestions for that request.
+pub(crate) fn may_concern_picture(
+    messages: &[Value],
+    picture: usize,
+    active: usize,
+    hints: &str,
+) -> bool {
+    const TURNS: usize = 2;
+    let prompt = messages[active]["content"].as_str().unwrap_or_default();
+    let named = !Task::asks_for_screenshot(prompt)
+        && words(prompt).iter().any(|word| {
+            matches!(
+                word.as_str(),
+                "picture" | "photo" | "image" | "pic" | "screenshot"
+            )
+        });
+    let turns = messages[picture + 1..=active]
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .count();
+    named || turns <= TURNS && (hints.is_empty() || hints == GENERAL)
+}
+
+/// Lets a general question draw on the picture sent again; other requests keep their hints.
+pub(crate) fn earlier_picture_suggestions(hints: String) -> String {
+    if hints == GENERAL {
+        EARLIER_PICTURE.into()
+    } else {
+        hints
+    }
+}
+
+/// Keeps the model from answering about a picture it no longer sees. Beside other requests than
+/// general questions the notice draws the answer away from the request.
+pub(crate) fn picture_gone(picture: &Value, hints: &str) -> Option<String> {
+    let files = picture["attachments"].as_array()?;
+    let name = files.iter().find(|file| file["jpeg"].is_string())?["name"].as_str()?;
+    (hints == GENERAL).then(|| {
+        format!("The picture {name:?} is no longer attached. Never guess what it shows: if the user asks about it, say you can no longer see it and ask for it again.")
+    })
 }
 
 pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value], documents: &[&str]) -> String {
