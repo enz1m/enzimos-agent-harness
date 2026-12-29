@@ -165,6 +165,70 @@ pub fn config_file(path: &Path) -> Result<Value> {
     trusted.then_some(config).ok_or_else(refuse)
 }
 
+/// The prompt a new desktop chat starts with, and whether it has the desktop's tools.
+async fn desktop_prefix(
+    model: &str,
+    config: &Value,
+    scratch: bool,
+) -> Result<(Option<Value>, bool)> {
+    let mcp = Mcp::new(json!({}))?;
+    if !crate::device::legacy_enabled() {
+        let _ = mcp.start_center(true, None).await;
+    }
+    let has_workspace = config["profiles"]["default"]["workspace_roots"]
+        .as_array()
+        .is_some_and(|roots| !roots.is_empty());
+    let prefix = runtime::static_prefix(
+        model,
+        &mcp.schemas.borrow(),
+        mcp.has_center_overflow(),
+        has_workspace,
+        scratch,
+    );
+    let desktop = !mcp.schemas.borrow().is_empty();
+    mcp.close().await;
+    Ok((prefix, desktop))
+}
+
+/// Has the local model read the prompt of a new chat before the first question.
+/// The inference service decides whether this is the time for it.
+pub async fn prepare(config_path: &Path, gateway: &Path) -> Result<()> {
+    // The Shell writes the configuration when the Assistant is first opened.
+    let config = if config_path.exists() {
+        config_file(config_path)?
+    } else {
+        json!({})
+    };
+    if is_server(&config)
+        || config
+            .get("default_provider")
+            .is_some_and(|provider| provider != "local")
+    {
+        return Ok(());
+    }
+    let gateway = Gateway {
+        path: config["gateway_socket"]
+            .as_str()
+            .map_or_else(|| gateway.to_owned(), PathBuf::from),
+    };
+    let model = match config["enzui"]["model"].as_str().filter(|m| !m.is_empty()) {
+        Some(model) => Some(model.to_owned()),
+        None => crate::local::pick_model(
+            &gateway.local_models().await?,
+            crate::local::Task::Text,
+            false,
+        ),
+    };
+    let Some(model) = model else {
+        return Ok(());
+    };
+    // Without the desktop's tools this is not the prompt a chat will send.
+    if let (Some(prefix), true) = desktop_prefix(&model, &config, true).await? {
+        gateway.prepare(&model, prefix).await?;
+    }
+    Ok(())
+}
+
 /// Whether the harness answers in a server's dashboard instead of on a desktop.
 pub(crate) fn is_server(config: &Value) -> bool {
     config["host"] == "server"
@@ -1334,23 +1398,10 @@ impl Service {
         if self.server() {
             return gateway.warmup(model.as_deref(), None).await;
         }
-        let mcp = Mcp::new(json!({}))?;
-        if !crate::device::legacy_enabled() {
-            let _ = mcp.start_center(true, None).await;
-        }
-        let prefix = model.as_deref().and_then(|model| {
-            let has_workspace = self.config["profiles"]["default"]["workspace_roots"]
-                .as_array()
-                .is_some_and(|roots| !roots.is_empty());
-            runtime::static_prefix(
-                model,
-                &mcp.schemas.borrow(),
-                mcp.has_center_overflow(),
-                has_workspace,
-                self.scratch.is_some(),
-            )
-        });
-        mcp.close().await;
+        let prefix = match model.as_deref() {
+            Some(model) => desktop_prefix(model, &self.config, self.scratch.is_some()).await?.0,
+            None => None,
+        };
         if self.active.get() != 0 {
             return Ok(json!({"warmed": false}));
         }

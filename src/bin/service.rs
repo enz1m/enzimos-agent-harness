@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! enzimos-agent-harness --config FILE --socket PATH --state DIR
-use enzimos_agent_harness::service::{Service, bind, config_file};
+//! enzimos-agent-harness --prepare CONFIG GATEWAY-SOCKET
+use enzimos_agent_harness::service::{Service, bind, config_file, prepare};
 use std::{path::PathBuf, process::ExitCode};
 
 fn main() -> ExitCode {
@@ -9,6 +10,20 @@ fn main() -> ExitCode {
         && flag == "--mcp-bridge"
     {
         return bridge(std::path::Path::new(socket));
+    }
+    if let [flag, config, gateway] = args.as_slice()
+        && flag == "--prepare"
+    {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return ExitCode::FAILURE;
+        };
+        let work = prepare(config.as_ref(), gateway.as_ref());
+        // A service that is not ready yet is asked again at the next run.
+        let _ = tokio::task::LocalSet::new().block_on(&runtime, work);
+        return ExitCode::SUCCESS;
     }
     let (mut config, mut socket, mut state) = (None, None, None);
     let mut rest = args.iter();
@@ -107,6 +122,8 @@ fn bridge(socket: &std::path::Path) -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: enzimos-agent-harness --config FILE --socket PATH --state DIR");
+    eprintln!(
+        "usage: enzimos-agent-harness --config FILE --socket PATH --state DIR\n       enzimos-agent-harness --prepare CONFIG GATEWAY-SOCKET"
+    );
     ExitCode::from(2)
 }

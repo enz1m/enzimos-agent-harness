@@ -123,6 +123,8 @@ and every 30 minutes. `command` can use the scratch directory with
   session, use the new-chat settings. The result reports `warmed`. Preloading
   may be skipped. It can prefill the static system instructions and tool schema
   locally. Conversation messages and remote providers are outside warm-up.
+  `enzimos-assistant-prepare.timer` asks for the same prompt in the background
+  on mains power; the inference service decides whether to read it then.
 - `turn.suggest`: session_id and `revision` (the chat's `last_turn_revision`).
   Asks the chat's online model for up to two short follow-up requests to the
   latest finished answer and returns them as `prompts: [{kind, text}]`, where

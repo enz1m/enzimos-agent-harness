@@ -1,0 +1,12 @@
+[Unit]
+Description=Prepare the Assistant after an update or app change
+PartOf=enzimos-session.target
+
+[Timer]
+OnActiveSec=3min
+# A calendar timer goes on after a run skipped on battery power.
+OnCalendar=*:0/10
+AccuracySec=1min
+
+[Install]
+WantedBy=enzimos-session.target

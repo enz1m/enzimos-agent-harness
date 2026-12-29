@@ -493,6 +493,20 @@ impl Gateway {
     }
 
     pub(crate) async fn warmup(&self, model: Option<&str>, prefix: Option<Value>) -> Result<Value> {
+        self.warm(model, prefix, false).await
+    }
+
+    /// Asks the local service to prepare the prompt when the computer is idle.
+    pub(crate) async fn prepare(&self, model: &str, prefix: Value) -> Result<Value> {
+        self.warm(Some(model), Some(prefix), true).await
+    }
+
+    async fn warm(
+        &self,
+        model: Option<&str>,
+        prefix: Option<Value>,
+        background: bool,
+    ) -> Result<Value> {
         let (reader, mut writer) = self.connect().await?.into_split();
         let mut body = json!({"provider": "local"});
         if let Some(model) = model {
@@ -500,6 +514,9 @@ impl Gateway {
         }
         if let Some(prefix) = prefix {
             body["prefix"] = prefix;
+        }
+        if background {
+            body["background"] = json!(true);
         }
         let body = body.to_string();
         let request = format!(

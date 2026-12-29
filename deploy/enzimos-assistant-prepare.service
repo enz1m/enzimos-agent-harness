@@ -1,0 +1,21 @@
+[Unit]
+Description=Prepare the Assistant for its first question
+After=enzimos-ai-gateway.service enzimos-inference.service
+ConditionACPower=true
+ConditionPathExists=%E/enzimos/local-ai-enabled
+ConditionPathExists=!%E/enzimos/local-ai-disabled
+ConditionPathExists=!%t/enzimos-agent-harness.stopped
+PartOf=enzimos-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/enzimos-agent-harness --prepare %E/enzimos/agent-harness.json %t/enzimos-ai-gateway/service.sock
+Environment=XDG_CONFIG_HOME=%E XDG_STATE_HOME=%S XDG_CACHE_HOME=%C
+UMask=0077
+Nice=15
+CPUWeight=20
+NoNewPrivileges=yes
+LimitCORE=0
+MemoryMax=128M
+TasksMax=32
+TimeoutStartSec=6min
