@@ -39,7 +39,9 @@ impl Evidence {
             return;
         }
         let action = match name {
-            "start_timer" | "desktop_timer" if result["started"] != false => "start a timer",
+            "start_timer" | "desktop_timer" | "clock_start_timer" if result["started"] != false => {
+                "start a timer"
+            }
             "set_setting" | "desktop_setting" => {
                 self.searches.clear();
                 if let Some(id) = args
@@ -53,8 +55,13 @@ impl Evidence {
                 "change a setting"
             }
             "open_app" | "desktop_open" if result["opened"] != false => "open an app",
-            "notes_create" if result["saved"] != false => "save a note",
-            "file_write" => "write a file",
+            "files_open_folder" | "files_open_file" | "photos_open_photo"
+            | "calendar_go_to_date" | "text_switch_document" => "open an app",
+            "file_write" | "scratch_write" | "text_new_document" | "text_insert_text"
+            | "text_append_text" => {
+                self.completed.insert("save a note");
+                "write a file"
+            }
             _ => return,
         };
         self.completed.insert(action);
@@ -231,5 +238,8 @@ mod tests {
             None
         );
         assert!(state.unconfirmed("I changed the volume.").is_some());
+        assert!(state.unconfirmed("I saved the note.").is_some());
+        state.record("file_write", &Map::new(), &json!({"bytes":3}));
+        assert_eq!(state.unconfirmed("I saved the note."), None);
     }
 }

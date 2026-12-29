@@ -31,6 +31,8 @@ use tokio::{
 /// Chats the agent programs answer at the same time. Each program takes several
 /// hundred megabytes, and people lose track of more.
 const MAX_AGENT_CHATS: usize = 3;
+/// Model steps in one turn. A request that spans four apps needs more than eight.
+const MAX_STEPS: usize = 16;
 pub const MAX_FRAME: usize = 1024 * 1024;
 
 const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(500);
@@ -1805,7 +1807,7 @@ impl Service {
                         &prompt,
                         &service.complete,
                         active,
-                        8,
+                        MAX_STEPS,
                         runtime::TurnProfile {
                             instructions: Some(
                                 if local

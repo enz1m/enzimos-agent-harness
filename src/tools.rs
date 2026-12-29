@@ -36,6 +36,9 @@ fn dup(fd: &OwnedFd) -> Result<OwnedFd> {
         .map_err(|_| ToolError("workspace unavailable".into()))
 }
 
+pub(crate) const NO_FILE: &str = "workspace file missing";
+pub(crate) const NO_FOLDER: &str = "workspace folder unavailable";
+
 fn read_at(parent: &OwnedFd, name: &str) -> Result<(File, Value)> {
     let unavailable = || ToolError("workspace text file unavailable".into());
     let file = File::from(
@@ -45,7 +48,10 @@ fn read_at(parent: &OwnedFd, name: &str) -> Result<(File, Value)> {
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
             0,
         )
-        .map_err(|_| unavailable())?,
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => ToolError(NO_FILE.into()),
+            _ => unavailable(),
+        })?,
     );
     let metadata = file.metadata().map_err(|_| unavailable())?;
     if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
@@ -228,6 +234,18 @@ impl Workspace {
         })
     }
 
+    /// The workspace-relative form of a path that names something inside the workspace.
+    pub(crate) fn relative(&self, path: &str) -> Option<String> {
+        let inside = |full: &Path| Some(full.strip_prefix(&self.path).ok()?.to_str()?.to_owned());
+        if let Some(rest) = path.strip_prefix("~/") {
+            return inside(&Path::new(&std::env::var_os("HOME")?).join(rest));
+        }
+        path.strip_prefix("./")
+            .or_else(|| path.strip_prefix("/workspace/"))
+            .map(str::to_owned)
+            .or_else(|| path.starts_with('/').then(|| inside(Path::new(path)))?)
+    }
+
     pub(crate) fn check_write_path<'a>(&self, relative: &'a str) -> Result<Vec<&'a str>> {
         if relative.len() > 4096 || relative.contains('\0') {
             return fail("invalid workspace path");
@@ -260,6 +278,18 @@ impl Workspace {
 
     pub(crate) fn contains_write_path(&self, path: &str) -> bool {
         self.parent(path).is_ok()
+    }
+
+    pub(crate) fn has_file(&self, name: &str) -> bool {
+        self.parent(name).is_ok_and(|(parent, name)| {
+            openat(
+                parent.as_raw_fd(),
+                &name,
+                libc::O_PATH | libc::O_NOFOLLOW,
+                0,
+            )
+            .is_ok()
+        })
     }
 
     pub fn read(&self, relative: &str) -> Result<Value> {
@@ -441,7 +471,7 @@ impl Workspace {
                     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
                     0,
                 )
-                .map_err(|_| ToolError("workspace folder unavailable".into()))?
+                .map_err(|_| ToolError(NO_FOLDER.into()))?
             }
         };
         let base = relative
@@ -449,7 +479,7 @@ impl Workspace {
             .unwrap_or_default();
         let mut entries = Vec::new();
         let listing = std::fs::read_dir(format!("/proc/self/fd/{}", fd.as_raw_fd()))
-            .map_err(|_| ToolError("workspace folder unavailable".into()))?;
+            .map_err(|_| ToolError(NO_FOLDER.into()))?;
         for entry in listing.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let mut parts = base.clone();
@@ -830,7 +860,7 @@ pub async fn shell(folder: &Path, line: &str, seconds: u64) -> Result<Value> {
     // user scope when the session manager is reachable.
     let scoped = Path::new("/usr/bin/systemd-run").exists()
         && std::env::var_os("XDG_RUNTIME_DIR")
-            .is_some_and(|dir| Path::new(&dir).join("bus").exists());
+            .is_some_and(|dir| Path::new(&dir).join("systemd/private").exists());
     let mut child = if scoped {
         let mut scope = tokio::process::Command::new("/usr/bin/systemd-run");
         scope.args([
@@ -1096,6 +1126,10 @@ pub(crate) mod tests {
         std::os::unix::fs::symlink(dir.path().join("real.txt"), dir.path().join("link.txt"))
             .unwrap();
         let ws = Workspace::new(dir.path(), &[dir.path().join("secret")]).unwrap();
+        let full = dir.path().join("a/b.txt");
+        assert_eq!(ws.relative(full.to_str().unwrap()).unwrap(), "a/b.txt");
+        assert_eq!(ws.relative("/workspace/b.txt").unwrap(), "b.txt");
+        assert_eq!(ws.relative("/etc/passwd"), None);
         assert!(ws.read("link.txt").is_err());
         assert!(ws.read("../etc/passwd").is_err());
         assert!(ws.read("/etc/passwd").is_err());

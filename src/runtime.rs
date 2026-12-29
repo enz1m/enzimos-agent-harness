@@ -148,6 +148,11 @@ pub(crate) const TERMINAL_OFF: &str =
 /// How long a flagged terminal command waits for an answer before it is denied.
 pub(crate) const FLAGGED_COMMAND_WAIT: Duration = Duration::from_secs(30);
 const TERMINAL_INSTRUCTIONS: &str = "You can run shell commands with the bash tool. They run as the user, without administrator rights; sudo, pkexec and su fail. Prefer read-only commands, keep changes inside the conversation folder, and say what a command will change before running it. Commands that delete broadly, overwrite system or settings files, run downloaded code, force-push or stop the system always ask the user first. If the user denies a command or does not answer within 30 s, do not retry it or a variant of it; explain what you wanted to do and ask the user how to proceed.";
+const REPEATED: &str = "You already made this exact call, so it was not run again. Use its earlier result, change the arguments, or answer.";
+const ELSEWHERE: &str = " Downloads, Documents and other home folders open with files_open_folder; files_current_folder then lists them.";
+const LAST_STEP: &str = "No more tool calls are possible in this turn. Tell the user what was done and what is still open.";
+const UNFINISHED: &str =
+    "I couldn't finish this request. Some steps may be done and others still open.";
 // Only allow-listed failures can expose details to the provider and transcript.
 const CORRECTABLE: &[(&str, &str)] = &[
     (crate::mcp::TARGET_CHANGED, crate::mcp::TARGET_CHANGED),
@@ -175,16 +180,21 @@ const CORRECTABLE: &[(&str, &str)] = &[
     ),
     (
         "workspace path unavailable",
-        "That file or folder is not available in the workspace.",
+        "Workspace paths start with a file or folder name, such as notes.txt, without ~ or a leading slash.",
     ),
     (
         "workspace text file unavailable",
         "That file could not be read as text.",
     ),
     (
-        "workspace folder unavailable",
-        "That folder is not available in the workspace.",
+        tools::NO_FILE,
+        "The workspace has no such file. Use files_list to see its names.",
     ),
+    (
+        tools::NO_FOLDER,
+        "The workspace has no such folder. Use files_list with a null path to see its names.",
+    ),
+    (REPEATED, REPEATED),
     (
         "attached file unavailable",
         "That attached file is not available in this conversation.",
@@ -224,7 +234,10 @@ const CORRECTABLE: &[(&str, &str)] = &[
     ),
     ("file exceeds limit", "file exceeds limit"),
     ("folder exceeds entry limit", "folder exceeds entry limit"),
-    ("file changed; review again", "file changed; review again"),
+    (
+        "file changed; review again",
+        "Nothing was written. This file already exists or changed since you read it. Read it with file_read first, then write it with that sha256 as expected_sha256.",
+    ),
     ("invalid command arguments", "invalid command arguments"),
     (crate::extensions::INVALID, crate::extensions::INVALID),
     (
@@ -257,7 +270,10 @@ pub fn shown(text: &str) -> String {
 }
 
 pub(crate) fn model_error(error: &ToolError) -> &str {
-    if error.0.starts_with(crate::mcp::INVALID_ONE_OF_PREFIX) {
+    if [crate::mcp::INVALID_PREFIX, crate::mcp::APP_SAID]
+        .iter()
+        .any(|known| error.0.starts_with(known))
+    {
         return &error.0;
     }
     CORRECTABLE
@@ -348,6 +364,105 @@ pub fn trim(messages: &mut Vec<Value>, limit: usize) {
             return;
         };
         messages.drain(..next);
+    }
+}
+
+/// Reads and failed calls since the last change, with their latest answer.
+#[derive(Default)]
+struct Answered(Vec<Answer>);
+
+struct Answer {
+    call: (String, Value),
+    text: String,
+    runs: usize,
+    same: bool,
+}
+
+impl Answered {
+    /// One more look is fine, and another after a changed answer, but not without end.
+    fn settled(&self, call: &(String, Value)) -> bool {
+        const MOST: usize = 4;
+        self.0
+            .iter()
+            .any(|known| known.call == *call && (known.same || known.runs >= MOST))
+    }
+
+    fn note(&mut self, call: (String, Value), text: String) {
+        if let Some(known) = self.0.iter_mut().find(|known| known.call == call) {
+            known.same = known.text == text;
+            known.text = text;
+            known.runs += 1;
+        } else {
+            self.0.push(Answer { call, text, runs: 1, same: false });
+        }
+    }
+
+    /// The file behind `path` differs from what an earlier read said.
+    fn reopen(&mut self, path: &str) {
+        for known in &mut self.0 {
+            if known.call.0 == "file_read" && known.call.1["path"] == path {
+                known.same = false;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// Drops whole rows from the end of one page until its result fits, and lets the
+/// next page start with the first dropped row.
+fn fit_rows(result: &mut Value, offset: u64, room: usize) {
+    let Some(page) = result.as_object_mut() else {
+        return;
+    };
+    let Some(list) = page
+        .iter()
+        .find_map(|(key, value)| value.is_array().then(|| key.clone()))
+    else {
+        return;
+    };
+    let mut rows = page[&list].as_array().map_or(0, Vec::len);
+    let end = offset + rows as u64;
+    let paged = page
+        .get("next_offset")
+        .is_some_and(|next| next.is_null() || next == end);
+    if !paged {
+        return;
+    }
+    while rows > 1 && json!({"ok": true, "result": page}).to_string().len() > room {
+        rows -= 1;
+        if let Some(all) = page.get_mut(&list).and_then(Value::as_array_mut) {
+            all.truncate(rows);
+        }
+        page["next_offset"] = json!(offset + rows as u64);
+        if page.contains_key("truncated") {
+            page["truncated"] = json!(true);
+        }
+    }
+}
+
+/// Cuts the oldest tool results, never the newest one, until the messages fit.
+fn shorten_results(messages: &mut [Value], limit: usize) {
+    const KEPT: usize = 300;
+    let mut total = size(messages);
+    let newest = messages.iter().rposition(|m| m["role"] == "tool");
+    for message in &mut messages[..newest.unwrap_or_default()] {
+        if total <= limit {
+            return;
+        }
+        let Some(content) = message["content"].as_str() else {
+            continue;
+        };
+        if message["role"] != "tool" || content.len() <= KEPT * 2 {
+            continue;
+        }
+        let start: String = content.chars().take(KEPT).collect();
+        let short = format!("{start}… (older result shortened)");
+        total -= message.to_string().len();
+        message["content"] = json!(short);
+        total += message.to_string().len();
     }
 }
 
@@ -2065,6 +2180,10 @@ pub(crate) async fn run_configured(
         };
         let local_schemas = device::local_schemas(&local_devices);
         let mut previous = None;
+        let mut answered = Answered::default();
+        let mut repeats = 0;
+        // Contents this turn has read in full or written, so an edit of the same file can go on.
+        let mut digests: HashMap<String, Value> = HashMap::new();
         let mut used_device = false;
         let mut setting_search_incomplete = false;
         let mut evidence = Evidence::default();
@@ -2078,6 +2197,8 @@ pub(crate) async fn run_configured(
                 let steered = s.take_steers();
                 if steered {
                     previous = None;
+                    answered.clear();
+                    repeats = 0;
                     evidence = Evidence::default();
                     setting_call = None;
                     correction = None;
@@ -2147,6 +2268,15 @@ pub(crate) async fn run_configured(
             if desktop_generation.is_some() {
                 tools.extend(desktop::schemas());
             }
+            // The tool list stays as it was, so the provider can reuse its prompt cache.
+            let final_answer = step > 0 && (repeats > 1 || step + 1 == max_steps);
+            if final_answer && let Some(last) = messages.last_mut().filter(|m| m["role"] == "tool")
+            {
+                last["content"] = json!(format!(
+                    "{}\n{LAST_STEP}",
+                    last["content"].as_str().unwrap_or_default()
+                ));
+            }
             let active_user = messages.iter().rposition(|m| m["role"] == "user");
             // Keep the template's system and tool prefix reusable. Never persist hints in history.
             if known_local
@@ -2166,17 +2296,17 @@ pub(crate) async fn run_configured(
             }
             let asked_correction = correction.take();
             if let Some(action) = &asked_correction {
-                // A transient instruction, never a fabricated user or tool message.
+                // A transient instruction, never a fabricated user or tool message. It
+                // stays behind the question, so the prompt before it can be reused.
                 let correction = format!(
                     "You did not {action}. If requested, call the tool or say you did not perform the action. Do not claim success without a successful tool result."
                 );
                 if let Some(late) = &mut late_system {
                     late.push_str(&format!("\n{correction}"));
-                } else {
-                    system["content"] = json!(format!(
-                        "{}\n{correction}",
-                        system["content"].as_str().unwrap_or_default()
-                    ));
+                } else if let Some(last) = messages.last_mut()
+                    && let Some(text) = last["content"].as_str()
+                {
+                    last["content"] = json!(format!("{text}\n\nNote: {correction}"));
                 }
             }
             let mut visual_content = None;
@@ -2207,14 +2337,13 @@ pub(crate) async fn run_configured(
                 let overhead = system["content"].as_str().map_or(0, str::len)
                     + late_system.as_ref().map_or(0, String::len)
                     + size(&tools) * 5 / 9;
-                let budget = context_tokens
-                    .filter(|tokens| (4096..=8192).contains(tokens))
+                let tokens = context_tokens
+                    .filter(|tokens| (4096..=131_072).contains(tokens))
                     .and_then(|tokens| usize::try_from(tokens).ok())
-                    .map_or(Profile::MESSAGE_BYTES, |tokens| {
-                        Profile::MESSAGE_BYTES * tokens / 4608
-                    });
-                let limit = budget.saturating_sub(overhead);
+                    .unwrap_or(8192);
+                let limit = (Profile::MESSAGE_BYTES * tokens / 4608).saturating_sub(overhead);
                 trim(&mut messages, limit);
+                shorten_results(&mut messages, limit);
                 if size(&messages) > limit {
                     incomplete = true;
                     return fail("local-context-limit");
@@ -2336,6 +2465,21 @@ pub(crate) async fn run_configured(
             if message["role"] != "assistant" || message.to_string().len() > 256 * 1024 {
                 return fail("invalid provider response");
             }
+            if known_local
+                && final_answer
+                && message
+                    .as_object_mut()
+                    .and_then(|message| message.remove("tool_calls"))
+                    .is_some_and(|calls| calls.as_array().is_some_and(|calls| !calls.is_empty()))
+            {
+                incomplete = true;
+                if message["content"]
+                    .as_str()
+                    .is_none_or(|text| text.trim().is_empty())
+                {
+                    message["content"] = json!(UNFINISHED);
+                }
+            }
             let calls = match message.get("tool_calls") {
                 None => vec![],
                 Some(Value::Array(c)) if c.len() <= 8 => c.clone(),
@@ -2414,16 +2558,31 @@ pub(crate) async fn run_configured(
                     .and_then(|s| serde_json::from_str::<Value>(s).ok());
                 let repaired = name.filter(|_| known_local).and_then(|name| {
                     let prompt = messages_last_user(session)?;
-                    if name == "mail_search" {
+                    if matches!(name, "mail_search" | "mail_search_messages") {
                         return local_repair::sender_query(&prompt, supplied.as_ref()?);
                     }
                     local_repair::arguments(name, &prompt, setting_call.as_ref())
                 });
                 let mut result = match (name, repaired.or(supplied)) {
                     (Some(name), Some(Value::Object(mut arguments))) => {
-                        if name == "file_write" && known_local {
-                            arguments.entry("expected_sha256").or_insert(Value::Null);
+                        if matches!(name, "files_list" | "file_read" | "file_write" | "file_rename")
+                            && let Some(inside) = arguments.get("path").and_then(Value::as_str).and_then(
+                                |path| session.borrow().workspace.as_ref()?.relative(path),
+                            )
+                        {
+                            arguments.insert("path".into(), json!(inside));
                         }
+                        if name == "file_write" && known_local {
+                            let known = arguments
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .and_then(|path| digests.get(path))
+                                .cloned();
+                            arguments
+                                .entry("expected_sha256")
+                                .or_insert(known.unwrap_or(Value::Null));
+                        }
+                        let mut repeated = false;
                         let mut generation = desktop_generation.as_deref();
                         if name.starts_with("computer_")
                             && std::mem::replace(&mut used_desktop_tool, true)
@@ -2458,18 +2617,24 @@ pub(crate) async fn run_configured(
                             setting_call = None;
                         }
                         if known_local && !name.starts_with("computer_") {
-                            let key = (name.to_owned(), arguments.clone());
-                            if previous.as_ref() == Some(&key)
+                            let key = (name.to_owned(), Value::Object(arguments.clone()));
+                            repeated = previous.as_ref() == Some(&key)
+                                || answered.settled(&key)
                                 || (name == "search_settings"
-                                    && evidence.repeated_search(&arguments))
-                            {
-                                guidance =
-                                    Some("I stopped because the same tool request was repeated.".to_owned());
-                                break;
+                                    && evidence.repeated_search(&arguments));
+                            if repeated {
+                                repeats += 1;
+                            } else {
+                                repeats = 0;
+                                previous = Some(key);
                             }
-                            previous = Some(key);
                         }
-                        if timer && seconds.is_none() {
+                        let read = !name.starts_with("computer_")
+                            && (matches!(name, "file_read" | "files_list")
+                                || mcp.is_some_and(|mcp| mcp.reads_only(name)));
+                        if repeated {
+                            fail(REPEATED)
+                        } else if timer && seconds.is_none() {
                             fail("timer duration mismatch")
                         } else {
                             let mut outcome = invoke(
@@ -2494,12 +2659,42 @@ pub(crate) async fn run_configured(
                                     local_desktop::calendar_times(value);
                                 }
                                 evidence.record(name, &arguments, value);
+                                if !read {
+                                    answered.clear();
+                                }
+                                if matches!(name, "file_read" | "file_write")
+                                    && value["text"]
+                                        .as_str()
+                                        .is_none_or(|text| text.len() <= Profile::RESULT_BYTES / 2)
+                                    && let Some(path) =
+                                        arguments.get("path").and_then(Value::as_str)
+                                {
+                                    digests.insert(path.to_owned(), value["sha256"].clone());
+                                }
                                 if let Some(seconds) = seconds {
                                     if !value.is_object() {
                                         *value = json!({"result":value});
                                     }
                                     value["seconds"] = json!(seconds);
                                 }
+                            }
+                            if known_local
+                                && !name.starts_with("computer_")
+                                && (read || outcome.is_err())
+                            {
+                                let answer = match &outcome {
+                                    Ok(value) => value.to_string(),
+                                    Err(error) => error.0.clone(),
+                                };
+                                answered.note((name.to_owned(), Value::Object(arguments.clone())), answer);
+                            }
+                            if known_local
+                                && name == "file_write"
+                                && outcome.as_ref().is_err_and(|error| error.0 == "file changed; review again")
+                                && let Some(path) = arguments.get("path").and_then(Value::as_str)
+                            {
+                                digests.remove(path);
+                                answered.reopen(path);
                             }
                             outcome
                         }
@@ -2524,13 +2719,15 @@ pub(crate) async fn run_configured(
                 let blocked_path = matches!(
                     function["name"].as_str(),
                     Some("file_write" | "file_rename")
-                ) && result.as_ref().is_err_and(|e| {
-                    matches!(
-                        e.0.as_str(),
-                        "workspace-relative path required"
-                            | "protected service data is outside tool authority"
-                            | "invalid workspace path"
-                    )
+                ) && result.as_ref().is_err_and(|e| match e.0.as_str() {
+                    // A plain absolute path is refused too, but the model may correct it.
+                    "workspace-relative path required" => !function["arguments"]
+                        .as_str()
+                        .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                        .and_then(|a| Some(a["path"].as_str()?.starts_with('/') && !a["path"].as_str()?.contains("..")))
+                        .unwrap_or(false),
+                    "protected service data is outside tool authority" | "invalid workspace path" => true,
+                    _ => false,
                 });
                 if blocked_path {
                     guidance = Some(
@@ -2587,6 +2784,17 @@ pub(crate) async fn run_configured(
                         _ => None,
                     };
                 }
+                if known_local && let Ok(page) = &mut result {
+                    let sent = function["arguments"]
+                        .as_str()
+                        .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                        .unwrap_or_default();
+                    let offset = ["/offset", "/arguments/offset"]
+                        .iter()
+                        .find_map(|at| sent.pointer(at)?.as_u64())
+                        .unwrap_or(0);
+                    fit_rows(page, offset, Profile::RESULT_BYTES - 256);
+                }
                 let mut content = match result {
                     Ok(result)
                         if known_local
@@ -2611,8 +2819,50 @@ pub(crate) async fn run_configured(
                         };
                         json!({"ok":true,"result":result,"hint":hint}).to_string()
                     }
+                    Ok(result)
+                        if matches!(function["name"].as_str(), Some("files_list" | "scratch_list"))
+                            && result.as_array().is_some_and(Vec::is_empty) =>
+                    {
+                        let mut note = "This folder is empty. Listing it again gives the same answer.".to_owned();
+                        if tools
+                            .iter()
+                            .any(|t| t["function"]["name"] == "files_open_folder")
+                        {
+                            note.push_str(ELSEWHERE);
+                        }
+                        json!({"ok": true, "result": result, "note": note}).to_string()
+                    }
                     Ok(result) => json!({"ok": true, "result": result}).to_string(),
-                    Err(error) => json!({"ok": false, "error": model_error(&error)}).to_string(),
+                    Err(error) => {
+                        let mut told = model_error(&error).to_owned();
+                        if matches!(
+                            error.0.as_str(),
+                            crate::tools::NO_FOLDER
+                                | crate::tools::NO_FILE
+                                | "workspace path unavailable"
+                        ) && tools
+                            .iter()
+                            .any(|t| t["function"]["name"] == "files_open_folder")
+                        {
+                            told.push_str(ELSEWHERE);
+                        } else if known_local
+                            && function["name"].as_str().is_some_and(|name| name.starts_with("files_"))
+                            && let Some(name) = function["arguments"]
+                                .as_str()
+                                .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                                .and_then(|a| Some(a["name"].as_str()?.to_owned()))
+                            && session
+                                .borrow()
+                                .workspace
+                                .as_ref()
+                                .is_some_and(|workspace| workspace.has_file(&name))
+                        {
+                            told = format!(
+                                "{told} {name} is in the workspace, so use file_read or file_rename with path={name:?}."
+                            );
+                        }
+                        json!({"ok": false, "error": told}).to_string()
+                    }
                 };
                 let mut s = session.borrow_mut();
                 let room = CONTEXT_LIMIT
@@ -3372,6 +3622,49 @@ mod transcript_tests {
         );
     }
 
+    #[test]
+    fn a_long_page_keeps_whole_rows_and_continues_after_them() {
+        let rows: Vec<_> = (0..20).map(|i| json!({"id": i, "subject": "x".repeat(200)})).collect();
+        let mut page = json!({"messages": rows, "total": 90, "next_offset": 25, "partial_match": true});
+        super::fit_rows(&mut page, 5, 2816);
+        let kept = page["messages"].as_array().unwrap().len();
+        assert!((10..20).contains(&kept));
+        assert!(json!({"ok": true, "result": page}).to_string().len() <= 2816);
+        assert_eq!(page["next_offset"], 5 + kept);
+        assert_eq!(page["partial_match"], true);
+    }
+
+    #[test]
+    fn an_answered_read_can_be_repeated_once_or_after_a_change() {
+        let key = || ("file_read".to_owned(), json!({"path": "a.txt"}));
+        let mut answered = super::Answered::default();
+        answered.note(key(), "one".into());
+        assert!(!answered.settled(&key()));
+        answered.note(key(), "one".into());
+        assert!(answered.settled(&key()));
+        answered.reopen("a.txt");
+        assert!(!answered.settled(&key()));
+        answered.note(key(), "two".into());
+        assert!(!answered.settled(&key()));
+        answered.note(key(), "three".into());
+        assert!(answered.settled(&key()));
+    }
+
+    #[test]
+    fn full_context_shortens_older_results_before_the_newest() {
+        let result = |text: &str| json!({"role": "tool", "content": text.repeat(500)});
+        let mut messages = vec![
+            json!({"role": "user", "content": "Compare the two mails."}),
+            result("Ä"),
+            result("new "),
+        ];
+        let newest = messages[2].clone();
+        super::shorten_results(&mut messages, 2800);
+        assert!(super::size(&messages) <= 2800);
+        assert!(messages[1]["content"].as_str().unwrap().starts_with('Ä'));
+        assert_eq!(messages[2], newest);
+    }
+
     #[tokio::test]
     async fn an_unreadable_local_call_is_retried_and_never_run_or_kept() {
         let good = r#"{"path":"notes"}"#;
@@ -3470,7 +3763,7 @@ mod transcript_tests {
     }
 
     #[tokio::test]
-    async fn local_repeat_is_closed_without_dispatching_twice() {
+    async fn local_repeat_is_explained_then_closed_without_dispatching_again() {
         let dir = tempfile::tempdir().unwrap();
         let chat = desktop_session(dir.path());
         let complete: Complete = Rc::new(|body, _| {
@@ -3488,7 +3781,7 @@ mod transcript_tests {
             "List the workspace.",
             &complete,
             None,
-            3,
+            8,
             TurnProfile {
                 instructions: None,
                 model: Profile::VISION_MODEL,
@@ -3508,9 +3801,18 @@ mod transcript_tests {
             .filter(|m| m["role"] == "tool")
             .map(|m| serde_json::from_str::<Value>(m["content"].as_str().unwrap()).unwrap())
             .collect();
-        assert_eq!(replies.len(), 2);
+        assert_eq!(replies.len(), 3);
         assert_eq!(replies[0]["ok"], true);
-        assert_eq!(replies[1]["error"], "tool-call-cancelled");
+        assert!(replies[0]["note"].as_str().unwrap().contains("empty"));
+        assert!(
+            replies[1..]
+                .iter()
+                .all(|reply| reply["error"] == super::REPEATED)
+        );
+        assert_eq!(
+            state.messages.last().unwrap()["content"],
+            super::UNFINISHED
+        );
     }
 
     #[tokio::test]

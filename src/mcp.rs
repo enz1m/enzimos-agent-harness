@@ -368,6 +368,13 @@ impl Mcp {
             || (self.center.borrow().is_some() && APP_TOOLS.contains(&alias))
     }
 
+    pub(crate) fn reads_only(&self, alias: &str) -> bool {
+        self.center_routes
+            .borrow()
+            .get(alias)
+            .is_some_and(|route| route.described.read_only)
+    }
+
     pub(crate) fn has_center_overflow(&self) -> bool {
         self.center_overflow.get()
     }
@@ -963,9 +970,11 @@ impl Mcp {
             {
                 obj.remove("folder");
             }
+            fit_arguments(&route.described.schema, &mut arguments);
             if let Some(msg) = check_one_of_required(&route.one_of_required, &arguments) {
                 return Err(ToolError(msg));
             }
+            let sent = arguments.clone();
             return call_center(
                 &client,
                 &route.app_id,
@@ -974,7 +983,14 @@ impl Mcp {
                 route.manifest.as_deref(),
                 require_once,
             )
-            .await;
+            .await
+            .map_err(|error| {
+                if error.0 == REFUSED_ARGUMENTS {
+                    ToolError(argument_problems(&route.described.schema, &sent))
+                } else {
+                    error
+                }
+            });
         }
         let route = self.routes.borrow().get(alias).cloned();
         let (client, name) = route.ok_or_else(|| ToolError("unknown MCP tool".into()))?;
@@ -1324,7 +1340,8 @@ fn sanitize_description(raw: &str, max_bytes: usize) -> String {
     trimmed[..end].trim_end().to_owned()
 }
 
-pub(crate) const INVALID_ONE_OF_PREFIX: &str = "Invalid arguments: provide exactly one of ";
+pub(crate) const INVALID_PREFIX: &str = "Invalid arguments: ";
+pub(crate) const APP_SAID: &str = "The app refused: ";
 
 fn compact_schema_value(value: &mut Value, depth: usize) {
     if depth > 6 {
@@ -1445,7 +1462,99 @@ fn check_one_of_required(groups: &[Vec<String>], arguments: &Value) -> Option<St
     if matched == 1 {
         return None;
     }
-    Some(format!("{INVALID_ONE_OF_PREFIX}{}.", alternatives(groups)))
+    Some(format!(
+        "{INVALID_PREFIX}provide exactly one of {}.",
+        alternatives(groups)
+    ))
+}
+
+/// Drops optional values the app would refuse as empty and caps a page size,
+/// so a small slip does not cost the model a whole step.
+fn fit_arguments(schema: &Value, arguments: &mut Value) {
+    let (Some(properties), Some(fields)) =
+        (schema["properties"].as_object(), arguments.as_object_mut())
+    else {
+        return;
+    };
+    let required = |name: &str| {
+        schema["required"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|item| item == name))
+    };
+    fields.retain(|name, value| {
+        let Some(property) = properties.get(name).filter(|_| !required(name)) else {
+            return true;
+        };
+        let nullable = property["type"] == "null"
+            || property["type"]
+                .as_array()
+                .is_some_and(|types| types.iter().any(|item| item == "null"));
+        !(value.is_null() && property.get("type").is_some() && !nullable
+            || value == ""
+                && (property["minLength"]
+                    .as_u64()
+                    .is_some_and(|least| least > 0)
+                    || property["enum"].is_array()
+                    || property["type"] != "string" && property["type"].is_string()))
+    });
+    if let Some(limit) = fields.get_mut("limit")
+        && let Some(most) = properties
+            .get("limit")
+            .and_then(|property| property["maximum"].as_u64())
+        && limit.as_u64().is_some_and(|value| value > most)
+    {
+        *limit = json!(most);
+    }
+}
+
+/// Names the first problems the app's own schema has with a refused call.
+fn argument_problems(schema: &Value, arguments: &Value) -> String {
+    let empty = serde_json::Map::new();
+    let properties = schema["properties"].as_object().unwrap_or(&empty);
+    let fields = arguments.as_object().unwrap_or(&empty);
+    let mut problems = Vec::new();
+    for name in schema["required"].as_array().into_iter().flatten() {
+        if let Some(name) = name.as_str().filter(|name| !fields.contains_key(*name)) {
+            problems.push(format!("{name} is missing"));
+        }
+    }
+    for (name, value) in fields {
+        let Some(property) = properties.get(name) else {
+            let known = properties.keys().map(String::as_str).collect::<Vec<_>>();
+            problems.push(format!(
+                "there is no {}, only {}",
+                name.chars().take(32).collect::<String>(),
+                known.join(", ")
+            ));
+            continue;
+        };
+        let expected = property["type"].as_str().unwrap_or_default();
+        let fits = match expected {
+            "string" => value.is_string(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "boolean" => value.is_boolean(),
+            "array" => value.is_array(),
+            "object" => value.is_object(),
+            _ => true,
+        };
+        if !fits {
+            problems.push(format!("{name} must be of type {expected}"));
+        } else if let Some(choices) = property["enum"].as_array()
+            && !choices.contains(value)
+        {
+            let choices = choices.iter().map(Value::to_string).collect::<Vec<_>>();
+            problems.push(format!("{name} must be one of {}", choices.join(", ")));
+        } else if value == "" && property["minLength"].as_u64().is_some_and(|n| n > 0) {
+            problems.push(format!("{name} is empty"));
+        }
+    }
+    problems.truncate(3);
+    if problems.is_empty() {
+        problems.push("check each value against the function's parameters".into());
+    }
+    let text = format!("{INVALID_PREFIX}{}.", problems.join("; "));
+    text.chars().take(400).collect()
 }
 
 fn alternatives(groups: &[Vec<String>]) -> String {
@@ -1565,6 +1674,34 @@ const BROWSER_TOOLS: &[(&str, &str, &str)] = &[
 pub(crate) const TARGET_CHANGED: &str =
     "The open folder or document changed. Check the current target and try again.";
 
+const REFUSED_ARGUMENTS: &str =
+    "Invalid arguments: check each value against the function's parameters.";
+const APP_TIMEOUT: &str = "The app refused: it did not answer in time. The action may still finish, so check before repeating it.";
+const APP_CLOSED: &str = "The app refused: it is not running or not installed.";
+
+/// Passes on what one of the project's own apps says about a refused call.
+/// Other apps stay limited to the fixed messages.
+fn app_reason(app: &str, error: &Value) -> Option<String> {
+    let known = [
+        "permission_required",
+        "permission_denied",
+        "schema_validation_failed",
+        "invalid_app_result",
+        "locked",
+    ];
+    if !app.starts_with(FIRST_PARTY_PREFIX)
+        || error["code"]
+            .as_str()
+            .is_none_or(|code| known.contains(&code))
+    {
+        return None;
+    }
+    let message = error["message"].as_str()?;
+    let line = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!line.is_empty() && line.len() <= 240 && !line.chars().any(char::is_control))
+        .then(|| format!("{APP_SAID}{line}"))
+}
+
 fn center_result(reply: &Value) -> Result<Value> {
     if reply["isError"] == true {
         let error = reply["content"][0]["text"]
@@ -1577,6 +1714,9 @@ fn center_result(reply: &Value) -> Result<Value> {
             Some("invalid_arguments" | "invalid_value" | "invalid") => {
                 "Invalid setting or tool arguments."
             }
+            Some("schema_validation_failed") => REFUSED_ARGUMENTS,
+            Some("deadline_exceeded" | "timeout") => APP_TIMEOUT,
+            Some("app_unavailable" | "app_disconnected" | "app_uninstalled") => APP_CLOSED,
             Some("document_changed" | "folder_changed") => TARGET_CHANGED,
             Some("unavailable") => crate::device::UNAVAILABLE,
             Some("locked") => crate::device::LOCKED,
@@ -1624,7 +1764,18 @@ async fn call_center(
                 }
                 tokio::time::sleep(Duration::from_millis(750)).await;
             }
-            result => return result.map(|mut value| value["result"].take()),
+            Err(error) => {
+                let refused = reply["content"][0]["text"]
+                    .as_str()
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                    .unwrap_or_default();
+                return Err(match error.0.as_str() {
+                    APP_TIMEOUT | APP_CLOSED | REFUSED_ARGUMENTS => error,
+                    known if app == SETTINGS_APP && known != CENTER_UNAVAILABLE => error,
+                    _ => app_reason(app, &refused).map_or(error, ToolError),
+                });
+            }
+            Ok(mut value) => return Ok(value["result"].take()),
         }
     }
 }
@@ -1886,7 +2037,7 @@ fn round_robin_selection_gives_every_app_core_tools_and_boost_is_additive() {
         read_only: false,
         manifest: Some("v1".to_owned()),
     };
-    // 10 apps x 5 functions = 50 total (> MAX_DIRECT_APP_FUNCTIONS = 32).
+    // 10 apps x 5 functions = 50 total (> MAX_DIRECT_APP_FUNCTIONS).
     let apps = [
         "dev.enzim.Calendar",
         "dev.enzim.Clock",
@@ -1942,4 +2093,30 @@ fn round_robin_selection_gives_every_app_core_tools_and_boost_is_additive() {
             .all(|s| s["function"]["name"].as_str().unwrap().starts_with("weather_"))
     );
     assert!(mcp.boosted_center_schemas("Hello there!").is_empty());
+}
+
+#[test]
+fn refused_app_calls_say_what_to_correct() {
+    let schema = json!({
+        "properties": {
+            "query": {"type": "string", "minLength": 1},
+            "limit": {"type": "integer", "maximum": 20},
+            "place": {"type": "string"},
+            "box": {"type": "string", "enum": ["inbox", "sent"]}
+        },
+        "required": ["query"]
+    });
+    let mut arguments = json!({"query": "", "limit": 100, "place": "", "box": ""});
+    fit_arguments(&schema, &mut arguments);
+    assert_eq!(arguments, json!({"query": "", "limit": 20, "place": ""}));
+    assert_eq!(
+        argument_problems(&schema, &json!({"limit": "9", "box": "spam"})),
+        "Invalid arguments: query is missing; box must be one of \"inbox\", \"sent\"; limit must be of type integer."
+    );
+    let error = json!({"code": "not_found", "message": "No such\nfile."});
+    assert_eq!(
+        app_reason("dev.enzim.Files", &error).unwrap(),
+        "The app refused: No such file."
+    );
+    assert!(app_reason("com.example.Files", &error).is_none());
 }
