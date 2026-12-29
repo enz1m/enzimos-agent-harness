@@ -2,6 +2,7 @@
 //! Optional hints for on-device completions.
 
 use crate::local::Task;
+use chrono::{Datelike, Month, NaiveDate, Weekday};
 use serde_json::{Value, json};
 
 // Imperative verbs that ask for an action on the desktop or on the user's data.
@@ -518,6 +519,114 @@ pub(crate) fn files_folder(prompt: &str) -> Option<&'static str> {
     folders.next().is_none().then_some(folder)
 }
 
+/// Standard folders of the home directory the request names, with the word before each.
+fn home_folder_names(prompt: &str) -> impl Iterator<Item = (&'static str, String)> {
+    let words: Vec<_> = prompt
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect();
+    (0..words.len()).filter_map(move |i| {
+        let folder = ["Downloads", "Documents", "Pictures", "Videos", "Desktop"]
+            .into_iter()
+            .find(|folder| {
+                words[i] == *folder
+                    || (words[i].eq_ignore_ascii_case(folder)
+                        && words.get(i + 1).is_some_and(|next| next == "folder"))
+            })?;
+        let before = i.checked_sub(1).map_or("", |i| words[i].as_str());
+        Some((folder, before.to_lowercase()))
+    })
+}
+
+/// The folder a request starts from. A folder after "to" is only a destination.
+fn home_folder(prompt: &str) -> Option<&'static str> {
+    home_folder_names(prompt)
+        .find(|(_, before)| !matches!(before.as_str(), "to" | "into"))
+        .map(|(folder, _)| folder)
+}
+
+/// Files the request asks to write, as opposed to those it asks to read.
+fn write_targets(prompt: &str) -> Vec<&str> {
+    let mut writing = false;
+    let mut targets = Vec::new();
+    for word in prompt.split_whitespace() {
+        let bare = word
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase();
+        match bare.as_str() {
+            "save" | "write" | "create" | "put" | "update" | "append" => writing = true,
+            "read" | "open" | "check" | "compare" | "look" | "list" | "review" | "rename" => {
+                writing = false;
+            }
+            _ => {}
+        }
+        if writing
+            && let Some(path) = paths(word).next()
+            && !targets.contains(&path)
+        {
+            targets.push(path);
+        }
+    }
+    targets
+}
+
+/// The date a request names: a day and month, the next such weekday, today or tomorrow.
+fn event_date(prompt: &str, today: NaiveDate) -> Option<NaiveDate> {
+    let words = words(prompt);
+    if words
+        .iter()
+        .any(|word| matches!(word.as_str(), "last" | "past" | "every" | "each"))
+    {
+        return None;
+    }
+    let day = |i: Option<usize>| {
+        words
+            .get(i?)?
+            .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+            .parse()
+            .ok()
+    };
+    let named = words.iter().enumerate().find_map(|(i, word)| {
+        if let Ok(weekday) = word.parse::<Weekday>() {
+            return (word.len() > 3)
+                .then(|| today.iter_days().skip(1).find(|d| d.weekday() == weekday))?;
+        }
+        let month = word.parse::<Month>().ok()?.number_from_month();
+        let day = day(i.checked_sub(1)).or_else(|| day(Some(i + 1)))?;
+        (0..2)
+            .filter_map(|year| NaiveDate::from_ymd_opt(today.year() + year, month, day))
+            .find(|date| *date >= today)
+    });
+    named.or_else(|| {
+        let i = words
+            .iter()
+            .position(|word| matches!(word.as_str(), "today" | "tonight" | "tomorrow"))?;
+        let days = match (words[i].as_str(), i.checked_sub(1).map(|i| words[i].as_str())) {
+            ("tomorrow", Some("after")) => 2,
+            ("tomorrow", _) => 1,
+            _ => 0,
+        };
+        today.iter_days().nth(days)
+    })
+}
+
+/// The day a calendar question is about, when it is about a single one.
+fn asked_day(prompt: &str, today: NaiveDate) -> Option<NaiveDate> {
+    let several = words(prompt).iter().any(|word| {
+        matches!(
+            word.as_str(),
+            "and" | "or" | "to" | "until" | "through" | "between" | "from" | "after" | "before"
+                | "since" | "week" | "weekend" | "month" | "days" | "next"
+        )
+    });
+    event_date(prompt, today).filter(|_| !several)
+}
+
+fn named_file(prompt: &str) -> bool {
+    paths(prompt).any(|path| !path.contains('/'))
+}
+
 /// The first workspace file named by a question that only asks to read files.
 fn named_read(prompt: &str) -> Option<&str> {
     let words = words(&unquoted(prompt));
@@ -622,7 +731,7 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value], documents: 
             Some("is" | "are" | "do" | "does" | "would" | "if" | "what" | "what's")
         ) && !has(PERSONAL)
             && !has(&["on", "connected", "available", "free", "using"]);
-    if terminal_request(prompt) {
+    if terminal_request(prompt) && !tools.iter().any(|t| t["function"]["name"] == "bash") {
         return "Suggested local actions (optional): Reply in plain text. The user's terminal is unavailable. The sandbox is a different environment.".into();
     }
     let setting = has(&[
@@ -638,10 +747,42 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value], documents: 
     let status = setting
         && has(&["enabled", "disabled", "set", "on", "off"])
         && matches!(first, Some("is" | "are" | "what" | "what's"));
-    let mail = has(&["email", "mail", "message"])
-        && !has(&["launch", "open"])
-        && (has(&["find", "search", "read", "my", "look", "from", "says"])
-            || has(&["code", "invoice"]));
+    let unread = has(&["unread", "inbox", "mailbox", "mailboxes"]);
+    let mail = has(&["thread", "newsletter", "attachment", "attachments"])
+        || (unread && !has(&["delete"]))
+        || (has(&["sent"]) && has(&["address"]))
+        || (has(&["email", "emails", "mail", "message"])
+            && (!matches!(first, Some("launch" | "open")) || has(&["from", "about"]))
+            && !has(&["delete"])
+            && has(&[
+                "find",
+                "search",
+                "read",
+                "my",
+                "look",
+                "from",
+                "says",
+                "code",
+                "invoice",
+                "check",
+                "summarize",
+                "summarise",
+                "reply",
+                "about",
+            ]));
+    let home_folder = home_folder(prompt).filter(|_| {
+        has(&["move", "tidy", "list", "folder", "files", "file", "clean"])
+            && files_folder(prompt).is_none()
+    });
+    let weather = has(&["weather", "forecast"]);
+    let url = prompt.contains("https://") || prompt.contains("http://");
+    let library = ["music", "photos"]
+        .into_iter()
+        .find(|app| match *app {
+            "music" => has(&["music", "song", "songs", "artist", "artists", "playlist"]),
+            _ => has(&["photo", "photos", "picture", "pictures"]),
+        })
+        .filter(|_| has(&["album", "albums", "library", "play", "list", "add", "many"]));
     let save_note =
         has(&["note", "notes"]) && has(&["save", "put", "create", "make", "write", "jot"]);
     let timer = has(&["timer", "countdown"])
@@ -651,6 +792,8 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value], documents: 
         && !mail
         && !save_note
         && !calculated
+        && library.is_none()
+        && !weather
         && (self_contained(prompt)
             || (explanation
                 && named_read(prompt).is_none()
@@ -660,53 +803,121 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value], documents: 
     }
     let mut hints = Vec::new();
     let mut offer = |name: &'static str, reason: &str| {
-        if tools.iter().any(|t| t["function"]["name"] == name) && hints.len() < 4 {
+        if tools.iter().any(|t| t["function"]["name"] == name) && hints.len() < 6 {
             hints.push(format!("{name} ({reason})"));
         }
     };
     let folder = files_folder(prompt);
-    let read = named_read(prompt).is_some()
-        || (has(&["read", "compare", "check", "look"]) && paths(prompt).next().is_some());
-    if task == Task::Rename || (has(&["change"]) && has(&["name"]) && paths(prompt).count() == 2) {
-        offer("file_rename", "rename in workspace");
+    let targets = write_targets(prompt);
+    let sources: Vec<_> = paths(prompt)
+        .filter(|path| !targets.contains(path))
+        .collect();
+    let read = !sources.is_empty()
+        && (named_read(prompt).is_some() || has(&["read", "compare", "check", "look"]));
+    let home_folder = home_folder.filter(|_| {
+        tools
+            .iter()
+            .any(|t| t["function"]["name"] == "files_open_folder")
+    });
+    let to_home = has(&["move"]) && home_folder_names(prompt).next().is_some();
+    if to_home && named_file(prompt) {
+        offer("files_move_file", "one call for each file");
+    } else if to_home && home_folder.is_none() {
+        // The request does not say which file, so nothing is suggested.
+    } else if let Some(home) = home_folder {
+        offer("files_open_folder", &format!("name={home}"));
+        offer("files_current_folder", "its file names");
+        if has(&["move", "tidy", "clean"]) {
+            offer("files_move_file", "one call for each file");
+        }
+    } else if task == Task::Rename
+        || (has(&["rename"]) || has(&["change"]) && has(&["name"])) && paths(prompt).count() == 2
+    {
+        let names: Vec<_> = paths(prompt).filter(|path| path.len() <= 160).collect();
+        let arguments = match names[..] {
+            [path, new_name] => format!("path={path:?}, new_name={new_name:?}"),
+            _ => "rename in workspace".to_owned(),
+        };
+        offer("file_rename", &arguments);
+        if has(&["read"])
+            && let Some(renamed) = paths(prompt).nth(1).filter(|path| path.len() <= 160)
+        {
+            offer("file_read", &format!("path={renamed:?}"));
+        }
     } else if read {
-        for path in paths(prompt)
+        for path in sources
+            .iter()
             .filter(|path| path.len() <= 160 && !documents.contains(path))
-            .take(3)
+            .take(4)
         {
             offer("file_read", &format!("path={path:?}, read directly"));
         }
-    } else if task == Task::Files && folder.is_none() {
+    } else if folder.is_none()
+        && library.is_none()
+        && (task == Task::Files || has(&["workspace"]) && has(&["list", "show", "files"]))
+    {
         offer("files_list", "workspace contents");
     }
     if mail {
         let query = mail_sender(prompt).map(|name| format!("query={name:?}, sender only"));
-        offer(
-            "mail_search",
-            query.as_deref().unwrap_or("search by sender or subject"),
-        );
-        if has(&[
-            "read",
-            "says",
-            "code",
-            "explain",
-            "amount",
-            "tell",
-            "translate",
-        ]) {
-            offer("mail_read", "read the returned message id before answering");
+        if unread && !has(&["from", "about"]) {
+            offer("mail_list_mailboxes", "unread counts");
+        } else {
+            let search = query.as_deref().unwrap_or("sender or subject words only");
+            offer("mail_search_messages", search);
+            offer("mail_search", search);
+            offer("mail_read_message", "read the match before answering");
+            offer("mail_read", "read the match before answering");
+            if has(&["reply"]) {
+                offer("mail_prepare_send", "opens a draft, sends nothing");
+            }
         }
     }
-    if save_note {
+    if save_note && targets.is_empty() {
         let reason = if has(&["translate", "translation"]) {
             "translate first, save only the translated words without a label or source text"
         } else {
-            "save only the requested content without a label"
+            "a new .txt file with only the requested content, no label"
         };
-        offer("notes_create", reason);
+        offer("file_write", reason);
+    }
+    match library {
+        Some("music") => {
+            offer(
+                "music_search_tracks",
+                "without a query it lists every track",
+            );
+            if has(&["play"]) {
+                offer("music_play_track", "use the returned track_id");
+            }
+        }
+        Some(_) => {
+            offer("photos_list_albums", "albums and their photo counts");
+            offer("photos_search_photos", "find a photo by name");
+            if has(&["add"]) {
+                offer("photos_add_to_album", "use the returned ids");
+            }
+        }
+        None => {}
+    }
+    if weather {
+        offer("weather_selected_forecast", "live forecast");
+    }
+    if url {
+        offer("web_fetch", "read the page at that address");
+    }
+    if has(&["calendar", "event"]) && has(&["add", "create", "schedule", "put"]) {
+        let date = event_date(prompt, chrono::Local::now().date_naive());
+        let reason = date.map_or_else(|| "a new event".into(), |date| format!("date={date}"));
+        offer("calendar_create_event", &reason);
     }
     if has(&["calendar", "scheduled"]) && !has(&["launch", "open", "bring", "add", "create"]) {
-        offer("calendar_list_events", "use local dates for from and to");
+        let day = asked_day(prompt, chrono::Local::now().date_naive());
+        let reason = day.map_or_else(
+            || "use local dates for from and to".into(),
+            |day| format!("from={day}, to={day}"),
+        );
+        offer("calendar_list_events", &reason);
         offer("calendar_list", "use today or tomorrow for day");
     }
     if timer {
@@ -733,11 +944,13 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value], documents: 
     if let Some(folder) = folder {
         offer("open_app", &format!("app=Files, folder={folder}"));
     } else if has(&["launch", "bring", "open"])
+        && !url
+        && !(mail && matches!(first, Some("open")))
         && (!read || has(&["launch", "app", "application", "program"]))
     {
         offer("open_app", "launch an app");
     }
-    if folder.is_none() && has(&["downloaded", "downloads"]) {
+    if home_folder.is_none() && folder.is_none() && has(&["downloaded", "downloads"]) {
         offer("find_downloads", "download history");
     }
     if setting || has(&["settings"]) {
@@ -751,6 +964,8 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value], documents: 
             "text size"
         } else if has(&["night"]) && has(&["light"]) {
             "night light"
+        } else if has(&["mode"]) && has(&["dark", "light"]) {
+            "dark mode"
         } else if has(&["theme", "mode"]) {
             "theme"
         } else {
@@ -774,9 +989,12 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value], documents: 
             );
         }
     }
+    for path in targets.iter().filter(|path| path.len() <= 160).take(2) {
+        offer("file_write", &format!("path={path:?}"));
+    }
     match task {
         Task::Screen => offer("screenshot", "screen capture"),
-        Task::Write => offer("file_write", "workspace edit"),
+        Task::Write if targets.is_empty() && !save_note => offer("file_write", "workspace edit"),
         Task::Device(tool) => offer(tool.name(), "desktop request"),
         _ => {}
     }
@@ -884,11 +1102,49 @@ mod tests {
     }
 
     #[test]
+    fn hints_use_installed_app_functions_for_threads_and_moves() {
+        let tools = [
+            "mail_search_messages",
+            "mail_read_message",
+            "mail_list_mailboxes",
+            "files_open_folder",
+            "files_current_folder",
+            "files_move_file",
+            "find_downloads",
+            "files_list",
+        ]
+        .map(|name| json!({"function":{"name":name}}));
+        let hints = |prompt: &str| suggestions(prompt, Task::Files, &tools, &[]);
+        let thread = hints("Open the booking thread");
+        assert!(thread.contains("mail_search_messages") && thread.contains("mail_read_message"));
+        assert!(hints("How many unread messages do I have?").contains("mail_list_mailboxes"));
+        let one = hints("Move notes.pdf from Downloads to Documents");
+        assert!(one.contains("files_move_file") && !one.contains("files_open_folder"));
+        let all = hints("Tidy Downloads and move the invoices to Documents");
+        assert!(all.contains("name=Downloads") && all.contains("files_move_file"));
+        assert!(!all.contains("find_downloads") && !all.contains("files_list"));
+        let today = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+        let date = |prompt: &str| event_date(prompt, today).map(|date| date.to_string());
+        assert_eq!(date("Add dinner on Saturday").unwrap(), "2027-01-02");
+        assert_eq!(date("The train on 12 March at 09:12").unwrap(), "2027-03-12");
+        assert_eq!(date("March the troops home"), None);
+        assert_eq!(date("Tomorrow, add dinner on Saturday").unwrap(), "2027-01-02");
+        assert_eq!(date("Add lunch the day after tomorrow").unwrap(), "2026-12-30");
+        let asked = |prompt: &str| asked_day(prompt, today).map(|date| date.to_string());
+        assert_eq!(asked("What is on my calendar tomorrow?").unwrap(), "2026-12-29");
+        assert_eq!(asked("What is on my calendar tomorrow and on Friday?"), None);
+        assert_eq!(
+            write_targets("Read a.txt and b.txt, then write c.txt with both"),
+            ["c.txt"]
+        );
+    }
+
+    #[test]
     fn compound_hints_keep_the_next_step_available() {
         let tools: Vec<_> = [
             "mail_search",
             "mail_read",
-            "notes_create",
+            "file_write",
             "file_read",
             "open_app",
         ]
@@ -902,7 +1158,7 @@ mod tests {
             &[],
         );
         assert!(hints.find("mail_search").unwrap() < hints.find("mail_read").unwrap());
-        assert!(hints.find("mail_read").unwrap() < hints.find("notes_create").unwrap());
+        assert!(hints.find("mail_read").unwrap() < hints.find("file_write").unwrap());
         let hints = suggestions(
             "Read first.txt and second.txt then launch the app",
             Task::Files,
