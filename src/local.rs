@@ -205,13 +205,24 @@ impl Profile {
         provider == "local" && PROFILES["models"].get(model).is_some()
     }
 
-    /// The bundled vision model, or one the catalogue itself marks as such.
+    /// Whether the catalogue says the model reads pictures. The bundled model can miss the
+    /// file it needs for that.
     pub(crate) fn is_vision_model(model: &str, catalog: Option<&Value>) -> bool {
-        model == Self::VISION_MODEL
-            || catalog
-                .and_then(|catalog| catalog["data"].as_array())
-                .and_then(|models| models.iter().find(|entry| entry["id"] == model))
-                .is_some_and(|entry| entry["vision"] == true)
+        Self::image_side(model, catalog).is_some()
+    }
+
+    pub(crate) fn image_side(model: &str, catalog: Option<&Value>) -> Option<u32> {
+        let Some(catalog) = catalog else {
+            return (model == Self::VISION_MODEL).then_some(crate::attachment::IMAGE_SIDE);
+        };
+        let entry = catalog["data"]
+            .as_array()?
+            .iter()
+            .find(|entry| entry["id"] == model)?;
+        (entry["vision"] == true).then(|| match entry["image_side"].as_u64() {
+            Some(1536) => 1536,
+            _ => crate::attachment::IMAGE_SIDE,
+        })
     }
 
     /// Whether the model's template takes a system message after the question. The date
@@ -290,9 +301,12 @@ pub(crate) fn pick_model(catalog: &Value, task: Task, prefer_vision: bool) -> Op
     let text_models = models.iter().filter(|model| model["kind"] == "llm");
     if prefer_vision {
         let vision = || text_models.clone().filter_map(|model| model["id"].as_str());
+        let sees = |id: &&str| Profile::is_vision_model(id, Some(catalog));
         if let Some(id) = vision()
+            .filter(sees)
             .find(|id| *id == Profile::VISION_MODEL)
-            .or_else(|| vision().find(|id| Profile::is_vision_model(id, Some(catalog))))
+            .or_else(|| vision().find(sees))
+            .or_else(|| vision().find(|id| *id == Profile::VISION_MODEL))
         {
             return Some(id.to_owned());
         }
@@ -367,16 +381,23 @@ mod vision_detection_tests {
     use serde_json::json;
 
     #[test]
-    fn only_the_catalogue_marks_other_models_as_vision_models() {
+    fn the_catalogue_says_which_models_read_pictures() {
         let mut catalog = json!({"data": [
             {"id": "deepseek-vl-7b", "kind": "llm"},
             {"id": "custom", "kind": "llm", "vision": true},
-            {"id": "lfm3-vl-2b", "kind": "llm"}
+            {"id": "lfm3-vl-2b", "kind": "llm", "vision": true, "image_side": 1536}
         ]});
         assert!(!Profile::is_vision_model("deepseek-vl-7b", Some(&catalog)));
         let pick = |catalog: &Value| pick_model(catalog, Task::Full, true);
         assert_eq!(pick(&catalog).as_deref(), Some("lfm3-vl-2b"));
-        catalog["data"].as_array_mut().unwrap().pop();
+        assert_eq!(
+            Profile::image_side("lfm3-vl-2b", Some(&catalog)),
+            Some(1536)
+        );
+        catalog["data"][2]["vision"] = json!(false);
         assert_eq!(pick(&catalog).as_deref(), Some("custom"));
+        catalog["data"].as_array_mut().unwrap().remove(1);
+        assert_eq!(pick(&catalog).as_deref(), Some("lfm3-vl-2b"));
+        assert_eq!(Profile::image_side("lfm3-vl-2b", Some(&catalog)), None);
     }
 }

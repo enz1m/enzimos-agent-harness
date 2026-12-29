@@ -1,7 +1,7 @@
 use std::io::Cursor;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use image::{ImageFormat, ImageReader};
+use image::{ImageFormat, ImageReader, codecs::jpeg::JpegEncoder};
 use serde_json::{Value, json};
 
 use crate::{Result, ToolError, fail};
@@ -11,7 +11,10 @@ pub(crate) const VISION_REQUIRED: &str = "attachment-vision-required";
 
 const MAX_FILES: usize = 3;
 const MAX_TEXT: usize = 4096;
-const MAX_IMAGE: usize = 128 * 1024;
+const MAX_IMAGE: usize = 192 * 1024;
+const MAX_SIDE: u32 = 1536;
+/// The longer side of a picture unless the local model is quick enough for more.
+pub(crate) const IMAGE_SIDE: u32 = 1024;
 
 pub(crate) fn validate(value: Option<&Value>) -> Result<Vec<Value>> {
     let Some(value) = value else {
@@ -40,7 +43,9 @@ pub(crate) fn validate(value: Option<&Value>) -> Result<Vec<Value>> {
                 if !STANDARD.decode(encoded).is_ok_and(|bytes| {
                     ImageReader::with_format(Cursor::new(bytes), ImageFormat::Jpeg)
                         .into_dimensions()
-                        .is_ok_and(|(w, h)| (1..=768).contains(&w) && (1..=768).contains(&h))
+                        .is_ok_and(|(w, h)| {
+                            (1..=MAX_SIDE).contains(&w) && (1..=MAX_SIDE).contains(&h)
+                        })
                 }) {
                     return fail(INVALID);
                 }
@@ -54,6 +59,47 @@ pub(crate) fn validate(value: Option<&Value>) -> Result<Vec<Value>> {
 
 pub(crate) fn has_images(files: &[Value]) -> bool {
     files.iter().any(|file| file["jpeg"].is_string())
+}
+
+/// Reduces pictures to `side`. Several share the space of one.
+pub(crate) fn reduce_images(files: &mut [Value], side: u32) {
+    let images = files.iter().filter(|file| file["jpeg"].is_string()).count();
+    let side = if images > 1 {
+        side.min(IMAGE_SIDE)
+    } else {
+        side
+    };
+    for file in files {
+        let Some(picture) = file["jpeg"]
+            .as_str()
+            .and_then(|encoded| STANDARD.decode(encoded).ok())
+            .and_then(|bytes| image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg).ok())
+            .filter(|picture| picture.width().max(picture.height()) > side)
+        else {
+            continue;
+        };
+        let mut jpeg = Vec::new();
+        let reduced = picture.thumbnail(side, side).to_rgb8();
+        if JpegEncoder::new_with_quality(&mut jpeg, 78)
+            .encode_image(&reduced)
+            .is_ok()
+        {
+            file["jpeg"] = json!(STANDARD.encode(jpeg));
+        }
+    }
+}
+
+/// Adds the text in each picture, so the model need not read small letters itself.
+pub(crate) async fn recognize_images(files: &mut [Value]) {
+    for file in files {
+        if let Some(picture) = file["jpeg"]
+            .as_str()
+            .and_then(|jpeg| STANDARD.decode(jpeg).ok())
+            && let Some(text) = crate::recognize::text(picture, MAX_TEXT).await
+        {
+            file["recognized"] = json!(text);
+        }
+    }
 }
 
 /// The names of a message's text attachments.
@@ -118,6 +164,9 @@ pub(crate) fn provider_message(message: &mut Value, active: bool, next_id: &mut 
             ));
         } else if let Some(encoded) = file["jpeg"].as_str() {
             text.push_str(&format!("\n\nAttached image: {name:?}"));
+            if let Some(recognized) = file["recognized"].as_str() {
+                text.push_str(&format!("\n\nText recognized in {name:?}:\n{recognized}"));
+            }
             if active {
                 images.push(json!({"type": "image_url", "image_url": {
                     "url": format!("data:image/jpeg;base64,{encoded}")
@@ -128,7 +177,8 @@ pub(crate) fn provider_message(message: &mut Value, active: bool, next_id: &mut 
     message["content"] = if images.is_empty() {
         json!(text)
     } else {
-        images.insert(0, json!({"type": "text", "text": text}));
+        // The small local model answers better with the question after the picture.
+        images.push(json!({"type": "text", "text": text}));
         json!(images)
     };
 }

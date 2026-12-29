@@ -597,7 +597,8 @@ impl Gateway {
                 if let Some(code) = local.then(|| local_failure(status, &error)).flatten() {
                     return fail(code);
                 }
-                if has_image && (matches!(status, 400 | 415 | 422) || image_error(&error)) {
+                if has_image && (image_error(&error) || !local && matches!(status, 400 | 415 | 422))
+                {
                     return fail(IMAGE_REJECTED);
                 }
                 if status == 504 {

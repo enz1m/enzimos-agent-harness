@@ -22,6 +22,8 @@ static CAPTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PIXELS: u64 = 20_000_000;
+/// Leaves room for the rest of a tool result of the local model.
+const MAX_READ: usize = 2 * 1024;
 const MAX_IMAGE_BYTES: usize = 600 * 1024;
 pub(crate) const ACCESS_OFF: &str = "screenshot-access-off";
 pub(crate) const VISION_REQUIRED: &str = "screenshot-vision-required";
@@ -70,7 +72,13 @@ fn unavailable() -> ToolError {
     ToolError(UNAVAILABLE.into())
 }
 
-pub(crate) async fn capture(access: Access, target: &str) -> Result<Capture> {
+/// `read` adds the text on the screen for a model on this computer.
+pub(crate) async fn capture(
+    access: Access,
+    target: &str,
+    side: u32,
+    read: bool,
+) -> Result<Capture> {
     if access == Access::Off {
         return fail(UNAVAILABLE);
     }
@@ -84,7 +92,7 @@ pub(crate) async fn capture(access: Access, target: &str) -> Result<Capture> {
         .and_then(|url| url.to_file_path().ok())
         .ok_or_else(unavailable)?;
     let target = target.to_owned();
-    tokio::task::spawn_blocking(move || {
+    let (mut capture, bytes) = tokio::task::spawn_blocking(move || {
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -102,10 +110,15 @@ pub(crate) async fn capture(access: Access, target: &str) -> Result<Capture> {
         if bytes.len() as u64 > MAX_FILE_BYTES {
             return fail(UNAVAILABLE);
         }
-        prepare(&bytes, access, &target)
+        prepare(&bytes, access, &target, side).map(|capture| (capture, bytes))
     })
     .await
-    .map_err(|_| unavailable())?
+    .map_err(|_| unavailable())??;
+    if read && let Some(text) = crate::recognize::text(bytes, MAX_READ).await {
+        capture.description.push_str("\nText on it:\n");
+        capture.description.push_str(&text);
+    }
+    Ok(capture)
 }
 
 async fn screenshot_uri(target: &str) -> Result<String> {
@@ -195,7 +208,7 @@ async fn screenshot_uri(target: &str) -> Result<String> {
         .ok_or_else(unavailable)
 }
 
-fn prepare(bytes: &[u8], access: Access, target: &str) -> Result<Capture> {
+fn prepare(bytes: &[u8], access: Access, target: &str, side: u32) -> Result<Capture> {
     let reader = || ImageReader::with_format(BufReader::new(Cursor::new(bytes)), ImageFormat::Png);
     let (width, height) = reader().into_dimensions().map_err(|_| unavailable())?;
     if u64::from(width) * u64::from(height) > MAX_PIXELS {
@@ -220,8 +233,8 @@ fn prepare(bytes: &[u8], access: Access, target: &str) -> Result<Capture> {
         "Captured {target} at {width} × {height} pixels. Approximate colors of the four quadrants, in reading order: {colors}."
     );
     let image_url = if access == Access::Vision {
-        let preview = if width.max(height) > 1024 {
-            pixels.thumbnail(1024, 1024)
+        let preview = if width.max(height) > side {
+            pixels.thumbnail(side, side)
         } else {
             pixels
         };
@@ -261,12 +274,12 @@ mod tests {
         let mut bytes = Cursor::new(Vec::new());
         png.write_to(&mut bytes, ImageFormat::Png).unwrap();
 
-        let text = prepare(bytes.get_ref(), Access::Text, "screen").unwrap();
+        let text = prepare(bytes.get_ref(), Access::Text, "screen", 1024).unwrap();
         assert!(text.description.contains("4 × 3"));
         assert!(text.description.contains("#c82814"));
         assert!(text.image_url.is_none());
 
-        let capture = prepare(bytes.get_ref(), Access::Vision, "screen").unwrap();
+        let capture = prepare(bytes.get_ref(), Access::Vision, "screen", 1024).unwrap();
         let url = capture.image_url.unwrap();
         let jpeg = STANDARD
             .decode(url.strip_prefix("data:image/jpeg;base64,").unwrap())
@@ -279,6 +292,6 @@ mod tests {
                 .unwrap()
                 .contains("shot-42")
         );
-        assert!(prepare(&jpeg, Access::Vision, "screen").is_err());
+        assert!(prepare(&jpeg, Access::Vision, "screen", 1024).is_err());
     }
 }

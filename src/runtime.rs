@@ -731,6 +731,7 @@ pub struct Session {
     approval_ms: u64,
     inference_ms: u64,
     text_only_models: HashSet<String>,
+    image_side: Option<u32>,
     pub(crate) title: Option<String>,
     pub(crate) desktop: Option<desktop::Control>,
     pub(crate) verified_desktop_turn: bool,
@@ -799,6 +800,7 @@ impl Session {
             approval_ms: 0,
             inference_ms: 0,
             text_only_models: HashSet::new(),
+            image_side: None,
             title: None,
             desktop: None,
             verified_desktop_turn: false,
@@ -990,6 +992,15 @@ impl Session {
             self.screenshots = access;
             self.screenshot_granted = false;
             self.allowed_tools.remove("builtin:screenshot");
+        }
+    }
+
+    /// The largest picture side for the local `model`, which can have learned to see since
+    /// it refused one.
+    pub(crate) fn shows_images(&mut self, model: &str, side: Option<u32>) {
+        self.image_side = side;
+        if side.is_some() {
+            self.text_only_models.remove(model);
         }
     }
 
@@ -1617,7 +1628,13 @@ pub(crate) async fn invoke(
                 if image.is_some() {
                     return fail("one screenshot per model step");
                 }
-                let capture = screenshot::capture(screenshots, &text("target")?).await?;
+                let side = session.borrow().image_side.unwrap_or(crate::attachment::IMAGE_SIDE);
+                let read = {
+                    let session = session.borrow();
+                    session.provider == "local" && session.screenshots == Access::Vision
+                };
+                let capture =
+                    screenshot::capture(screenshots, &text("target")?, side, read).await?;
                 session.borrow_mut().screenshot_granted = true;
                 if let Some(url) = capture.image_url {
                     *image = Some(screenshot::message(call_id, url));
@@ -2302,6 +2319,7 @@ pub(crate) async fn run_configured(
                     &tools,
                     &crate::attachment::documents(&messages[i]).collect::<Vec<_>>(),
                 );
+                let hints = local_desktop::picture_suggestions(hints, &messages[i]);
                 if !hints.is_empty() {
                     messages[i]["content"] = json!(format!("{hints}\n\nUser request: {user}"));
                 }
@@ -2341,7 +2359,7 @@ pub(crate) async fn run_configured(
                 if active && message["content"].is_array() {
                     let parts = message["content"].as_array().unwrap();
                     visual_content = Some(message["content"].clone());
-                    message["content"] = parts[0]["text"].clone();
+                    message["content"] = parts.last().unwrap()["text"].clone();
                 }
             }
             if local.is_some() {
@@ -2354,6 +2372,17 @@ pub(crate) async fn run_configured(
                     .and_then(|tokens| usize::try_from(tokens).ok())
                     .unwrap_or(8192);
                 let limit = (Profile::MESSAGE_BYTES * tokens / 4608).saturating_sub(overhead);
+                // A picture takes a token for every 32 × 32 pixels.
+                let pictures = visual_content
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .map_or(0, |parts| parts.len() - 1)
+                    + usize::from(image.is_some());
+                let side = session
+                    .borrow()
+                    .image_side
+                    .unwrap_or(crate::attachment::IMAGE_SIDE);
+                let limit = limit.saturating_sub(pictures * (side * side / 600) as usize);
                 trim(&mut messages, limit);
                 shorten_results(&mut messages, limit);
                 if size(&messages) > limit {

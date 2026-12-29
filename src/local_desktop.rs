@@ -715,6 +715,31 @@ pub(crate) fn calendar_times(result: &mut Value) {
     }
 }
 
+const GENERAL: &str = "Suggested local actions (optional): None needed for a general question. Answer in plain text from your knowledge without calling tools unless the user needs a live result.";
+
+/// A question beside a picture is about the picture; a request keeps its suggestions.
+pub(crate) fn picture_suggestions(hints: String, message: &Value) -> String {
+    let files = message["attachments"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let words = words(message["content"].as_str().unwrap_or_default());
+    let question = matches!(
+        words.first().map(String::as_str),
+        Some(
+            "what" | "what's" | "which" | "who" | "where" | "when" | "how" | "is" | "are" | "does"
+        )
+    );
+    if !crate::attachment::has_images(files) || !question && !hints.is_empty() && hints != GENERAL {
+        return hints;
+    }
+    let source = if files.iter().any(|file| file["recognized"].is_string()) {
+        "Answer in plain text without calling tools. Take words and numbers from the recognized text, and the rest from the picture."
+    } else {
+        "Answer in plain text from the attached picture without calling tools."
+    };
+    format!("Suggested local actions (optional): None needed. {source}")
+}
+
 pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value], documents: &[&str]) -> String {
     let tokens = words(&unquoted(prompt));
     let has = |choices: &[&str]| tokens.iter().any(|word| choices.contains(&word.as_str()));
@@ -799,7 +824,7 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value], documents: 
                 && named_read(prompt).is_none()
                 && !has(&["my", "our", "today", "tomorrow", "yesterday"])))
     {
-        return "Suggested local actions (optional): None needed for a general question. Answer in plain text from your knowledge without calling tools unless the user needs a live result.".into();
+        return GENERAL.into();
     }
     let mut hints = Vec::new();
     let mut offer = |name: &'static str, reason: &str| {
@@ -1200,6 +1225,19 @@ mod tests {
         ] {
             assert!(!self_contained(prompt), "{prompt}");
         }
+    }
+
+    #[test]
+    fn picture_questions_point_at_the_recognized_text() {
+        let hint = |prompt| {
+            let tools =
+                ["file_write", "search_settings"].map(|name| json!({"function": {"name": name}}));
+            let message = json!({"content": prompt,
+                "attachments": [{"jpeg": "", "recognized": "Night light 4000 K"}]});
+            picture_suggestions(suggestions(prompt, Task::Text, &tools, &[]), &message)
+        };
+        assert!(hint("How warm is the night light?").contains("recognized text"));
+        assert!(hint("Save this as a note").contains("file_write"));
     }
 
     #[test]

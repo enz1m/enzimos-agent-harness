@@ -138,10 +138,12 @@ and every 30 minutes. `command` can use the scratch directory with
   Prompts and steering messages have a 65,536 UTF-8 byte limit. An oversized
   message returns `prompt-too-long`.
   The optional `attachments` array accepts up to three entries, each with a
-  `name` and either `text` (4 KiB total) or `jpeg` (base64, at most 128 KiB
-  encoded and 768 pixels on either side). File loading and PDF text extraction
-  happen in the client. The active turn passes images to a vision model.
-  Later turns retain document text and image names as context.
+  `name` and either `text` (4 KiB total) or `jpeg` (base64, at most 192 KiB
+  encoded and 1536 pixels on either side). File loading and PDF text extraction
+  happen in the client. The active turn passes images to a vision model, reduced
+  to the size it reads quickly. For a local model, the on-device AI service adds
+  the text it recognizes in them. Later turns retain document text, recognized
+  text and image names as context.
   Supply the current approval_mode when Allow all is active and the current
   screenshots setting when enabled. If supplied, both settings must match.
   Events include turn and tool lifecycle, approval requests and resolutions, and

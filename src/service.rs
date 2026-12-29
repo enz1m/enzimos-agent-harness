@@ -1792,6 +1792,17 @@ impl Service {
                     {
                         return fail(crate::attachment::VISION_REQUIRED);
                     }
+                    let side = crate::local::Profile::image_side(&model, catalog.as_ref())
+                        .filter(|_| session.borrow().provider == "local");
+                    session.borrow_mut().shows_images(&model, side);
+                    let mut attachments = attachments;
+                    if side.is_some() {
+                        crate::attachment::recognize_images(&mut attachments).await;
+                    }
+                    crate::attachment::reduce_images(
+                        &mut attachments,
+                        side.unwrap_or(crate::attachment::IMAGE_SIDE),
+                    );
                     let context_tokens = catalog
                         .as_ref()
                         .and_then(|catalog| catalog["data"].as_array())
