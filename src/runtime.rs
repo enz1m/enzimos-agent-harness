@@ -2952,7 +2952,7 @@ mod transcript_tests {
             let prefix = static_prefix("lfm3-vl-2b", &[center.clone()], false, true, scratch).unwrap();
             assert_eq!(prefix["messages"][1], json!({"role":"user","content":""}));
             assert_eq!(prefix["tools"][0], center);
-            assert_eq!(prefix["chat_template_kwargs"]["enable_thinking"], true);
+            assert_eq!(prefix["chat_template_kwargs"]["enable_thinking"], false);
             let names: Vec<_> = prefix["tools"]
                 .as_array()
                 .unwrap()
