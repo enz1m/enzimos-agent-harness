@@ -25,6 +25,8 @@ parser.add_argument(
         "apps_everyday",
         "app_controls_dev",
         "app_controls_fresh",
+        "app_controls_v2_fresh",
+        "dates",
     ],
     default="dev",
 )

@@ -43,6 +43,11 @@ with tempfile.TemporaryDirectory() as tmp:
     Ok(reply["result"].clone())"""
         + text[end:]
     )
+    text = text.replace(
+        'chrono::Local::now().format("%A, %Y-%m-%d").to_string()',
+        'std::env::var("EVAL_DATE").ok().and_then(|day| day.parse::<chrono::NaiveDate>().ok())'
+        '.unwrap_or_else(|| chrono::Local::now().date_naive()).format("%A, %Y-%m-%d").to_string()',
+    )
     runtime.write_text(text + (here / "driver.rs").read_text())
     with (root / "src/mcp.rs").open("a") as out:
         if has_center_route and has_select_app_tools:

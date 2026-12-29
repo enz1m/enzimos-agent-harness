@@ -30,7 +30,9 @@ the stock catalog. Use `--split paraphrase` for the later frozen mix of direct
 answers, countdowns, settings and multi-step tasks. The frozen `--split duration`
 checks natural timer arguments and direct answers. Use `--split everyday`
 for the later frozen mix of questions, actions and compound tasks. Use
-`--split daily` for the fourth comparison with new questions and file requests. After inspecting a split,
+`--split daily` for the fourth comparison with new questions and file requests. Use
+`--split dates` for relative dates and weekdays with the full app catalog. It
+reads the day from `EVAL_DATE`, which `build.py` also passes to the driver. After inspecting a split,
 treat it as diagnostic for subsequent revisions and freeze a new set. Count unwanted
 calls independently of answer quality on the questions split. Report gains on
 the held-out splits and treat a dev-only gain as unconfirmed.
@@ -38,7 +40,7 @@ the held-out splits and treat a dev-only gain as unconfirmed.
 The local endpoint defaults to loopback port 18592. Override it with
 `--url`. Use `--only` with zero-based case numbers for debugging. Use a
 fresh process for each variant and keep the case order fixed. Inference is
-non-streaming with seed 42, a 192-token reply budget and six steps per turn.
+non-streaming with seed 42 unless `--seed` changes it, a 192-token reply budget and six steps per turn.
 The live system date affects calendar and download queries.
 
 ## Cloud comparison

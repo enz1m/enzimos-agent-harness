@@ -45,13 +45,16 @@ parser.add_argument(
         "app_controls_dev",
         "app_controls_fresh",
         "app_controls_v2_fresh",
+        "dates",
     ],
     default="dev",
 )
+parser.add_argument("--seed", type=int, default=42)
 args = parser.parse_args()
 split = importlib.import_module("cases" if args.split == "dev" else "cases_" + args.split)
 cases, stock_start, tools = split.cases, split.stock_start, split.tools
 catalog = getattr(split, "catalog", None)
+allowed = getattr(split, "allowed", {})
 archive = {}
 if args.replay:
     if not args.paired:
@@ -72,7 +75,7 @@ def infer(body):
             raise ValueError("use HTTPS for cloud")
         headers["Authorization"] = "Bearer " + os.environ["EVAL_API_KEY"]
     else:
-        body.update(seed=42)
+        body.update(seed=args.seed)
     req = urllib.request.Request(args.url, json.dumps(body).encode(), headers)
     with urllib.request.urlopen(req, timeout=300) as response:
         payload = json.load(response)
@@ -243,7 +246,9 @@ def run(drivers, index):
             seen.add(signature)
             log["calls"].append([name, actual])
             reply = {"error": True}
-            if position >= len(expected) or name != expected[position][0]:
+            if name in allowed:
+                reply = {"result": allowed[name]}
+            elif position >= len(expected) or name != expected[position][0]:
                 log["wrong"] = True
             elif matches(name, actual, expected[position][1]):
                 reply = {"result": expected[position][2]}
@@ -256,10 +261,12 @@ def run(drivers, index):
             final = data["messages"][-1]
             text = (final.get("content") or "") if final["role"] == "assistant" else ""
             log.update(seconds=round(time.monotonic() - start, 3), error=data["error"], answer=text)
+            # Models also write dates with special hyphens and spaces.
+            plain = re.sub("[\u00a0\u202f]", " ", re.sub("[\u2010-\u2015]", "-", text))
             log["success"] = bool(
                 not (data["error"] or rejected or log["malformed"] or log["wrong"])
                 and position == len(expected)
-                and re.search(answer, text, re.IGNORECASE)
+                and re.search(answer, plain, re.IGNORECASE)
             )
             if args.replay:
                 log["seconds"] = archive[index]["seconds"]

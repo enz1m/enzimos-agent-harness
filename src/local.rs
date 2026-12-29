@@ -214,6 +214,12 @@ impl Profile {
                 .is_some_and(|entry| entry["vision"] == true)
     }
 
+    /// Whether the model's template takes a system message after the question. The date
+    /// goes there, so the prompt before it stays reusable from day to day.
+    pub(crate) fn takes_late_system(model: &str) -> bool {
+        model.starts_with("lfm3")
+    }
+
     pub(crate) fn for_model(
         provider: &str,
         model: &str,
