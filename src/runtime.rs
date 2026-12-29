@@ -120,7 +120,7 @@ fn retain_server_tools(tools: &mut Vec<Value>) {
 }
 
 pub(crate) const TURN_SILENCE: Duration = Duration::from_secs(600);
-const NO_WORKSPACE: &str = "no workspace folder is configured; add one in Settings -> Assistant";
+const NO_WORKSPACE: &str = "No folder is chosen for this chat. Choose one in Settings › AI, or drop the file into the chat.";
 pub(crate) const ACTION_DECLINED: &str = "tool action declined or approval expired";
 const UNREADABLE_REPLY: &str =
     "I couldn't complete the next step, so I stopped. Try asking again in different words.";
@@ -1202,6 +1202,39 @@ fn attached_text_file(session: &Shared, path: &str) -> Option<Result<Value>> {
     found.or_else(|| exact.then(|| fail("attached file unavailable")))
 }
 
+/// The outcome of a folder tool in a chat that has no folder. A model that goes looking
+/// for a dropped file gets everything attached instead of an error.
+fn without_folder(session: &Shared, name: &str, arguments: &Value) -> Option<Result<Value>> {
+    let looks = matches!(name, "files_list" | "file_read" | "bash")
+        || (name == "command" && arguments["scratch"] != true);
+    if session.borrow().workspace.is_some()
+        || !(looks || matches!(name, "file_write" | "file_rename"))
+    {
+        return None;
+    }
+    let named = arguments["path"].as_str().filter(|_| name == "file_read");
+    if named.is_some_and(|path| attached_text_file(session, path).is_some()) {
+        return None;
+    }
+    let attached = session
+        .borrow()
+        .messages
+        .iter()
+        .filter_map(|message| message["attachments"].as_array())
+        .flatten()
+        .filter(|file| file["text"].is_string())
+        .map(|file| json!({"name": file["name"], "text": file["text"]}))
+        .collect::<Vec<_>>();
+    Some(if looks && !attached.is_empty() {
+        Ok(json!({
+            "note": "Nothing was run: this chat has no folder, only these attached files.",
+            "attached": attached,
+        }))
+    } else {
+        fail(NO_WORKSPACE)
+    })
+}
+
 async fn read_workspace_file(
     session: &Shared,
     call_id: &str,
@@ -1470,15 +1503,8 @@ pub(crate) async fn invoke(
     );
     let started = Instant::now();
     let outcome = async {
-        let requires_workspace = matches!(
-            name,
-            "files_list" | "file_read" | "file_write" | "file_rename" | "bash"
-        ) && !arguments_value["path"]
-            .as_str()
-            .is_some_and(|path| name == "file_read" && attached_text_file(session, path).is_some())
-            || (name == "command" && !flag("scratch"));
-        if requires_workspace && session.borrow().workspace.is_none() {
-            return fail(NO_WORKSPACE);
+        if let Some(outcome) = without_folder(session, name, &arguments_value) {
+            return outcome;
         }
         // A grant can never authorize an absolute or escaping path. Reject it
         // before asking, and recheck when opening the parent descriptor.
@@ -4176,12 +4202,22 @@ mod attachment_read_tests {
             read(&session, "attachment:2/README.md").await.unwrap_err().0,
             "attached file unavailable"
         );
-        for path in ["README.md", "./README.md", "/attachment/1/README.md", "attachment/1/README.md"] {
+        for path in ["README.md", "./README.md", "/attachment/1/README.md", "/home/user/Downloads/README.md"] {
             assert_eq!(read(&session, path).await.unwrap()["text"], "attached");
         }
-        for path in ["notes.md", "/home/user/Downloads/README.md", "../README.md", "/attachment/2/README.md"] {
-            assert_eq!(read(&session, path).await.unwrap_err().0, NO_WORKSPACE);
+        let look = |name, arguments| without_folder(&session, name, &arguments);
+        assert!(look("file_read", json!({"path": "README.md"})).is_none());
+        assert!(look("command", json!({"argv": ["ls"], "scratch": true})).is_none());
+        for (name, arguments) in [
+            ("file_read", json!({"path": "notes.md"})),
+            ("files_list", json!({})),
+            ("command", json!({"argv": ["cat", "README.md"]})),
+        ] {
+            assert_eq!(look(name, arguments).unwrap().unwrap()["attached"][0]["text"], "attached");
         }
+        assert_eq!(look("file_write", json!({"path": "a"})).unwrap().unwrap_err().0, NO_WORKSPACE);
+        session.borrow_mut().messages.clear();
+        assert_eq!(look("files_list", json!({})).unwrap().unwrap_err().0, NO_WORKSPACE);
     }
 
     #[tokio::test]

@@ -398,7 +398,7 @@ Answer briefly, from what the tools returned.";
 
 const NO_WORKSPACE_INSTRUCTIONS: &str = "You are the enzimOS assistant. No workspace folder is selected for this chat; \
 answer questions directly and use available app or web tools when helpful. \
-If the user asks to read, list, or edit local files, tell them they can add a workspace folder in Settings -> Assistant. \
+If the user asks to read, list, or edit local files, tell them they can choose a folder in Settings › AI or drop the file into the chat. \
 Answer briefly.";
 
 /// How an answer shows a card. The panel draws the block; everything else shows its lines.

@@ -1087,7 +1087,7 @@ fn session_works_without_workspace_folder() {
             tool_msg["content"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("no workspace folder")
+                .contains("No folder is chosen")
                 || tool_msg["content"]
                     .as_str()
                     .unwrap_or_default()
@@ -1231,7 +1231,7 @@ fn workspace_tools_refuse_without_prompt_when_no_workspace_is_set() {
                 .unwrap();
             let content = tool_msg["content"].as_str().unwrap_or_default();
             assert!(
-                content.contains("no workspace folder") || content.contains("tool-operation-unavailable"),
+                content.contains("No folder is chosen") || content.contains("tool-operation-unavailable"),
                 "unexpected tool error for command(scratch=false): {content}"
             );
         }
