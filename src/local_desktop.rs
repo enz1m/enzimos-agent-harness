@@ -732,7 +732,11 @@ pub(crate) fn picture_suggestions(hints: String, message: &Value) -> String {
     if !crate::attachment::has_images(files) || !question && !hints.is_empty() && hints != GENERAL {
         return hints;
     }
-    let source = if files.iter().any(|file| file["recognized"].is_string()) {
+    let source = if files.iter().any(|file| {
+        file["recognized"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty())
+    }) {
         "Answer in plain text without calling tools. Take words and numbers from the recognized text, and the rest from the picture."
     } else {
         "Answer in plain text from the attached picture without calling tools."

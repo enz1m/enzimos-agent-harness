@@ -15,6 +15,8 @@ const MAX_IMAGE: usize = 192 * 1024;
 const MAX_SIDE: u32 = 1536;
 /// The longer side of a picture unless the local model is quick enough for more.
 pub(crate) const IMAGE_SIDE: u32 = 1024;
+/// Enough for a picture without text, and quicker to read.
+const PHOTO_SIDE: u32 = 768;
 
 pub(crate) fn validate(value: Option<&Value>) -> Result<Vec<Value>> {
     let Some(value) = value else {
@@ -70,6 +72,11 @@ pub(crate) fn reduce_images(files: &mut [Value], side: u32) {
         side
     };
     for file in files {
+        let side = if side == IMAGE_SIDE && file["recognized"] == "" {
+            PHOTO_SIDE
+        } else {
+            side
+        };
         let Some(picture) = file["jpeg"]
             .as_str()
             .and_then(|encoded| STANDARD.decode(encoded).ok())
@@ -164,7 +171,7 @@ pub(crate) fn provider_message(message: &mut Value, active: bool, next_id: &mut 
             ));
         } else if let Some(encoded) = file["jpeg"].as_str() {
             text.push_str(&format!("\n\nAttached image: {name:?}"));
-            if let Some(recognized) = file["recognized"].as_str() {
+            if let Some(recognized) = file["recognized"].as_str().filter(|text| !text.is_empty()) {
                 text.push_str(&format!("\n\nText recognized in {name:?}:\n{recognized}"));
             }
             if active {
@@ -181,4 +188,31 @@ pub(crate) fn provider_message(message: &mut Value, active: bool, next_id: &mut 
         images.push(json!({"type": "text", "text": text}));
         json!(images)
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_picture_known_to_have_no_text_becomes_smaller() {
+        let mut jpeg = Vec::new();
+        JpegEncoder::new(&mut jpeg)
+            .encode_image(&image::RgbImage::new(1200, 900))
+            .unwrap();
+        let picture = json!({"jpeg": STANDARD.encode(jpeg)});
+        let side = |recognized: Option<&str>, side| {
+            let mut file = picture.clone();
+            if let Some(text) = recognized {
+                file["recognized"] = json!(text);
+            }
+            reduce_images(std::slice::from_mut(&mut file), side);
+            let bytes = STANDARD.decode(file["jpeg"].as_str().unwrap()).unwrap();
+            image::load_from_memory(&bytes).unwrap().width()
+        };
+        assert_eq!(side(Some(""), IMAGE_SIDE), 768);
+        assert_eq!(side(Some("Exit 12"), IMAGE_SIDE), 1024);
+        assert_eq!(side(None, IMAGE_SIDE), 1024);
+        assert_eq!(side(Some(""), MAX_SIDE), 1200);
+    }
 }

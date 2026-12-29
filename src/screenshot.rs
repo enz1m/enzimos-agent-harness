@@ -114,7 +114,10 @@ pub(crate) async fn capture(
     })
     .await
     .map_err(|_| unavailable())??;
-    if read && let Some(text) = crate::recognize::text(bytes, MAX_READ).await {
+    if read
+        && let Some(text) = crate::recognize::text(bytes, MAX_READ).await
+        && !text.is_empty()
+    {
         capture.description.push_str("\nText on it:\n");
         capture.description.push_str(&text);
     }

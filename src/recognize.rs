@@ -16,14 +16,14 @@ use zbus::{
 const SERVICE: &str = "dev.enzim.AI1";
 const PATH: &str = "/dev/enzim/AI1";
 
-/// The text in a PNG or JPEG, at most `limit` bytes. `None` when there is none, or when the
-/// service or its model is missing, busy or off.
+/// The text in a PNG or JPEG, at most `limit` bytes and empty when there is none. `None` when
+/// the service or its model is missing, busy or off.
 pub(crate) async fn text(picture: Vec<u8>, limit: usize) -> Option<String> {
     let text = tokio::time::timeout(Duration::from_secs(20), recognize(picture))
         .await
         .ok()??;
     let text = text.trim();
-    (!text.is_empty()).then(|| text[..text.floor_char_boundary(limit)].to_owned())
+    Some(text[..text.floor_char_boundary(limit)].to_owned())
 }
 
 /// The request ends with its connection, so a stopped turn stops it too.
