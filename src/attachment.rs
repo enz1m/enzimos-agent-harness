@@ -88,6 +88,16 @@ pub(crate) fn parse_reference(path: &str) -> Option<(usize, &str)> {
     (!name.is_empty()).then_some((index, name))
 }
 
+/// The number, if given, and file name of a reference a model spelled its own way,
+/// such as `/attachment/1/a.txt` or only `a.txt`.
+pub(crate) fn loose_reference(path: &str) -> (Option<usize>, &str) {
+    let path = path.trim_start_matches("./").trim_start_matches('/');
+    path.strip_prefix("attachment")
+        .and_then(|rest| rest.trim_start_matches([':', '/']).split_once('/'))
+        .and_then(|(id, name)| Some((Some(id.parse().ok()?), name)))
+        .unwrap_or((None, path))
+}
+
 pub(crate) fn provider_message(message: &mut Value, active: bool, next_id: &mut usize) {
     let Some(files) = message
         .as_object_mut()

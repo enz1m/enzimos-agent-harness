@@ -1151,13 +1151,19 @@ async fn approval(
 // Attachments use an explicit `attachment:<n>/<name>` reference so plain names always
 // address the workspace without shadowing root files.
 fn attached_text_file(session: &Shared, path: &str) -> Option<Result<Value>> {
-    if !path.starts_with(crate::attachment::REF_PREFIX) {
-        return None;
-    }
-    let Some((target_id, target_name)) = crate::attachment::parse_reference(path) else {
-        return Some(fail("attached file unavailable"));
-    };
     let state = session.borrow();
+    let exact = path.starts_with(crate::attachment::REF_PREFIX);
+    let (target_id, target_name) = if exact {
+        let Some((id, name)) = crate::attachment::parse_reference(path) else {
+            return Some(fail("attached file unavailable"));
+        };
+        (Some(id), name)
+    } else if state.workspace.is_none() {
+        crate::attachment::loose_reference(path)
+    } else {
+        return None;
+    };
+    let mut found = None;
     let mut id = 1usize;
     for message in &state.messages {
         let Some(files) = message["attachments"].as_array() else {
@@ -1170,13 +1176,14 @@ fn attached_text_file(session: &Shared, path: &str) -> Option<Result<Value>> {
             let Some(text) = file["text"].as_str() else {
                 continue;
             };
-            if id == target_id && name == target_name {
-                return Some(Ok(json!({"path": path, "text": text})));
+            // Without a number the newest file of that name is meant.
+            if target_id.is_none_or(|target| id == target) && name == target_name {
+                found = Some(Ok(json!({"path": path, "text": text})));
             }
             id = id.saturating_add(1);
         }
     }
-    Some(fail("attached file unavailable"))
+    found.or_else(|| exact.then(|| fail("attached file unavailable")))
 }
 
 async fn read_workspace_file(
@@ -1452,7 +1459,7 @@ pub(crate) async fn invoke(
             "files_list" | "file_read" | "file_write" | "file_rename" | "bash"
         ) && !arguments_value["path"]
             .as_str()
-            .is_some_and(|path| name == "file_read" && path.starts_with(crate::attachment::REF_PREFIX))
+            .is_some_and(|path| name == "file_read" && attached_text_file(session, path).is_some())
             || (name == "command" && !flag("scratch"));
         if requires_workspace && session.borrow().workspace.is_none() {
             return fail(NO_WORKSPACE);
@@ -3972,7 +3979,10 @@ mod attachment_read_tests {
             read(&session, "attachment:2/README.md").await.unwrap_err().0,
             "attached file unavailable"
         );
-        for path in ["README.md", "notes.md", "/home/user/Downloads/README.md", "../README.md"] {
+        for path in ["README.md", "./README.md", "/attachment/1/README.md", "attachment/1/README.md"] {
+            assert_eq!(read(&session, path).await.unwrap()["text"], "attached");
+        }
+        for path in ["notes.md", "/home/user/Downloads/README.md", "../README.md", "/attachment/2/README.md"] {
             assert_eq!(read(&session, path).await.unwrap_err().0, NO_WORKSPACE);
         }
     }
