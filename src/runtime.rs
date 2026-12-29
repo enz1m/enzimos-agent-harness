@@ -1878,7 +1878,7 @@ pub(crate) fn static_prefix(
     tools.extend(profile.tools);
     let guidance = if scratch { SCRATCH_INSTRUCTIONS } else { "" };
     let today = chrono::Local::now().format("%A, %Y-%m-%d").to_string();
-    let mut prefix = json!({"messages":[
+    let mut prefix = json!({"model":model,"messages":[
         system_message(&profile.instructions, has_center, center_overflow, &today, guidance),
         {"role":"user","content":""}
     ]});
@@ -1886,11 +1886,9 @@ pub(crate) fn static_prefix(
     Profile::sample(&mut prefix);
     let object = prefix.as_object_mut()?;
     object.retain(|key, _| matches!(key.as_str(), "messages" | "tools" | "chat_template_kwargs"));
-    // Leave space for the gateway envelope. Only the speculative copy may be shortened.
-    while prefix.to_string().len() > 7900 {
-        prefix["tools"].as_array_mut()?.pop()?;
-    }
-    Some(prefix)
+    prefix["public_prefix"] = json!(true);
+    // The gateway refuses larger warm-ups.
+    (prefix.to_string().len() <= 32_000).then_some(prefix)
 }
 
 fn messages_last_user(session: &Shared) -> Option<String> {
@@ -1949,6 +1947,7 @@ pub(crate) async fn run_configured(
         retain_server_tools(&mut tools);
     }
     let mut center_schemas = Vec::new();
+    let mut plain_prefix = None;
     let mut setting_read = None;
     let include_app_meta = !known_local || mcp.is_some_and(Mcp::has_center_overflow);
     if let Some(mcp) = mcp {
@@ -1969,6 +1968,15 @@ pub(crate) async fn run_configured(
             } else {
                 tools.push(tool.clone());
             }
+        }
+        if known_local && !server {
+            plain_prefix = static_prefix(
+                model,
+                &center_schemas,
+                include_app_meta,
+                session.borrow().workspace.is_some(),
+                session.borrow().scratch.is_some(),
+            );
         }
         center_schemas.extend(mcp.boosted_center_schemas(prompt));
     }
@@ -2206,6 +2214,14 @@ pub(crate) async fn run_configured(
             if known_local {
                 request["conversation_id"] = json!(session.borrow().id);
                 Profile::sample(&mut request);
+                // Lets the service keep the prepared prompt across a model unload.
+                // Skills, added tools and corrections make the prompt private.
+                if plain_prefix.as_ref().is_some_and(|plain| {
+                    plain["messages"][0] == request["messages"][0]
+                        && plain["tools"] == request["tools"]
+                }) {
+                    request["public_prefix"] = json!(true);
+                }
             }
             let inference = Instant::now();
             let message =
@@ -2575,6 +2591,7 @@ mod transcript_tests {
             let prefix = static_prefix("lfm3-vl-2b", &[center.clone()], false, true, scratch).unwrap();
             assert_eq!(prefix["messages"][1], json!({"role":"user","content":""}));
             assert_eq!(prefix["tools"][0], center);
+            assert_eq!(prefix["chat_template_kwargs"]["enable_thinking"], true);
             let names: Vec<_> = prefix["tools"]
                 .as_array()
                 .unwrap()
@@ -3342,6 +3359,57 @@ mod transcript_tests {
             std::fs::read_to_string(dir.path().join("new.txt")).unwrap(),
             "new"
         );
+    }
+
+    #[tokio::test]
+    async fn only_the_unchanged_desktop_prompt_is_marked_public() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new(
+            None,
+            "local",
+            "lfm3-vl-2b",
+            ApprovalMode::Ask,
+            Access::Off,
+            "default",
+        )
+        .unwrap();
+        let extensions = crate::extensions::Extensions::new(dir.path(), &json!({})).unwrap();
+        session.extensions = Some(Rc::new(extensions));
+        let session = Rc::new(RefCell::new(session));
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&requests);
+        let complete: Complete = Rc::new(move |body, _| {
+            seen.borrow_mut().push(body);
+            Box::pin(async { Ok(assistant("Dublin.", vec![])) })
+        });
+        let mcp = Mcp::new(json!({})).unwrap();
+        for skill in ["", "My private notes"] {
+            run_configured(
+                &session,
+                "What is the capital of Ireland?",
+                &complete,
+                Some(&mcp),
+                2,
+                TurnProfile {
+                    instructions: Some(skill),
+                    model: "lfm3-vl-2b",
+                    task: Task::Text,
+                    attachments: Vec::new(),
+                    replace: None,
+                    verified_desktop: false,
+                    context_tokens: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let requests = requests.borrow();
+        let prefix = static_prefix("lfm3-vl-2b", &[], false, false, false).unwrap();
+        assert_eq!(requests[0]["public_prefix"], true);
+        assert_eq!(requests[0]["messages"][0], prefix["messages"][0]);
+        assert_eq!(requests[0]["tools"], prefix["tools"]);
+        assert_eq!(requests[0]["chat_template_kwargs"], prefix["chat_template_kwargs"]);
+        assert!(requests[1].get("public_prefix").is_none());
     }
 
     // Recoverable path errors may guide the model; protected paths stay private.
