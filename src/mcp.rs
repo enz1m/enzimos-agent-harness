@@ -330,6 +330,16 @@ fn reads_only(function: &Value) -> bool {
     )
 }
 
+/// Looking comes before changing and deleting when not every function fits.
+/// The Center lists functions by name.
+fn offer_rank(function: &Value) -> u8 {
+    match function["risk"].as_str() {
+        _ if reads_only(function) => 0,
+        Some("mutating") => 1,
+        _ => 2,
+    }
+}
+
 impl Mcp {
     pub fn new(servers: Value) -> Result<Self> {
         if servers.as_object().is_some_and(|s| s.len() > 8) {
@@ -591,14 +601,15 @@ impl Mcp {
                 if let Some(id) = f["id"].as_str().filter(|id| !id.is_empty())
                     && seen_ids.insert(id.to_owned())
                 {
-                    func_ids.push(id.to_owned());
+                    func_ids.push((offer_rank(f), id.to_owned()));
                 }
             }
+            func_ids.sort_by_key(|(rank, _)| *rank);
             if func_ids.len() > MAX_FUNCTIONS_PER_APP {
                 overflow = true;
             }
             let mut functions = Vec::new();
-            for func_id in func_ids.into_iter().take(MAX_FUNCTIONS_PER_APP) {
+            for (_, func_id) in func_ids.into_iter().take(MAX_FUNCTIONS_PER_APP) {
                 let reply = client
                     .request(
                         "tools/call",
@@ -991,7 +1002,8 @@ impl Mcp {
     }
 }
 
-const MAX_DIRECT_APP_FUNCTIONS: usize = 32;
+// Holds every function of the installed core apps, so one prompt prefix serves all requests.
+const MAX_DIRECT_APP_FUNCTIONS: usize = 40;
 const MAX_FUNCTIONS_PER_APP: usize = 8;
 const MAX_BOOST_APP_FUNCTIONS: usize = 8;
 const MAX_TOOL_DESCRIPTION_BYTES: usize = 96;
