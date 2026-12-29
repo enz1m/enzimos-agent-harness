@@ -1658,7 +1658,7 @@ impl Service {
             tokio::task::spawn_local(async move {
                 let local = session.borrow().provider == "local";
                 // One deadline and cancellation owner covers discovery and execution.
-                let work = async {
+                let work = Box::pin(async {
                     let selected = request.get("skills").cloned().unwrap_or(json!([]));
                     let selected = selected
                         .as_array()
@@ -1835,13 +1835,14 @@ impl Service {
                             error
                         }
                     })
-                };
+                });
                 if agent.is_some() {
                     return work.await;
                 }
-                tokio::time::timeout(Duration::from_secs(600), work)
+                let heard = || session.borrow().last_event;
+                crate::provider::unless_silent(runtime::TURN_SILENCE, heard, work)
                     .await
-                    .unwrap_or_else(|_| fail(crate::provider::PROVIDER_TIMEOUT))
+                    .unwrap_or_else(|| fail(crate::provider::PROVIDER_TIMEOUT))
                     .map_err(|error| {
                         if !local && error.0 == crate::provider::PROVIDER_TIMEOUT {
                             ToolError(crate::provider::ONLINE_PROVIDER_TIMEOUT.into())

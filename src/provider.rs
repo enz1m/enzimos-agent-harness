@@ -33,6 +33,25 @@ pub(crate) const PROVIDER_UNAVAILABLE: &str = "provider-unavailable";
 pub(crate) const PROVIDER_CONTEXT_LIMIT: &str = "provider-context-limit";
 
 const LIMIT: usize = 2 * 1024 * 1024;
+const REPLY_SILENCE: Duration = Duration::from_secs(180);
+
+/// Runs `work` for as long as `heard` keeps moving, or returns nothing once it is `limit` old.
+pub(crate) async fn unless_silent<T>(
+    limit: Duration,
+    heard: impl Fn() -> tokio::time::Instant,
+    mut work: std::pin::Pin<Box<impl Future<Output = T>>>,
+) -> Option<T> {
+    let started = tokio::time::Instant::now();
+    loop {
+        let end = heard().max(started) + limit;
+        if let Ok(done) = tokio::time::timeout_at(end, &mut work).await {
+            return Some(done);
+        }
+        if heard() + limit <= end {
+            return None;
+        }
+    }
+}
 
 // The local inference service's refusals that the user can act on, from
 // its status and `error` body. The gateway also serves online providers, so
@@ -149,7 +168,7 @@ pub async fn read_body_with<R: tokio::io::AsyncBufRead + Unpin>(
         if !transfer.eq_ignore_ascii_case("chunked") || headers.contains_key("content-length") {
             return fail("unsupported transfer encoding");
         }
-        for _ in 0..4096 {
+        loop {
             let mut line = Vec::new();
             read_line(reader, &mut line, 128)
                 .await
@@ -189,7 +208,6 @@ pub async fn read_body_with<R: tokio::io::AsyncBufRead + Unpin>(
             }
             sink(&piece)?;
         }
-        return fail("chunk count exceeds limit");
     }
     if let Some(length) = headers.get("content-length") {
         let length = length.parse::<usize>().map_err(|_| invalid())?;
@@ -554,6 +572,7 @@ impl Gateway {
         if raw.len() > LIMIT {
             return fail("provider request exceeds limit");
         }
+        let heard = std::cell::Cell::new(tokio::time::Instant::now());
         let exchange = async {
             let stream = self.connect().await?;
             let (reader, mut writer) = stream.into_split();
@@ -592,6 +611,7 @@ impl Gateway {
             if streamed {
                 let mut assembler = Assembler::new(local);
                 read_body_with(&mut reader, &headers, LIMIT, &mut |bytes| {
+                    heard.set(tokio::time::Instant::now());
                     let (reasoning, content) = assembler.feed(bytes)?;
                     if !reasoning.is_empty() {
                         delta("reasoning", &reasoning);
@@ -615,9 +635,9 @@ impl Gateway {
                 .cloned()
                 .ok_or_else(|| ToolError("invalid provider response".into()))
         };
-        tokio::time::timeout(Duration::from_secs(180), exchange)
+        unless_silent(REPLY_SILENCE, || heard.get(), Box::pin(exchange))
             .await
-            .map_err(|_| ToolError(PROVIDER_TIMEOUT.into()))?
+            .ok_or_else(|| ToolError(PROVIDER_TIMEOUT.into()))?
             .map_err(|error| match error.0.as_str() {
                 IMAGE_REJECTED
                 | GATEWAY_UNAVAILABLE
@@ -726,6 +746,22 @@ mod tests {
         let mut skipping = Assembler::default();
         let gap = chunk(json!({"tool_calls": [{"index": 1, "id": "c2"}]}));
         assert!(skipping.feed(gap.as_bytes()).is_err());
+    }
+
+    #[tokio::test]
+    async fn only_silence_ends_work_that_keeps_answering() {
+        let step = Duration::from_millis(40);
+        for (parts, pause, finished) in [(6, step / 2, true), (1, step * 5, false)] {
+            let heard = std::cell::Cell::new(tokio::time::Instant::now());
+            let work = async {
+                for _ in 0..parts {
+                    tokio::time::sleep(pause).await;
+                    heard.set(tokio::time::Instant::now());
+                }
+            };
+            let done = unless_silent(step * 2, || heard.get(), Box::pin(work)).await;
+            assert_eq!(done.is_some(), finished);
+        }
     }
 
     #[tokio::test]

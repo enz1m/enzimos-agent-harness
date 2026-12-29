@@ -119,6 +119,7 @@ fn retain_server_tools(tools: &mut Vec<Value>) {
     tools.retain(|tool| tool["function"]["name"] == "local_time");
 }
 
+pub(crate) const TURN_SILENCE: Duration = Duration::from_secs(600);
 const NO_WORKSPACE: &str = "no workspace folder is configured; add one in Settings -> Assistant";
 pub(crate) const ACTION_DECLINED: &str = "tool action declined or approval expired";
 const UNREADABLE_REPLY: &str =
@@ -740,6 +741,8 @@ pub struct Session {
     pub(crate) extensions: Option<Rc<crate::extensions::Extensions>>,
     pub messages: Vec<Value>,
     pub(crate) last_turn_revision: Option<u64>,
+    /// A turn ends after a long silence, not after a total time.
+    pub(crate) last_event: tokio::time::Instant,
     pub(crate) interrupted: Option<crate::service::InterruptedTurn>,
     /// What the turn being retried had already done, until the turn begins.
     pub(crate) resumed: Option<Vec<Value>>,
@@ -809,6 +812,7 @@ impl Session {
             center_client: None,
             model_gateway: None,
             last_turn_revision: None,
+            last_event: tokio::time::Instant::now(),
             interrupted: None,
             resumed: None,
             events: VecDeque::new(),
@@ -832,6 +836,7 @@ impl Session {
     }
 
     pub fn emit(&mut self, kind: &str, values: Value) -> Value {
+        self.last_event = tokio::time::Instant::now();
         self.sequence += 1;
         let mut event = json!({"schema_version": 1, "sequence": self.sequence, "session_id": self.id, "turn_id": self.turn_id, "type": kind});
         if let Value::Object(extra) = values {
@@ -2159,7 +2164,7 @@ pub(crate) async fn run_configured(
         verified_desktop,
     )?;
     let mut incomplete = false;
-    let steps = async {
+    let steps = Box::pin(async {
         let mut task = task;
         let mut seen = HashSet::new();
         let mut image: Option<Value> = None;
@@ -2907,10 +2912,11 @@ pub(crate) async fn run_configured(
         }
         incomplete = true;
         fail("turn step budget exceeded")
-    };
-    let result = tokio::time::timeout(Duration::from_secs(600), steps)
-        .await
-        .unwrap_or_else(|_| fail("turn deadline exceeded"));
+    });
+    let result =
+        crate::provider::unless_silent(TURN_SILENCE, || session.borrow().last_event, steps)
+            .await
+            .unwrap_or_else(|| fail("turn deadline exceeded"));
     guard.finished = true;
     let status = if result.is_ok() {
         "completed"
