@@ -349,6 +349,7 @@ impl Workspace {
         );
         let c_temp = CString::new(temporary.as_str()).unwrap();
         let failed = || ToolError("workspace write failed".into());
+        let mut published = false;
         let mut exchanged = false;
         let result = (|| -> Result<()> {
             let mut file = File::from(
@@ -393,6 +394,7 @@ impl Workspace {
                     return Err(failed());
                 }
             }
+            published = true;
             if unsafe { libc::fsync(parent.as_raw_fd()) } != 0 {
                 return Err(failed());
             }
@@ -401,7 +403,19 @@ impl Workspace {
         if !exchanged {
             unsafe { libc::unlinkat(parent.as_raw_fd(), c_temp.as_ptr(), 0) };
         }
-        result?;
+        // Publication can precede a directory sync error. Check the target
+        // once under the writer lock without turning a failed sync into success.
+        if let Err(error) = result {
+            if published || exchanged {
+                let observed = match read_at(&parent, &name) {
+                    Ok((_, current)) if current["text"] == text => "Requested text is present. Do not write it again.",
+                    Ok(_) => "The text differs. Review the file before any further edit.",
+                    Err(_) => "The target could not be verified.",
+                };
+                return fail(&format!("{} {observed}", error.0));
+            }
+            return Err(error);
+        }
         let backup = exchanged.then(|| {
             Path::new(relative)
                 .with_file_name(&temporary)

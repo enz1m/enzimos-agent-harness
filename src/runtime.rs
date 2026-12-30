@@ -2261,7 +2261,7 @@ pub(crate) async fn run_configured(
         let mut setting_search_incomplete = false;
         let mut evidence = Evidence::default();
         let mut setting_call = None;
-        let mut correction = None;
+        let mut correction: Option<&'static str> = None;
         let mut corrected = false;
         let mut unreadable = 0;
         for step in 0..max_steps {
@@ -2412,9 +2412,7 @@ pub(crate) async fn run_configured(
             if let Some(action) = &asked_correction {
                 // A transient instruction, never a fabricated user or tool message. It
                 // stays behind the question, so the prompt before it can be reused.
-                let correction = format!(
-                    "You did not {action}. If requested, call the tool or say you did not perform the action. Do not claim success without a successful tool result."
-                );
+                let correction = evidence.correction(action);
                 if let Some(late) = &mut late_system {
                     late.push_str(&format!("\n{correction}"));
                 } else if let Some(last) = messages.last_mut()
@@ -2524,7 +2522,7 @@ pub(crate) async fn run_configured(
                         if let Some((proof, pending)) = &draft {
                             let mut pending = pending.borrow_mut();
                             pending.push_str(text);
-                            if let Some(end) = pending.rfind(['.', '!', '?', '\n'])
+                            if let Some(end) = pending.rfind(['!', '?', '\n']).max(pending.rfind(". "))
                                 && proof.unconfirmed(&pending[..=end]).is_none()
                             {
                                 let accepted: String = pending.drain(..=end).collect();
@@ -2633,8 +2631,11 @@ pub(crate) async fn run_configured(
                     correction = Some(action);
                     continue;
                 }
-                message["content"] =
-                    json!(format!("I couldn't confirm that I was able to {action}."));
+                message["content"] = json!(if action == "send a message" {
+                    "I couldn't confirm delivery.".to_owned()
+                } else {
+                    format!("I couldn't confirm that I was able to {action}.")
+                });
             }
             // Validate every call ID before recording the batch so each call can receive a result.
             let mut ids = Vec::new();
@@ -2849,6 +2850,7 @@ pub(crate) async fn run_configured(
                             .any(|row| row["id"].is_string() && row.get("value").is_none())
                     });
                 }
+                evidence.attempt(name.unwrap_or_default());
                 let declined = result
                     .as_ref()
                     .is_err_and(|error| error.0 == ACTION_DECLINED);
