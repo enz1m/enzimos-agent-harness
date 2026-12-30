@@ -2104,6 +2104,13 @@ fn messages_last_user(session: &Shared) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn last_called(messages: &[Value]) -> Option<&str> {
+    messages
+        .iter()
+        .rev()
+        .find_map(|message| message["tool_calls"][0]["function"]["name"].as_str())
+}
+
 pub(crate) async fn run_configured(
     session: &Shared,
     prompt: &str,
@@ -2181,7 +2188,8 @@ pub(crate) async fn run_configured(
                 session.borrow().scratch.is_some(),
             );
         }
-        boosted_schemas = mcp.boosted_center_schemas(prompt);
+        boosted_schemas =
+            mcp.boosted_center_schemas(prompt, last_called(&session.borrow().messages));
     }
     retain_available_tools(
         &mut tools,
@@ -2336,9 +2344,15 @@ pub(crate) async fn run_configured(
             }
             let active_user = messages.iter().rposition(|m| m["role"] == "user");
             // Keep the template's system and tool prefix reusable. Never persist hints in history.
-            let suggest = |message: &Value| {
+            let suggest = |i: usize| {
+                let message = &messages[i];
+                let mut request = message["content"].as_str().unwrap_or_default().to_owned();
+                // "Add a title" right after a recording is about that video.
+                if last_called(&messages[..i]).is_some_and(|name| name.starts_with("recorder_")) {
+                    request.push_str(" (video)");
+                }
                 local_desktop::suggestions(
-                    message["content"].as_str().unwrap_or_default(),
+                    &request,
                     task,
                     &tools,
                     &crate::attachment::documents(message).collect::<Vec<_>>(),
@@ -2350,7 +2364,7 @@ pub(crate) async fn run_configured(
                 && provider == "local"
             {
                 let mut hints = if known_local {
-                    suggest(&messages[i])
+                    suggest(i)
                 } else {
                     String::new()
                 };
@@ -2363,7 +2377,7 @@ pub(crate) async fn run_configured(
                 let mut hinted = Vec::new();
                 if let Some(i) = earlier_picture {
                     let sent =
-                        local_desktop::picture_suggestions(suggest(&messages[i]), &messages[i]);
+                        local_desktop::picture_suggestions(suggest(i), &messages[i]);
                     hinted.push((i, sent));
                     hints = local_desktop::earlier_picture_suggestions(hints);
                 } else {
@@ -2674,7 +2688,8 @@ pub(crate) async fn run_configured(
                     if matches!(name, "mail_search" | "mail_search_messages") {
                         return local_repair::sender_query(&prompt, supplied.as_ref()?);
                     }
-                    local_repair::arguments(name, &prompt, setting_call.as_ref())
+                    local_repair::recording(name, &prompt, supplied.as_ref().unwrap_or(&Value::Null))
+                        .or_else(|| local_repair::arguments(name, &prompt, setting_call.as_ref()))
                 });
                 let mut result = match (name, repaired.or(supplied)) {
                     (Some(name), Some(Value::Object(mut arguments))) => {

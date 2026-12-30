@@ -62,6 +62,7 @@ impl Evidence {
                 self.completed.insert("save a note");
                 "write a file"
             }
+            "recorder_export_video" if result["state"] == "done" => "write a file",
             _ => return,
         };
         self.completed.insert(action);
@@ -241,5 +242,11 @@ mod tests {
         assert!(state.unconfirmed("I saved the note.").is_some());
         state.record("file_write", &Map::new(), &json!({"bytes":3}));
         assert_eq!(state.unconfirmed("I saved the note."), None);
+        let exported = |state: &str| json!({"state":state});
+        let mut state = Evidence::default();
+        state.record("recorder_export_video", &Map::new(), &exported("running"));
+        assert!(state.unconfirmed("The file has been saved.").is_some());
+        state.record("recorder_export_video", &Map::new(), &exported("done"));
+        assert_eq!(state.unconfirmed("The file has been saved."), None);
     }
 }

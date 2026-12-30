@@ -379,7 +379,8 @@ impl Mcp {
         self.center_overflow.get()
     }
 
-    pub(crate) fn boosted_center_schemas(&self, prompt: &str) -> Vec<Value> {
+    /// `recent` is the function called last, whose app the person may still mean by "it".
+    pub(crate) fn boosted_center_schemas(&self, prompt: &str, recent: Option<&str>) -> Vec<Value> {
         let overflow = self.center_overflow_tools.borrow();
         if overflow.is_empty() {
             return Vec::new();
@@ -390,7 +391,12 @@ impl Mcp {
         }
         overflow
             .iter()
-            .filter(|tool| prompt_matches_app_slug(&tool.slug, &words))
+            .filter(|tool| {
+                prompt_matches_app_slug(&tool.slug, &words)
+                    || recent
+                        .and_then(|name| name.strip_prefix(tool.slug.as_str()))
+                        .is_some_and(|rest| rest.starts_with('_'))
+            })
             .take(MAX_BOOST_APP_FUNCTIONS)
             .map(|tool| tool.schema.clone())
             .collect()
@@ -1075,6 +1081,10 @@ fn app_boost_keywords(slug: &str) -> &'static [&'static str] {
             "photo", "photos", "picture", "pictures", "image", "images", "gallery", "album",
             "albums",
         ],
+        "recorder" => &[
+            "studio", "record", "recording", "recordings", "screencast", "video", "videos", "clip",
+            "clips", "captions", "subtitles", "zoom", "zooms", "trim", "export",
+        ],
         "text" => &["note", "notes", "text", "document", "documents", "append", "editor"],
         "weather" => &["weather", "forecast", "temperature", "rain", "humidity", "wind"],
         "calculator" => &["calculator", "calculate", "compute", "math", "equation"],
@@ -1235,6 +1245,11 @@ fn camel_to_snake(segment: &str) -> String {
 }
 
 fn app_slug(app_id: &str) -> String {
+    // The local model writes "studio_" twice, and the engine then settles for a
+    // valid name that begins with "st", such as stop_recording.
+    if app_id == "dev.enzim.Studio" {
+        return "recorder".into();
+    }
     camel_to_snake(app_id.rsplit('.').next().unwrap_or(app_id))
 }
 
@@ -2084,7 +2099,7 @@ fn round_robin_selection_gives_every_app_core_tools_and_boost_is_additive() {
     // Additive keyword boost adds matching app's overflow tools without removing baseline tools.
     let mcp = Mcp::new(json!({})).unwrap();
     mcp.center_overflow_tools.replace(overflow_tools);
-    let weather_boost = mcp.boosted_center_schemas("What is the weather forecast tomorrow?");
+    let weather_boost = mcp.boosted_center_schemas("What is the weather forecast tomorrow?", None);
     assert!(!weather_boost.is_empty());
     assert!(weather_boost.len() <= MAX_BOOST_APP_FUNCTIONS);
     assert!(
@@ -2092,7 +2107,9 @@ fn round_robin_selection_gives_every_app_core_tools_and_boost_is_additive() {
             .iter()
             .all(|s| s["function"]["name"].as_str().unwrap().starts_with("weather_"))
     );
-    assert!(mcp.boosted_center_schemas("Hello there!").is_empty());
+    assert!(mcp.boosted_center_schemas("Hello there!", None).is_empty());
+    let follow_up = mcp.boosted_center_schemas("Make it warmer", Some("weather_fn_1"));
+    assert_eq!(follow_up, weather_boost);
 }
 
 #[test]

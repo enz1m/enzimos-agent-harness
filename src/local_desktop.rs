@@ -145,6 +145,13 @@ const OBJECTS: &[&str] = &[
     "link",
 ];
 
+// What Studio does to a recording that is already there.
+const IMPROVEMENTS: &[&str] = &[
+    "better", "nicer", "improve", "polish", "shorten", "shorter", "trim", "cut", "zoom",
+    "zooms", "captions", "caption", "subtitles", "pauses", "silence", "ums", "music", "title",
+    "vertical", "tall", "square",
+];
+
 // Device state that a question can ask about.
 const DEVICE: &[&str] = &[
     "battery",
@@ -221,7 +228,7 @@ fn unquoted(prompt: &str) -> String {
     out
 }
 
-fn words(text: &str) -> Vec<String> {
+pub(crate) fn words(text: &str) -> Vec<String> {
     text.split_whitespace()
         .map(|word| {
             word.trim_matches(|c: char| !c.is_alphanumeric())
@@ -470,7 +477,7 @@ pub(crate) fn timer_arguments(prompt: &str) -> Option<Value> {
     literal_timer(prompt).map(|seconds| json!({"seconds":seconds}))
 }
 
-fn duration_unit(word: &str) -> Option<u64> {
+pub(crate) fn duration_unit(word: &str) -> Option<u64> {
     match word {
         "second" | "seconds" | "sec" | "secs" => Some(1),
         "minute" | "minutes" | "min" | "mins" => Some(60),
@@ -988,6 +995,25 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value], documents: 
         }
         None => {}
     }
+    // The newest recording is what Studio works on when none is named.
+    let clip = has(&["recording", "recordings", "video", "videos", "screencast", "clip"]);
+    if has(&["record", "screencast"]) && has(&["screen", "desktop", "window", "video", "screencast"])
+        || (clip && has(&["start"]))
+    {
+        offer("recorder_start_recording", "asks what to record");
+    }
+    if clip && has(&["stop", "finish"]) {
+        offer("recorder_stop_recording", "ends the running recording");
+    }
+    if clip && has(&["undo", "revert"]) {
+        offer("recorder_undo_edits", "takes back the last edit");
+    }
+    if (clip && has(IMPROVEMENTS)) || has(&["subtitles"]) {
+        offer("recorder_improve_video", "edits the newest recording");
+    }
+    if clip && has(&["export", "mp4", "gif", "webm", "save"]) {
+        offer("recorder_export_video", "writes the finished file");
+    }
     if weather {
         offer("weather_selected_forecast", "live forecast");
     }
@@ -1225,6 +1251,28 @@ mod tests {
             write_targets("Read a.txt and b.txt, then write c.txt with both"),
             ["c.txt"]
         );
+    }
+
+    #[test]
+    fn requests_about_recordings_suggest_the_matching_studio_function() {
+        let tools = ["start_recording", "stop_recording", "undo_edits", "improve_video", "export_video"]
+            .map(|name| json!({"function":{"name":format!("recorder_{name}")}}));
+        for (prompt, wanted) in [
+            ("Record my screen", &["start_recording"][..]),
+            ("Stop the recording", &["stop_recording"]),
+            ("Make my last recording look better", &["improve_video"]),
+            ("Add captions to my video and export it", &["improve_video", "export_video"]),
+            ("Undo the last edit of my video", &["undo_edits"]),
+            ("Record the meeting in my calendar", &[]),
+        ] {
+            let hints = suggestions(prompt, Task::Files, &tools, &[]);
+            let found: Vec<_> = hints
+                .split("recorder_")
+                .skip(1)
+                .filter_map(|hint| hint.split(' ').next())
+                .collect();
+            assert_eq!(found, wanted, "{prompt}");
+        }
     }
 
     #[test]

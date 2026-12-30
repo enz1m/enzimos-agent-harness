@@ -194,6 +194,95 @@ pub(crate) fn sender_query(prompt: &str, supplied: &Value) -> Option<Value> {
     Some(json!({"query":first}))
 }
 
+// The model fills in every field of a function. For a video that means made-up
+// titles, lengths and cuts, so only what the person said stays.
+pub(crate) fn recording(name: &str, prompt: &str, supplied: &Value) -> Option<Value> {
+    if !name.starts_with("recorder_") {
+        return None;
+    }
+    let words = local_desktop::words(prompt);
+    let has = |choices: &[&str]| words.iter().any(|word| choices.contains(&word.as_str()));
+    let number = |word: &str| match word {
+        "a" | "an" | "one" => Some(1.),
+        _ => word.parse::<f64>().ok(),
+    };
+    let lengths: Vec<_> = words
+        .windows(2)
+        .filter_map(|pair| {
+            let unit = u32::try_from(local_desktop::duration_unit(&pair[1])?).ok()?;
+            Some(number(&pair[0])? * f64::from(unit))
+        })
+        .collect();
+    let said = |value: &Value| {
+        value.as_f64().is_some_and(|value| {
+            lengths.contains(&value) || words.iter().any(|word| word.parse() == Ok(value))
+        })
+    };
+    let lower = prompt.to_lowercase();
+    let part = has(&["cut", "remove", "delete", "skip"])
+        && has(&["first", "from", "between", "start", "beginning"]);
+    let mut arguments = supplied.as_object()?.clone();
+    arguments.retain(|field, value| match field.as_str() {
+        "title" | "end_title" => value.as_str().is_some_and(|title| {
+            !title.trim().is_empty() && lower.contains(&title.trim().to_lowercase())
+        }),
+        "recording" => !matches!(
+            value.as_str().map(str::to_lowercase).as_deref(),
+            None | Some("" | "true" | "false" | "none" | "null")
+        ),
+        "seconds" | "only_for_seconds" | "size" | "rate" => said(value),
+        "cut_from" => part && (said(value) || *value == json!(0)),
+        "cut_to" => part && said(value),
+        "shape" => has(&[
+            "tall", "vertical", "portrait", "phone", "phones", "square", "wide", "landscape",
+        ]),
+        _ => true,
+    });
+    // With nothing named, Studio does what suits most recordings.
+    if let Some(Value::Array(make)) = arguments.get_mut("make") {
+        make.retain(|step| {
+            has(match step.as_str().unwrap_or_default() {
+                "shorter" if lengths.is_empty() => &["shorter", "shorten", "tighten"],
+                "zoom_on_clicks" => &["zoom", "zooms"],
+                "captions" => &["captions", "caption", "subtitles"],
+                "trim_ends" => &["trim", "ends"],
+                "remove_pauses" => &["pauses", "silence", "silences"],
+                "remove_ums" => &["ums", "filler", "fillers"],
+                "even_sound" | "clean_voice" => &["sound", "voice", "noise", "audio", "volume"],
+                "music" => &["music"],
+                "part_titles" => &["titles", "chapters", "parts"],
+                _ => &[],
+            })
+        });
+        if make.is_empty() {
+            arguments.remove("make");
+        }
+    }
+    if !has(&["end", "ending", "after"])
+        && let Some(title) = arguments.remove("end_title")
+    {
+        arguments.entry("title").or_insert(title);
+    }
+    if name == "recorder_export_video"
+        && let Some(size) = words.iter().find_map(|word| match word.as_str() {
+            "4k" => Some(2160),
+            _ => word.strip_suffix('p')?.parse::<u32>().ok(),
+        })
+    {
+        arguments.insert("size".into(), json!(size));
+    }
+    if !arguments.contains_key("cut_to") {
+        arguments.remove("cut_from");
+        if name == "recorder_improve_video"
+            && let [length] = lengths[..]
+            && has(&["shorten", "shorter", "long", "cut", "trim"])
+        {
+            arguments.insert("seconds".into(), json!(length));
+        }
+    }
+    Some(Value::Object(arguments))
+}
+
 pub(crate) fn arguments(name: &str, prompt: &str, setting: Option<&Value>) -> Option<Value> {
     match name {
         "start_timer" | "desktop_timer" => local_desktop::timer_arguments(prompt),
@@ -206,6 +295,36 @@ pub(crate) fn arguments(name: &str, prompt: &str, setting: Option<&Value>) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_video_gets_only_what_the_person_said() {
+        let filled = json!({"cut_from": 0, "cut_to": 30, "end_title": "Shortened", "make": ["shorter"],
+            "recording": "true", "seconds": 5, "shape": "wide", "title": "Soup"});
+        for (prompt, wanted) in [
+            ("Make my video better", json!({})),
+            ("Make my video shorter", json!({"make": ["shorter"]})),
+            (
+                "Shorten my last video to 30 seconds",
+                json!({"seconds": 30.0}),
+            ),
+            (
+                "Cut out the first 30 seconds of my video",
+                json!({"cut_from": 0, "cut_to": 30}),
+            ),
+            (
+                "Add the title Soup and make it tall",
+                json!({"shape": "wide", "title": "Soup"}),
+            ),
+        ] {
+            let kept = recording("recorder_improve_video", prompt, &filled);
+            assert_eq!(kept, Some(wanted), "{prompt}");
+        }
+        assert_eq!(
+            recording("recorder_export_video", "Save it in 720p", &json!({"size": 480})),
+            Some(json!({"size": 720}))
+        );
+        assert_eq!(recording("mail_search", "Find it", &filled), None);
+    }
 
     #[test]
     fn separate_sender_from_the_following_read_instruction() {
