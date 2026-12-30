@@ -587,6 +587,9 @@ fn event_date(prompt: &str, today: NaiveDate) -> Option<NaiveDate> {
     {
         return None;
     }
+    let past = words
+        .iter()
+        .any(|w| matches!(w.as_str(), "did" | "was" | "were" | "had"));
     let day = |i: Option<usize>| {
         words
             .get(i?)?
@@ -600,10 +603,20 @@ fn event_date(prompt: &str, today: NaiveDate) -> Option<NaiveDate> {
                 .then(|| today.iter_days().skip(1).find(|d| d.weekday() == weekday))?;
         }
         let month = word.parse::<Month>().ok()?.number_from_month();
-        let day = day(i.checked_sub(1)).or_else(|| day(Some(i + 1)))?;
-        (0..2)
-            .filter_map(|year| NaiveDate::from_ymd_opt(today.year() + year, month, day))
-            .find(|date| *date >= today)
+        let (day, end) = match day(i.checked_sub(1)).filter(|d| *d <= 31) {
+            Some(day) => (day, i),
+            None => (day(Some(i + 1))?, i + 1),
+        };
+        if let Some(year) = words.get(end + 1).filter(|w| w.len() == 4)
+            && let Ok(year) = year.parse()
+        {
+            return NaiveDate::from_ymd_opt(year, month, day);
+        }
+        let step = if past { -1 } else { 1 };
+        // Leap days can be eight years apart across a century.
+        (0..=8)
+            .filter_map(|n| NaiveDate::from_ymd_opt(today.year() + step * n, month, day))
+            .find(|date| if past { *date < today } else { *date >= today })
     });
     named.or_else(|| {
         let i = words
@@ -883,7 +896,12 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value], documents: 
     let timer = has(&["timer", "countdown"])
         || (has(&["time", "count"]) && literal_timer(prompt).is_some());
     let calculated = timer && has(&["start", "set"]) && has(&["that", "result", "many"]);
+    let today = chrono::Local::now().date_naive();
+    let date = event_date(prompt, today);
+    let dated = date.is_some() && tokens.iter().any(|word| word.parse::<Month>().is_ok());
+    let personal_day = dated && has(&["i", "my", "we", "our"]);
     if !status
+        && !personal_day
         && !mail
         && !save_note
         && !calculated
@@ -1020,13 +1038,14 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value], documents: 
     if url {
         offer("web_fetch", "read the page at that address");
     }
-    if has(&["calendar", "event"]) && has(&["add", "create", "schedule", "put"]) {
-        let date = event_date(prompt, chrono::Local::now().date_naive());
+    if (dated || has(&["calendar", "event"])) && has(&["add", "create", "schedule", "put"]) {
         let reason = date.map_or_else(|| "a new event".into(), |date| format!("date={date}"));
         offer("calendar_create_event", &reason);
     }
-    if has(&["calendar", "scheduled"]) && !has(&["launch", "open", "bring", "add", "create"]) {
-        let day = asked_day(prompt, chrono::Local::now().date_naive());
+    if (personal_day || has(&["calendar", "scheduled"]))
+        && !has(&["launch", "open", "bring", "add", "create", "schedule", "put"])
+    {
+        let day = asked_day(prompt, today);
         let reason = day.map_or_else(
             || "use local dates for from and to".into(),
             |day| format!("from={day}, to={day}"),
