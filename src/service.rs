@@ -593,7 +593,9 @@ fn items(messages: &[Value]) -> Vec<Value> {
                 let (status, output) = match (&result["ok"], &result["result"], &result["error"]) {
                     (Value::Bool(true), Value::String(text), _) => ("completed", text.clone()),
                     (Value::Bool(true), other, _) => ("completed", other.to_string()),
-                    (_, _, Value::String(error)) if error == "tool-call-cancelled" => {
+                    (_, _, Value::String(error))
+                        if error == "tool-call-cancelled" || error == runtime::DECLINED_GUIDANCE =>
+                    {
                         ("cancelled", String::new())
                     }
                     (_, _, error) => ("failed", error.as_str().unwrap_or_default().to_owned()),

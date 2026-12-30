@@ -26,6 +26,18 @@ fn call(id: &str, name: &str, arguments: Value) -> Value {
 }
 
 #[test]
+fn declined_actions_keep_model_guidance_out_of_chat_history() {
+    let messages = [
+        json!({"role": "assistant", "tool_calls": [call("a", "calendar_list", json!({}))]}),
+        json!({"role": "tool", "tool_call_id": "a",
+               "content": json!({"ok": false, "error": runtime::DECLINED_GUIDANCE}).to_string()}),
+    ];
+    let chat = items(&messages);
+    assert_eq!(chat[0]["status"], "cancelled");
+    assert_eq!(chat[0]["output"], "");
+}
+
+#[test]
 fn an_ended_chat_is_on_disk_at_once_even_when_the_chat_cannot_be_saved() {
     let state = private();
     let config =

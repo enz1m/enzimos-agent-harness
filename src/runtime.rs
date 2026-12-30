@@ -122,6 +122,8 @@ fn retain_server_tools(tools: &mut Vec<Value>) {
 pub(crate) const TURN_SILENCE: Duration = Duration::from_secs(600);
 const NO_WORKSPACE: &str = "No folder is chosen for this chat. Choose one in Settings › AI, or drop the file into the chat.";
 pub(crate) const ACTION_DECLINED: &str = "tool action declined or approval expired";
+pub(crate) const DECLINED_GUIDANCE: &str =
+    "The action was declined or approval expired. Ask the user before trying it again.";
 const UNREADABLE_REPLY: &str =
     "I couldn't complete the next step, so I stopped. Try asking again in different words.";
 /// Takes back streamed text of a reply that is dropped. A client that does not know
@@ -224,10 +226,7 @@ const CORRECTABLE: &[(&str, &str)] = &[
         screenshot::PORTAL_UNAVAILABLE,
     ),
     (screenshot::DECLINED, screenshot::DECLINED),
-    (
-        ACTION_DECLINED,
-        "The action was declined or approval expired. Ask the user before trying it again.",
-    ),
+    (ACTION_DECLINED, DECLINED_GUIDANCE),
     ("invalid screenshot target", "invalid screenshot target"),
     (
         "one screenshot per model step",
@@ -1739,6 +1738,7 @@ pub(crate) async fn invoke(
                 other => other.to_string(),
             }),
         ),
+        Err(error) if error.0 == ACTION_DECLINED => ("cancelled", String::new()),
         Err(error) => ("failed", model_error(error).to_owned()),
     };
     let duration_ms = started.elapsed().as_millis() as u64;
