@@ -412,6 +412,14 @@ impl Answered {
     }
 }
 
+fn empty_settings_hint(result: &Value) -> Option<&'static str> {
+    (result["settings"].as_array().is_some_and(Vec::is_empty)
+        && result["next_offset"].is_null()
+        && result["truncated"] != true
+        && result["partial"].is_null())
+    .then_some("No matching setting. Nothing changed. Do not repeat this search. If there is no other relevant control, tell the user you cannot change it here and stop.")
+}
+
 /// Drops whole rows from the end of one page until its result fits, and lets the
 /// next page start with the first dropped row.
 fn fit_rows(result: &mut Value, offset: u64, room: usize) {
@@ -2939,11 +2947,12 @@ pub(crate) async fn run_configured(
                             setting_call = messages_last_user(session)
                                 .and_then(|prompt| local_repair::setting_call(&prompt, &result));
                         }
-                        let hint = match &setting_call {
-                            Some(args) => format!("Lookup only. One editable match. To apply the requested change use set_setting({args})."),
-                            None if result["settings"].as_array().is_some_and(|items| !items.is_empty() && items.iter().all(|item| !item["value"].is_null())) =>
+                        let hint = match (&setting_call, empty_settings_hint(&result)) {
+                            (None, Some(hint)) => hint.into(),
+                            (Some(args), _) => format!("Lookup only. One editable match. To apply the requested change use set_setting({args})."),
+                            (None, _) if result["settings"].as_array().is_some_and(|items| !items.is_empty() && items.iter().all(|item| !item["value"].is_null())) =>
                                 "Current values are included. For a question, answer from value (false means off). Nothing changed.".into(),
-                            None => "Lookup only. Nothing changed. Use get_setting only for a missing value.".into(),
+                            (None, _) => "Lookup only. Nothing changed. Use get_setting only for a missing value.".into(),
                         };
                         json!({"ok":true,"result":result,"hint":hint}).to_string()
                     }
@@ -3080,6 +3089,22 @@ pub fn assistant(content: &str, calls: Vec<Value>) -> Value {
 #[cfg(test)]
 mod transcript_tests {
     use super::*;
+
+    #[test]
+    fn empty_settings_guidance_requires_a_complete_empty_result() {
+        let hint = empty_settings_hint(&json!({"settings": [], "next_offset": null})).unwrap();
+        assert!(hint.contains("Nothing changed"));
+        assert!(hint.contains("Do not repeat"));
+        for result in [
+            json!({"settings": [{"value": false}]}),
+            json!({"settings": [], "next_offset": 1}),
+            json!({"settings": [], "truncated": true}),
+            json!({"settings": [], "partial": "more"}),
+            json!({}),
+        ] {
+            assert!(empty_settings_hint(&result).is_none());
+        }
+    }
 
     #[test]
     fn prefill_includes_the_default_desktop_catalog_and_no_request() {
