@@ -2398,13 +2398,25 @@ pub(crate) async fn run_configured(
                     }
                     hints = local_desktop::picture_suggestions(hints, &messages[i]);
                 }
+                let mut separator = "\n\nUser request: ";
+                if model == "lfm3-vl-2b" && known_local && earlier_picture.is_none()
+                    && crate::attachment::documents(&messages[i]).next().is_none()
+                    && let Some(late) = &mut late_system
+                    && let Some(user) = messages[i]["content"].as_str()
+                    && let Some((prefix, tip)) = local_desktop::workspace_hint(user, &hints, &tools)
+                {
+                    hints = prefix;
+                    separator = "\n\n";
+                    late.push('\n');
+                    late.push_str(tip);
+                }
                 hinted.push((i, hints));
                 for (i, hints) in hinted {
                     if known_local
                         && !hints.is_empty()
                         && let Some(user) = messages[i]["content"].as_str()
                     {
-                        messages[i]["content"] = json!(format!("{hints}\n\nUser request: {user}"));
+                        messages[i]["content"] = json!(format!("{hints}{separator}{user}"));
                     }
                 }
             }

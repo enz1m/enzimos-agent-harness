@@ -643,6 +643,52 @@ fn asked_day(prompt: &str, today: NaiveDate) -> Option<NaiveDate> {
     event_date(prompt, today).filter(|_| !several)
 }
 
+/// A short alternative to the generic suggestion on an unambiguous workspace
+/// request. Keep filenames in the user message, never in the system hint.
+pub(crate) fn workspace_hint(
+    prompt: &str,
+    hints: &str,
+    tools: &[Value],
+) -> Option<(String, &'static str)> {
+    let lower = prompt.to_lowercase();
+    let words = words(&unquoted(&lower));
+    let has = |terms: &[&str]| words.iter().any(|w| terms.contains(&w.as_str()));
+    if has(&["folder", "downloads", "desktop", "directory", "files", "don't", "never",
+        "not", "already", "copy", "move", "delete", "would", "shouldn't", "explain",
+        "why", "how", "example", "translate", "undo", "cancel"])
+        || lower.contains("do i ") || lower.contains("can i ") || lower.contains("://")
+    {
+        return None;
+    }
+    let available = |name: &str| tools.iter().any(|t| t["function"]["name"] == name);
+    let mut names = paths(prompt);
+    let path = names.next()?;
+    let simple = |name: &str| name.len() <= 160
+        && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    if !simple(path) {
+        return None;
+    }
+    if let Some(new_name) = names.next() {
+        let args = hints.strip_prefix("Suggested local actions (optional): ")?;
+        if names.next().is_none() && simple(new_name) && available("file_rename")
+            && args.starts_with("file_rename (") && !args.contains(" then ")
+            && (has(&["rename"]) || has(&["name"]) && has(&["change"]))
+        {
+            return Some((format!("Optional: {args}"), "Workspace: file_rename."));
+        }
+        return None;
+    }
+    if path.to_ascii_lowercase().ends_with(".txt") && available("file_write")
+        && (has(&["save", "create", "make", "put", "write"]) || lower.starts_with("new note "))
+        && !has(&["read", "show", "edit", "append", "update", "replace", "open", "rename",
+            "existing", "overwrite", "current"])
+        && !hints.contains("None needed") && !hints.contains("mail_")
+    {
+        return Some((format!("file_write ({path})"), "New file: file_write."));
+    }
+    None
+}
+
 fn named_file(prompt: &str) -> bool {
     paths(prompt).any(|path| !path.contains('/'))
 }
@@ -1203,6 +1249,32 @@ pub(crate) fn excerpt(text: &str, question: &str, path: &str, limit: usize) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_hint_keeps_paths_out_of_system_text() {
+        let tools = [
+            json!({"function":{"name":"file_rename"}}),
+            json!({"function":{"name":"file_write"}}),
+        ];
+        let rename = "Suggested local actions (optional): file_rename (path=\"oak.txt\", new_name=\"ash.txt\")";
+        for (request, hints, name) in [
+            ("rename oak.txt to ash.txt", rename, "file_rename"),
+            ("save hello in ash.txt", "", "file_write"),
+        ] {
+            let (prefix, late) = workspace_hint(request, hints, &tools).unwrap();
+            assert!(prefix.contains("ash.txt"));
+            assert!(late.contains(name) && !late.contains("ash.txt"));
+            assert!(workspace_hint(request, hints, &[]).is_none());
+        }
+        for request in [
+            "how do I rename oak.txt to ash.txt?", "rename oak.txt to ash.txt in Files",
+            "don't rename oak.txt to ash.txt", "read oak.txt and save it to ash.txt",
+            "open the new oak.txt", "what's in my folder?", "save this",
+            "save a copy of the existing ash.txt", "rename oak.txt to ../ash.txt",
+        ] {
+            assert!(workspace_hint(request, rename, &tools).is_none(), "{request}");
+        }
+    }
 
     #[test]
     fn calendar_times_preserve_local_minutes_and_all_day_events() {
