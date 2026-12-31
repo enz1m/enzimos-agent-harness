@@ -2,6 +2,7 @@
 //! object, and whether trying again makes sense. Built only from the call and its result.
 use serde_json::{Map, Value, json};
 
+pub(crate) const NEW_MESSAGE: &str = "Not done: the user wrote a new message after this action was chosen. Follow that message, and send the call again only if it is still wanted.";
 /// The app or the connection stopped answering, so the action may have happened.
 pub(crate) const UNKNOWN: &str = "It is not known whether this happened.";
 pub(crate) const CHECK_FIRST: &str = "It is not known whether the earlier try of this action happened, so it was not run again. Read the current state first, then decide.";

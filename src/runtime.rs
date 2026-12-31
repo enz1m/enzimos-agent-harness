@@ -2877,6 +2877,14 @@ pub(crate) async fn run_configured(
                         };
                         let read = !name.starts_with("computer_")
                             && (looks(name) || asked.as_ref().is_some_and(|call| looks(&call.0)));
+                        // The model chose this change before it could see the person's new message.
+                        if asked.is_some()
+                            && !repeated
+                            && !read
+                            && !session.borrow().steers.is_empty()
+                        {
+                            objection = Some(crate::receipt::NEW_MESSAGE.into());
+                        }
                         if !repeated && !read && objection.is_none() && let Some(call) = &asked {
                             let checkable = outcomes::checkable(
                                 call,
@@ -4161,6 +4169,55 @@ mod transcript_tests {
             state.messages.last().unwrap()["content"],
             super::UNFINISHED
         );
+    }
+
+    #[tokio::test]
+    async fn a_change_waits_when_the_person_writes_while_it_is_being_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = desktop_session(dir.path());
+        let writer = Rc::downgrade(&chat);
+        let step = Rc::new(std::cell::Cell::new(0));
+        let complete: Complete = Rc::new(move |body, _| {
+            let n = step.replace(step.get() + 1);
+            if n == 0 {
+                let chat = writer.upgrade().unwrap();
+                chat.borrow_mut().steer("no wait, leave it").unwrap();
+            } else {
+                assert!(body["messages"].to_string().contains("no wait, leave it"));
+            }
+            Box::pin(async move {
+                Ok(match n {
+                    0 => assistant(
+                        "",
+                        vec![json!({"id":"a","type":"function","function":{"name":"file_write",
+                            "arguments":json!({"path":"bulbs.txt","text":"Buy tulips"}).to_string()}})],
+                    ),
+                    _ => assistant("Left as it was.", vec![]),
+                })
+            })
+        });
+        run_configured(
+            &chat,
+            "Save bulbs.txt with: Buy tulips",
+            &complete,
+            None,
+            6,
+            TurnProfile {
+                instructions: None,
+                model: Profile::VISION_MODEL,
+                task: Task::Files,
+                attachments: vec![],
+                replace: None,
+                verified_desktop: false,
+                context_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!dir.path().join("bulbs.txt").exists());
+        let state = chat.borrow();
+        let reply = state.messages.iter().find(|m| m["role"] == "tool").unwrap();
+        assert!(reply["content"].as_str().unwrap().contains(crate::receipt::NEW_MESSAGE));
     }
 
     #[tokio::test]
