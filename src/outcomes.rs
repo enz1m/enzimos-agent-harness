@@ -263,7 +263,8 @@ impl Earlier {
         self.done.iter().any(|known| known.call == *call)
     }
 
-    /// The connection failed before this call could run; whether it may be tried once more.
+    /// The app or the connection failed; whether this call may be tried once more. Tries
+    /// that surely did not run and tries that may have run count together.
     pub(crate) fn lost(&mut self, call: &Call) -> bool {
         if let Some((_, tries)) = self.lost.iter_mut().find(|(known, _)| known == call) {
             *tries += 1;

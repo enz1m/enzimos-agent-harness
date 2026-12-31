@@ -390,6 +390,27 @@ fn speaks_english(text: &str) -> bool {
         })
 }
 
+/// The words that can be an address. An address can hold most signs before the "@", so
+/// `o'neil@example.org` is never read as `neil@example.org`.
+fn addresses(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for word in text.split(|c: char| c.is_whitespace() || "<>()[]\\,;:\"“”‘".contains(c)) {
+        let word = word.replace('’', "'");
+        // "to=ana@example.org" and "sam/ana@example.org" hold one too.
+        for word in [word.as_str()]
+            .into_iter()
+            .chain(word.split(['/', '=', '|']))
+        {
+            found.push(
+                word.trim_matches(|c: char| !c.is_alphanumeric() && c != '@')
+                    .to_owned(),
+            );
+        }
+    }
+    found.dedup();
+    found
+}
+
 /// Everything said by the person and read by the tools so far.
 pub(crate) struct Known {
     person: Vec<String>,
@@ -519,6 +540,7 @@ impl Known {
         }
         let squeeze = |text: &str| {
             text.to_lowercase()
+                .replace('’', "'")
                 .replace(" at ", "@")
                 .replace(" dot ", ".")
                 .replace(char::is_whitespace, "")
@@ -526,12 +548,10 @@ impl Known {
         // As written, and with the words "at" and "dot" read as signs.
         let parts = |text: &str| {
             let text = text.to_lowercase();
-            format!("{text} {}", text.replace(" at ", "@").replace(" dot ", "."))
-                .split(|c: char| {
-                    !(c.is_alphanumeric() || matches!(c, '@' | '.' | '-' | '_' | '+'))
-                })
-                .map(|word| word.trim_matches('.').to_owned())
-                .collect::<Vec<_>>()
+            addresses(&format!(
+                "{text} {}",
+                text.replace(" at ", "@").replace(" dot ", ".")
+            ))
         };
         let person = parts(&self.person.join("\n"));
         let read = parts(&self.read.join("\n").replace("\\n", " "));
@@ -550,9 +570,10 @@ impl Known {
                 continue;
             };
             let bare = squeeze(bare);
+            let bare = bare.trim_matches(|c: char| !c.is_alphanumeric());
             // The person can also give the domain apart from the name.
             let domain = squeeze(domain);
-            if person.iter().chain(&read).any(|known| *known == bare)
+            if person.iter().chain(&read).any(|known| known == bare)
                 || person
                     .iter()
                     .any(|word| word.trim_start_matches('@') == domain)
@@ -563,12 +584,7 @@ impl Known {
                 .person
                 .iter()
                 .chain(&self.read)
-                .flat_map(|text| {
-                    text.split(|c: char| {
-                        !(c.is_alphanumeric() || matches!(c, '@' | '.' | '-' | '_' | '+'))
-                    })
-                })
-                .map(|word| word.trim_matches('.'))
+                .flat_map(|text| addresses(text))
                 .filter(|word| {
                     word.split_once('@')
                         .is_some_and(|(name, host)| !name.is_empty() && host.contains('.'))
@@ -928,7 +944,15 @@ mod tests {
             None
         );
         // The day is known, so a wrong one is still noticed beside a time in figures.
-        assert!(stops("add the yoga on 5 June 2027 at 1730", "", "2027-06-05", "09:00").is_some());
+        assert!(
+            stops(
+                "add the yoga on 5 June 2027 at 1730",
+                "",
+                "2027-06-05",
+                "09:00"
+            )
+            .is_some()
+        );
         let mail = |person: &str, read: &str, to: &str| {
             known(person, read).objection(
                 &("mail_prepare_send".to_owned(), json!({"to": [to]})),
@@ -960,6 +984,15 @@ mod tests {
             mail("write to bob at bob@example.org", "", "bob@example.org"),
             None
         );
+        for (said, to) in [
+            ("Email o'neil@example.org", "o'neil@example.org"),
+            ("Email o’neil@example.org.", "o'neil@example.org"),
+            ("Email jörg+a_b%c@example.org", "jörg+a_b%c@example.org"),
+            ("Email (_ana@example.org)", "_ana@example.org"),
+        ] {
+            assert_eq!(mail(said, "", to), None, "{said}");
+        }
+        assert!(mail("Email o'neil@example.org", "", "neil@example.org").is_some());
         assert!(mail("write to ana@example.org and bob", "", "bob@example.org").is_some());
 
         let change = |person: &str, title: &str| {

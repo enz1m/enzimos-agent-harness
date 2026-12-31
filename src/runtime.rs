@@ -1600,7 +1600,7 @@ pub(crate) async fn invoke(
             let allowed = loop {
                 tokio::select! {
                     biased;
-                    () = steered.notified() => if held() {
+                    () = steered.notified(), if local => if held() {
                         return fail(crate::receipt::NEW_MESSAGE);
                     },
                     answer = &mut question => break answer,
@@ -2989,6 +2989,9 @@ pub(crate) async fn run_configured(
                             if known_local && let Err(error) = &outcome {
                                 if !read && crate::receipt::outcome_unknown(&error.0) {
                                     state = Outcome::Unknown;
+                                    if let Some(call) = &asked {
+                                        earlier.lost(call);
+                                    }
                                 } else if crate::receipt::retry(&error.0, false) == "once"
                                     && let Some(call) = &asked
                                 {
