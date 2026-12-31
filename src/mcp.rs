@@ -1553,6 +1553,36 @@ fn fit_arguments(schema: &Value, arguments: &mut Value) {
     }
 }
 
+/// An example of a date or time when the value is not written as the schema asks.
+fn expected_form(property: &Value, text: &str) -> Option<&'static str> {
+    let shape = |text: &str, form: &str| {
+        text.len() == form.len()
+            && text.bytes().zip(form.bytes()).all(|(a, b)| {
+                if b.is_ascii_digit() { a.is_ascii_digit() } else { a == b }
+            })
+    };
+    let example = match property["pattern"].as_str()? {
+        "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" => "2027-03-09",
+        "^([01][0-9]|2[0-3]):[0-5][0-9]$" => "15:40",
+        _ => return None,
+    };
+    let valid = shape(text, example)
+        && (example.len() != 5 || text[..2] < *"24" && text[3..] < *"60");
+    (!valid).then_some(example)
+}
+
+fn outside(property: &Value, number: i64) -> Option<String> {
+    let least = property["minimum"].as_i64();
+    let most = property["maximum"].as_i64();
+    if least.is_some_and(|least| number < least) {
+        least.map(|least| format!("at least {least}"))
+    } else if most.is_some_and(|most| number > most) {
+        most.map(|most| format!("at most {most}"))
+    } else {
+        None
+    }
+}
+
 /// Names the first problems the app's own schema has with a refused call.
 fn argument_problems(schema: &Value, arguments: &Value) -> String {
     let empty = serde_json::Map::new();
@@ -1593,6 +1623,15 @@ fn argument_problems(schema: &Value, arguments: &Value) -> String {
             problems.push(format!("{name} must be one of {}", choices.join(", ")));
         } else if value == "" && property["minLength"].as_u64().is_some_and(|n| n > 0) {
             problems.push(format!("{name} is empty"));
+        } else if let Some(example) = value
+            .as_str()
+            .and_then(|text| expected_form(property, text))
+        {
+            problems.push(format!("{name} must look like {example}"));
+        } else if let Some(number) = value.as_i64()
+            && let Some(limit) = outside(property, number)
+        {
+            problems.push(format!("{name} must be {limit}"));
         }
     }
     problems.truncate(3);
@@ -2177,6 +2216,15 @@ fn refused_app_calls_say_what_to_correct() {
     assert_eq!(
         argument_problems(&schema, &json!({"limit": "9", "box": "spam"})),
         "Invalid arguments: query is missing; box must be one of \"inbox\", \"sent\"; limit must be of type integer."
+    );
+    let event = json!({"properties": {
+        "date": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+        "start": {"type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"},
+        "minutes": {"type": "integer", "minimum": 15}
+    }});
+    assert_eq!(
+        argument_problems(&event, &json!({"date": "2027-11-02", "minutes": 5, "start": "2027-11-02 15:40"})),
+        "Invalid arguments: minutes must be at least 15; start must look like 15:40."
     );
     let error = json!({"code": "not_found", "message": "No such\nfile."});
     assert_eq!(
