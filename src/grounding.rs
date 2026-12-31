@@ -21,9 +21,13 @@ const MONTHS: [&str; 12] = [
     "november",
     "december",
 ];
-const NUMBERS: [&str; 12] = [
+const NUMBERS: [&str; 17] = [
     "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
-    "twelve",
+    "twelve", "fifteen", "twenty", "thirty", "forty", "fifty",
+];
+/// Words before a time.
+const AT: [&str; 10] = [
+    "at", "by", "from", "around", "about", "to", "for", "until", "till", "it",
 ];
 
 type Day = (Option<u32>, u32, u32);
@@ -148,6 +152,17 @@ impl Said {
             {
                 own.times.push(time);
                 used[at] = true;
+            } else if word.len() == 4
+                && let Some(digits) = number(word)
+                && let (hour, minute) = (digits / 100, digits % 100)
+                && hour < 24
+                && minute < 60
+                && let before = at.checked_sub(1).map_or("", |at| words[at].as_str())
+                // Without such a word 2027 is a year.
+                && (AT.contains(&before) || (person && !(1900..2100).contains(&digits)))
+            {
+                own.times.push((hour * 60 + minute, true));
+                used[at] = true;
             } else if let Some(month) = month(word) {
                 let mut days = Vec::new();
                 let joins = |word: &str| matches!(word, "of" | "the" | "and" | "or" | "to");
@@ -183,7 +198,21 @@ impl Said {
             ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
                 .iter()
                 .any(|day| word == day || (word.starts_with(day) && word.ends_with("day")))
+                || ["tues", "weds", "wedn", "thur", "satur", "sund", "frid"]
+                    .iter()
+                    .any(|start| word.starts_with(start))
         });
+        let spoken_time = [
+            "noon",
+            "midday",
+            "midnight",
+            "past",
+            "quarter",
+            "o'clock",
+            "o’clock",
+            "oclock",
+        ];
+        own.other_time |= has(&spoken_time);
         own.other_day |= has(&[
             "today",
             "tonight",
@@ -191,6 +220,14 @@ impl Said {
             "tmrw",
             "tomorrow's",
             "today's",
+            "tomorow",
+            "tommorow",
+            "tommorrow",
+            "tomoz",
+            "tmr",
+            "tmw",
+            "2moro",
+            "tonite",
         ]) || (weekday && (person || own.days.is_empty()));
         if person {
             let amount = words.iter().any(|word| {
@@ -203,10 +240,20 @@ impl Said {
             ]);
             let shifted = has(&["later", "earlier", "forward", "back"]) && amount;
             let related = has(&[
-                "after", "before", "same", "usual", "again", "between", "when", "then",
+                "after", "before", "same", "usual", "again", "between", "when", "then", "soon",
+                "asap", "early", "late", "straight", "right", "once", "while", "during",
             ]);
+            // "in 45 minutes", "an hour from now", "in half an hour"
+            let until_then = words.iter().enumerate().any(|(at, word)| {
+                (word == "in" || word == "within")
+                    && words[at + 1..]
+                        .iter()
+                        .take(5)
+                        .any(|unit| crate::local_desktop::duration_unit(unit).is_some())
+            });
             own.other_day |= shifted
                 || related
+                || until_then
                 || has(&[
                     "yesterday",
                     "week",
@@ -242,16 +289,9 @@ impl Said {
                     .any(|word| word.ends_with("th") || word.ends_with("teenth"));
             own.other_time |= shifted
                 || related
+                || until_then
                 || has(&[
-                    "noon",
-                    "midday",
-                    "midnight",
                     "half",
-                    "quarter",
-                    "past",
-                    "o'clock",
-                    "o’clock",
-                    "oclock",
                     "morning",
                     "afternoon",
                     "evening",
@@ -272,23 +312,39 @@ impl Said {
                     "dusk",
                     "starts",
                     "start",
+                    "ends",
+                    "end",
+                    "opens",
+                    "closes",
+                    "opening",
+                    "closing",
                     "until",
                     "till",
+                    "eod",
+                    "brunch",
+                    "supper",
+                    "tea",
+                    "work",
+                    "school",
+                    "thing",
                 ]);
             for (at, word) in words.iter().enumerate() {
                 let before = at.checked_sub(1).map_or("", |at| words[at].as_str());
                 let unit = words
                     .get(at + 1)
                     .is_some_and(|unit| crate::local_desktop::duration_unit(unit).is_some());
+                let after = words.get(at + 1).map_or("", String::as_str);
                 let spoken = NUMBERS.contains(&word.as_str())
-                    && matches!(
-                        before,
-                        "at" | "by" | "from" | "around" | "about" | "to" | "for"
-                    );
-                let loose = !used[at] && day_number(word).is_some();
-                if (spoken || loose) && (!unit || before == "in") {
+                    && (AT.contains(&before)
+                        || NUMBERS.contains(&after)
+                        || matches!(after, "sharp" | "ish"));
+                // "8ish", "7p" and "17h" too: any figure that is not a length or a year.
+                let loose = !used[at]
+                    && word.starts_with(|c: char| c.is_ascii_digit())
+                    && !number(word).is_some_and(|year| (1900..2100).contains(&year));
+                if (spoken || loose) && !unit {
                     own.other_time = true;
-                    own.other_day |= loose;
+                    own.other_day |= loose && day_number(word).is_some();
                 }
             }
         }
@@ -467,8 +523,18 @@ impl Known {
                 .replace(" dot ", ".")
                 .replace(char::is_whitespace, "")
         };
-        let person = squeeze(&self.person.join("\n"));
-        let read = squeeze(&self.read.join("\n"));
+        // As written, and with the words "at" and "dot" read as signs.
+        let parts = |text: &str| {
+            let text = text.to_lowercase();
+            format!("{text} {}", text.replace(" at ", "@").replace(" dot ", "."))
+                .split(|c: char| {
+                    !(c.is_alphanumeric() || matches!(c, '@' | '.' | '-' | '_' | '+'))
+                })
+                .map(|word| word.trim_matches('.').to_owned())
+                .collect::<Vec<_>>()
+        };
+        let person = parts(&self.person.join("\n"));
+        let read = parts(&self.read.join("\n").replace("\\n", " "));
         let asked = ["to", "cc"]
             .iter()
             .flat_map(|field| match &arguments[*field] {
@@ -484,8 +550,13 @@ impl Known {
                 continue;
             };
             let bare = squeeze(bare);
-            // The person can give the name and the domain apart from each other.
-            if person.contains(&bare) || read.contains(&bare) || person.contains(&squeeze(domain)) {
+            // The person can also give the domain apart from the name.
+            let domain = squeeze(domain);
+            if person.iter().chain(&read).any(|known| *known == bare)
+                || person
+                    .iter()
+                    .any(|word| word.trim_start_matches('@') == domain)
+            {
                 continue;
             }
             let mut found: Vec<_> = self
@@ -517,8 +588,8 @@ impl Known {
         None
     }
 
-    /// The event a call names by number or title, as the last lookup showed it.
-    fn named_event(&self, arguments: &Value) -> Option<(String, String)> {
+    /// The event with this number, as the last lookup showed it.
+    fn event_by_id(&self, id: &Value) -> Option<(String, String)> {
         fn find(value: &Value, id: &Value) -> Option<(String, String)> {
             match value {
                 Value::Array(all) => all.iter().find_map(|value| find(value, id)),
@@ -534,16 +605,20 @@ impl Known {
                 _ => None,
             }
         }
-        if let Some(title) = arguments["match_title"].as_str() {
-            let date = arguments["match_date"].as_str().unwrap_or_default();
-            return Some((title.to_owned(), date.to_owned()));
-        }
-        let id = &arguments["event_id"];
         self.read.iter().rev().find_map(|text| {
             (!id.is_null())
                 .then(|| find(&serde_json::from_str(text).ok()?, id))
                 .flatten()
         })
+    }
+
+    /// The event a call names by title or number.
+    fn named_event(&self, arguments: &Value) -> Option<(String, String)> {
+        if let Some(title) = arguments["match_title"].as_str() {
+            let date = arguments["match_date"].as_str().unwrap_or_default();
+            return Some((title.to_owned(), date.to_owned()));
+        }
+        self.event_by_id(&arguments["event_id"])
     }
 
     /// Another event than the request names: they share a word, and the words beside it
@@ -651,6 +726,18 @@ impl Known {
     /// Why a call must not run as it is. `again` is set when the same call was already
     /// answered with the name of the event it changes.
     pub(crate) fn objection(&self, call: &(String, Value), again: bool) -> Option<String> {
+        if matches!(
+            call.0.as_str(),
+            "calendar_update_event" | "calendar_delete_event"
+        ) && let Some(named) = call.1["match_title"].as_str()
+            && let Some((title, date)) = self.event_by_id(&call.1["event_id"])
+            && words(&title) != words(named)
+        {
+            return Some(format!(
+                "{NOT_DONE}event_id {} is \"{title}\" on {date}, but match_title says \"{named}\". Give only the event that is meant.",
+                call.1["event_id"]
+            ));
+        }
         match call.0.as_str() {
             "calendar_create_event" => self.event(&call.1),
             "calendar_update_event" => (!again)
@@ -810,6 +897,38 @@ mod tests {
         ] {
             assert_eq!(stops(person, read, date, start), None, "{person}");
         }
+        for (said, start) in [
+            ("tomorrow at 1730", "17:30"),
+            ("in 45 minutes", "10:27"),
+            ("in an hour", "10:42"),
+            ("in half an hour", "10:12"),
+            ("at half past four", "16:30"),
+            ("at quarter to nine", "08:45"),
+            ("at ten to six", "17:50"),
+            ("tomorrow six thirty", "18:30"),
+            ("around 8ish", "20:00"),
+            ("at 7p", "19:00"),
+            ("at 17h", "17:00"),
+            ("at 0800 hours", "08:00"),
+            ("on tues at noon", "12:00"),
+            ("the day after my trip, first thing", "08:00"),
+            ("on the 3rd, seven sharp", "19:00"),
+            ("straight after work", "17:30"),
+        ] {
+            let request = format!("please add the yoga {said}");
+            assert_eq!(stops(&request, "", "2027-01-05", start), None, "{said}");
+        }
+        assert_eq!(
+            stops(
+                "put the meeting from the note on the calendar",
+                "Meeting on 5 June 2027 at half past four.",
+                "2027-06-05",
+                "16:30"
+            ),
+            None
+        );
+        // The day is known, so a wrong one is still noticed beside a time in figures.
+        assert!(stops("add the yoga on 5 June 2027 at 1730", "", "2027-06-05", "09:00").is_some());
         let mail = |person: &str, read: &str, to: &str| {
             known(person, read).objection(
                 &("mail_prepare_send".to_owned(), json!({"to": [to]})),
@@ -837,6 +956,11 @@ mod tests {
             mail("write to lina at example dot com", "", "lina@example.com"),
             None
         );
+        assert_eq!(
+            mail("write to bob at bob@example.org", "", "bob@example.org"),
+            None
+        );
+        assert!(mail("write to ana@example.org and bob", "", "bob@example.org").is_some());
 
         let change = |person: &str, title: &str| {
             known(person, "").objection(
