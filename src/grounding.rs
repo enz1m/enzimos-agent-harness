@@ -324,10 +324,10 @@ impl Said {
                     "brunch",
                     "supper",
                     "tea",
-                    "work",
-                    "school",
-                    "thing",
-                ]);
+                ])
+                || words
+                    .windows(2)
+                    .any(|pair| matches!(pair[0].as_str(), "first" | "last") && pair[1] == "thing");
             for (at, word) in words.iter().enumerate() {
                 let before = at.checked_sub(1).map_or("", |at| words[at].as_str());
                 let unit = words
@@ -933,6 +933,9 @@ mod tests {
         ] {
             let request = format!("please add the yoga {said}");
             assert_eq!(stops(&request, "", "2027-01-05", start), None, "{said}");
+        }
+        for said in ["schedule the plumber thing", "add the school play"] {
+            assert!(stops(said, "", "2027-01-05", "09:00").is_some(), "{said}");
         }
         assert_eq!(
             stops(
