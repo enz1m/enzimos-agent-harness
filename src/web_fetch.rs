@@ -71,7 +71,7 @@ async fn get(url: &Url, offset: usize) -> Result<Reply> {
     let unavailable = || ToolError(UNAVAILABLE.into());
     let host = url.host_str().ok_or_else(unavailable)?;
     let port = url.port_or_known_default().ok_or_else(unavailable)?;
-    let mut builder = reqwest::Client::builder()
+    let mut builder = crate::http_client()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("enzimOS Assistant");

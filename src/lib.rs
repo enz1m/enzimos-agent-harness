@@ -48,13 +48,20 @@ pub fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+/// An HTTP client builder. reqwest takes its TLS library from the process
+/// default; later calls find it already set.
+pub(crate) fn http_client() -> reqwest::ClientBuilder {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    reqwest::Client::builder()
+}
+
 /// TLS with the system trust store, as Python's default SSL context.
 pub fn tls_connector() -> Result<tokio_rustls::TlsConnector> {
     let mut roots = tokio_rustls::rustls::RootCertStore::empty();
     for certificate in rustls_native_certs::load_native_certs().certs {
         let _ = roots.add(certificate);
     }
-    let provider = std::sync::Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let provider = std::sync::Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
     let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|_| ToolError("TLS unavailable".into()))?

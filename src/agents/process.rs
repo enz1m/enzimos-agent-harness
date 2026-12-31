@@ -822,7 +822,7 @@ pub(super) async fn latest(agent: AgentId) -> Option<String> {
             "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json"
         }
     };
-    let mut response = reqwest::Client::builder()
+    let mut response = crate::http_client()
         .https_only(true)
         .timeout(Duration::from_secs(8))
         .build()
