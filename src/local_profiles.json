@@ -28,7 +28,7 @@
   "tools": [
     {
       "name": "files_list",
-      "description": "List directory entries when asked for a listing or when the filename is unknown. Omit path for the root.",
+      "description": "List the person's notes and files in the workspace. Use it first when a note, list or file is mentioned without its exact name. Omit path for the root.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -42,7 +42,7 @@
     },
     {
       "name": "file_read",
-      "description": "Read a named workspace file directly by relative path. No directory listing needed.",
+      "description": "Read a workspace note or file by its exact relative path. If the name is not exact, use files_list first.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -58,7 +58,7 @@
     },
     {
       "name": "file_write",
-      "description": "Write exact text. Omit expected_sha256 to create a file. Use the sha256 from file_read to replace it.",
+      "description": "Save exact text in a workspace note or file. Omit expected_sha256 to create a file. Use the sha256 from file_read to replace it.",
       "parameters": {
         "type": "object",
         "properties": {

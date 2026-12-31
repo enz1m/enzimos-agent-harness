@@ -1029,6 +1029,34 @@ const MAX_DIRECT_APP_FUNCTIONS: usize = 40;
 const MAX_FUNCTIONS_PER_APP: usize = 8;
 const MAX_BOOST_APP_FUNCTIONS: usize = 8;
 const MAX_TOOL_DESCRIPTION_BYTES: usize = 96;
+/// Two tools can sound alike: the workspace and the folder a window shows, a draft and
+/// a sent message, a saved note and text on the screen. These say which is which first.
+fn distinct_description(app: &str, function: &str) -> Option<&'static str> {
+    Some(match (app.strip_prefix(FIRST_PARTY_PREFIX)?, function) {
+        ("Files", "current_folder") => {
+            "Files window only: lists the folder it shows. For workspace notes and files use files_list."
+        }
+        ("Files", "search_files") => {
+            "Files window only: finds names in the folder it shows, not in the workspace (files_list)."
+        }
+        ("Files", "rename_entry") => {
+            "Files window only: renames an entry in the folder it shows. In the workspace use file_rename."
+        }
+        ("Mail", "prepare_send") => {
+            "Draft an email or reply: opens it in Mail for the person to review. Never sends it."
+        }
+        ("Text", "new_document") => {
+            "Opens an empty window on the person's screen. Saves nothing. For a note use file_write."
+        }
+        ("Text", "append_text") => {
+            "Adds text to the document on the person's screen, unsaved. For a note use file_write."
+        }
+        ("Text", "insert_text") => {
+            "Types text into the document on the person's screen, unsaved. For a note use file_write."
+        }
+        _ => return None,
+    })
+}
 const MAX_PARAM_DESCRIPTION_BYTES: usize = 64;
 const FIRST_PARTY_PREFIX: &str = "dev.enzim.";
 
@@ -1155,7 +1183,10 @@ fn select_app_tools(
             } else {
                 func.title.as_str()
             };
-            let description = sanitize_description(raw_desc, MAX_TOOL_DESCRIPTION_BYTES);
+            let description = sanitize_description(
+                distinct_description(app_id, &func.id).unwrap_or(raw_desc),
+                MAX_TOOL_DESCRIPTION_BYTES,
+            );
             let (parameters, one_of_required) = simplify_tool_schema(&func.input_schema);
             let schema = json!({"type": "function", "function": {
                 "name": alias,
@@ -2040,6 +2071,23 @@ fn an_agent_program_gets_every_app_function_as_the_app_describes_it() {
     assert_eq!(tool["inputSchema"]["properties"]["minutes"]["minimum"], 5);
     assert!(tool["inputSchema"].get("oneOf").is_none());
     assert_eq!(tool["annotations"]["readOnlyHint"], false);
+}
+
+#[test]
+fn similar_tools_say_what_they_act_on() {
+    for (app, function) in [
+        ("Files", "current_folder"),
+        ("Files", "search_files"),
+        ("Files", "rename_entry"),
+        ("Mail", "prepare_send"),
+        ("Text", "new_document"),
+        ("Text", "append_text"),
+        ("Text", "insert_text"),
+    ] {
+        let text = distinct_description(&format!("dev.enzim.{app}"), function).unwrap();
+        assert_eq!(sanitize_description(text, MAX_TOOL_DESCRIPTION_BYTES), text);
+    }
+    assert!(distinct_description("org.example.Files", "rename_entry").is_none());
 }
 
 #[test]

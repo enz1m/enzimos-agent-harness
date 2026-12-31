@@ -83,7 +83,7 @@ pub(crate) fn tools_schema(screenshots: Access, terminal: bool) -> Vec<Value> {
     tools.extend([
         tool("scratch_list", "List draft files in scratch space.", json!({"path":{"type":"string"}}), json!([])),
         tool("scratch_read", "Read a scratch file.", json!({"path":{"type":"string"}}), json!(["path"])),
-        tool("scratch_write", "Save a draft or small script. Use null SHA-256 to create; read the file first to replace it.",
+        tool("scratch_write", "Private working draft the person does not see; for their notes use file_write. Use null SHA-256 to create; read the file first to replace it.",
             json!({"path":{"type":"string"}, "text":{"type":"string"}, "expected_sha256":{"type":["string","null"]}}),
             json!(["path","text","expected_sha256"])),
     ]);
