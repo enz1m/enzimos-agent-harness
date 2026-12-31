@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Sessions, exact expiring tool approvals and a provider-independent bounded tool loop.
 use crate::{
+    outcomes::{self, Earlier, OpenActions, Outcome},
     Result, ToolError, desktop, device, fail,
     local::{Profile, Task},
     local_actions::Evidence,
@@ -172,20 +173,11 @@ pub(crate) const TERMINAL_OFF: &str =
 pub(crate) const FLAGGED_COMMAND_WAIT: Duration = Duration::from_secs(30);
 const TERMINAL_INSTRUCTIONS: &str = "You can run shell commands with the bash tool. They run as the user, without administrator rights; sudo, pkexec and su fail. Prefer read-only commands, keep changes inside the conversation folder, and say what a command will change before running it. Commands that delete broadly, overwrite system or settings files, run downloaded code, force-push or stop the system always ask the user first. If the user denies a command or does not answer within 30 s, do not retry it or a variant of it; explain what you wanted to do and ask the user how to proceed.";
 const REPEATED: &str = "You already made this exact call, so it was not run again. Use its earlier result, change the arguments, or answer.";
+const FAILED_TWICE: &str = "no, it failed twice";
 /// Internal: answered with the earlier receipt instead of an error.
 const ALREADY_DONE: &str = "action already succeeded";
 /// These answers change by themselves, so asking again is not a repeat until they stop changing.
 const POLLED: &[&str] = &["clock_timer_status", "device_status", "mail_review_status"];
-/// Doing these again adds something, so only an immediate repeat is refused.
-const REPEATABLE: &[&str] = &[
-    "command",
-    "music_playback_control",
-    "music_queue_track",
-    "text_append_text",
-    "text_insert_text",
-];
-/// How much of the earlier answer a refused repeat shows again.
-const EARLIER_BYTES: usize = 600;
 const ELSEWHERE: &str = " Downloads, Documents and other home folders open with files_open_folder; files_current_folder then lists them.";
 const LAST_STEP: &str = "No more tool calls are possible in this turn. Tell the user what was done and what is still open.";
 const UNFINISHED: &str =
@@ -446,65 +438,7 @@ impl Answered {
     }
 }
 
-/// What the model was told for each call since the last change, to show it again on a repeat.
-#[derive(Default)]
-struct Earlier {
-    told: Vec<((String, Value), String)>,
-    /// The latest successful action. Another change makes repeating it meaningful again.
-    done: Option<((String, Value), String)>,
-    /// An action that may have happened. Any read since then clears it.
-    unknown: Option<(String, Value)>,
-}
-
-impl Earlier {
-    /// The digest is filled in by the harness and moves with every write.
-    fn key(name: &str, arguments: &Map<String, Value>) -> (String, Value) {
-        let mut arguments = arguments.clone();
-        arguments.remove("expected_sha256");
-        (name.to_owned(), Value::Object(arguments))
-    }
-
-    fn note(&mut self, call: (String, Value), told: &str, outcome: Outcome) {
-        match outcome {
-            Outcome::Changed => {
-                self.told.clear();
-                self.unknown = None;
-                self.done = (!REPEATABLE.contains(&call.0.as_str()))
-                    .then(|| (call, told.to_owned()));
-                return;
-            }
-            Outcome::Read => self.unknown = None,
-            Outcome::Unknown => self.unknown = Some(call.clone()),
-            Outcome::Failed => {}
-        }
-        self.told.retain(|(known, _)| *known != call);
-        self.told.push((call, clip(told, EARLIER_BYTES).to_owned()));
-    }
-
-    fn done(&self, call: &(String, Value)) -> Option<&str> {
-        self.done
-            .as_ref()
-            .filter(|(known, _)| known == call)
-            .map(|(_, told)| told.as_str())
-    }
-
-    fn answer(&self, call: &(String, Value)) -> Option<&str> {
-        self.told
-            .iter()
-            .find(|(known, _)| known == call)
-            .map(|(_, told)| told.as_str())
-    }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Outcome {
-    Read,
-    Changed,
-    Failed,
-    Unknown,
-}
-
-fn clip(text: &str, limit: usize) -> &str {
+pub(crate) fn clip(text: &str, limit: usize) -> &str {
     let mut end = text.len().min(limit);
     while !text.is_char_boundary(end) {
         end -= 1;
@@ -861,6 +795,7 @@ pub struct Session {
     pub sequence: u64,
     pub turn_id: Option<String>,
     pending: HashMap<String, Pending>,
+    open_actions: OpenActions,
     pub task: Option<tokio::task::AbortHandle>,
     pub last_active: Instant,
     pub observers: Vec<mpsc::Sender<Value>>,
@@ -931,6 +866,7 @@ impl Session {
             sequence: 0,
             turn_id: None,
             pending: HashMap::new(),
+            open_actions: OpenActions::default(),
             task: None,
             last_active: Instant::now(),
             observers: vec![],
@@ -1696,6 +1632,7 @@ pub(crate) async fn invoke(
                 ACTION_DECLINED
             });
         }
+        session.borrow_mut().open_actions.sent();
         if let Some(tool) = device_tool {
             return device::invoke(tool, arguments_value.clone()).await;
         }
@@ -1965,6 +1902,7 @@ pub(crate) fn begin_turn(
     s.last_active = Instant::now();
     s.turn_id = Some(token());
     s.workspace_changes = 0;
+    s.open_actions.begin_turn();
     s.verified_desktop_turn = verified_desktop;
     s.emit(
         "turn.started",
@@ -2870,6 +2808,8 @@ pub(crate) async fn run_configured(
                 });
                 let mut asked = None;
                 let mut state = Outcome::Failed;
+                let mut receipt = None;
+                let mut retry = true;
                 let mut result = match (name, repaired.or(supplied)) {
                     (Some(name), Some(Value::Object(mut arguments))) => {
                         if matches!(name, "files_list" | "file_read" | "file_write" | "file_rename")
@@ -2926,15 +2866,16 @@ pub(crate) async fn run_configured(
                         }
                         if known_local && !name.starts_with("computer_") {
                             let key = (name.to_owned(), Value::Object(arguments.clone()));
-                            let call = Earlier::key(name, &arguments);
-                            if earlier.done(&call).is_some() {
+                            let call = outcomes::key(name, &arguments);
+                            stop = session.borrow().open_actions.blocks(&call);
+                            let again = earlier.succeeded(&call);
+                            if stop.is_none() && let Some(done) = earlier.done(&call, step) {
                                 stop = Some(ALREADY_DONE);
-                            } else if earlier.unknown.as_ref() == Some(&call) {
-                                stop = Some(crate::receipt::CHECK_FIRST);
+                                receipt = Some(done);
                             }
-                            asked = Some(call);
                             repeated = stop.is_some()
-                                || (previous.as_ref() == Some(&key) && !POLLED.contains(&name))
+                                || (previous.as_ref() == Some(&key) && !again && !POLLED.contains(&name))
+                                || earlier.exhausted(&call)
                                 || answered.settled(&key)
                                 || (name == "search_settings"
                                     && evidence.repeated_search(&arguments));
@@ -2944,10 +2885,23 @@ pub(crate) async fn run_configured(
                                 repeats = 0;
                                 previous = Some(key);
                             }
+                            asked = Some(call);
                         }
+                        let looks = |name: &str| {
+                            outcomes::looks_up(name) || mcp.is_some_and(|mcp| mcp.reads_only(name))
+                        };
                         let read = !name.starts_with("computer_")
-                            && (matches!(name, "file_read" | "files_list")
-                                || mcp.is_some_and(|mcp| mcp.reads_only(name)));
+                            && (looks(name) || asked.as_ref().is_some_and(|call| looks(&call.0)));
+                        if !repeated && !read && let Some(call) = &asked {
+                            let checkable = outcomes::checkable(
+                                call,
+                                tools
+                                    .iter()
+                                    .filter_map(|tool| tool["function"]["name"].as_str())
+                                    .filter(|name| looks(name)),
+                            );
+                            session.borrow_mut().open_actions.starting(call.clone(), checkable);
+                        }
                         if let Some(stop) = stop {
                             fail(stop)
                         } else if repeated {
@@ -2979,6 +2933,11 @@ pub(crate) async fn run_configured(
                                 evidence.record(name, &arguments, value);
                                 if read {
                                     state = Outcome::Read;
+                                } else if crate::receipt::refused(value) {
+                                    retry = asked.as_ref().is_none_or(|call| earlier.lost(call));
+                                    if retry {
+                                        previous = None;
+                                    }
                                 } else {
                                     answered.clear();
                                     state = Outcome::Changed;
@@ -3012,8 +2971,13 @@ pub(crate) async fn run_configured(
                             if known_local && let Err(error) = &outcome {
                                 if !read && crate::receipt::outcome_unknown(&error.0) {
                                     state = Outcome::Unknown;
-                                } else if crate::receipt::retry(&error.0, false) == "once" {
-                                    previous = None;
+                                } else if crate::receipt::retry(&error.0, false) == "once"
+                                    && let Some(call) = &asked
+                                {
+                                    retry = earlier.lost(call);
+                                    if retry {
+                                        previous = None;
+                                    }
                                 }
                             }
                             if known_local
@@ -3165,6 +3129,13 @@ pub(crate) async fn run_configured(
                         }
                         json!({"ok": true, "result": result, "note": note}).to_string()
                     }
+                    Ok(result)
+                        if state == Outcome::Failed
+                            && asked.is_some()
+                            && crate::receipt::refused(&result) =>
+                    {
+                        json!({"ok": false, "error": crate::receipt::REFUSED, "retry": if retry { "once" } else { FAILED_TWICE }, "result": result}).to_string()
+                    }
                     Ok(result) => {
                         let mut reply = json!({"ok": true, "result": result});
                         if state == Outcome::Changed
@@ -3175,11 +3146,11 @@ pub(crate) async fn run_configured(
                         }
                         reply.to_string()
                     }
-                    Err(error) if error.0 == ALREADY_DONE => asked
-                        .take()
-                        .and_then(|call| earlier.done(&call).map(crate::receipt::already_done))
-                        .unwrap_or_else(|| json!({"ok": true, "already_done": true}))
-                        .to_string(),
+                    Err(error) if error.0 == ALREADY_DONE => {
+                        asked = None;
+                        let (told, note) = receipt.unwrap_or_default();
+                        crate::receipt::already_done(&told, note).to_string()
+                    }
                     Err(error) => {
                         let mut told = model_error(&error).to_owned();
                         if known_local && let Some(path) = workspace_path(&error, &function) {
@@ -3211,7 +3182,7 @@ pub(crate) async fn run_configured(
                             );
                         }
                         let mut reply = json!({"ok": false, "error": told});
-                        if error.0 == REPEATED || error.0 == crate::receipt::CHECK_FIRST {
+                        if matches!(error.0.as_str(), REPEATED | crate::receipt::CHECK_FIRST | outcomes::NOT_KNOWN) {
                             if let Some(answer) =
                                 asked.take().and_then(|call| earlier.answer(&call).map(str::to_owned))
                             {
@@ -3222,13 +3193,18 @@ pub(crate) async fn run_configured(
                             if unknown && error.0 != crate::mcp::APP_TIMEOUT {
                                 reply["error"] = json!(crate::receipt::UNKNOWN);
                             }
-                            reply["retry"] = json!(crate::receipt::retry(&error.0, unknown));
+                            reply["retry"] = json!(if retry {
+                                crate::receipt::retry(&error.0, unknown)
+                            } else {
+                                FAILED_TWICE
+                            });
                         }
                         reply.to_string()
                     }
                 };
                 if let Some(call) = asked {
-                    earlier.note(call, &content, state);
+                    session.borrow_mut().open_actions.note(&call, state);
+                    earlier.note(call, &content, state, step);
                 }
                 let mut s = session.borrow_mut();
                 let room = CONTEXT_LIMIT
@@ -3241,12 +3217,7 @@ pub(crate) async fn run_configured(
                     .saturating_sub(256);
                 if content.len() > room {
                     incomplete = true;
-                    // Budget for JSON escaping, which can double the partial text size.
-                    let mut cut = room / 2;
-                    while !content.is_char_boundary(cut) {
-                        cut -= 1;
-                    }
-                    content = json!({"ok": true, "truncated": true, "original_bytes": content.len(), "partial": &content[..cut]}).to_string();
+                    content = crate::receipt::shortened(&content, room);
                 }
                 s.messages
                     .push(json!({"role": "tool", "tool_call_id": call_id, "content": content}));
@@ -4270,23 +4241,6 @@ mod transcript_tests {
         assert_eq!(replies[3]["error"], super::REPEATED);
         assert!(replies[3]["earlier_result"].as_str().unwrap().contains("bulbs.txt"));
         assert_eq!(state.messages.last().unwrap()["content"], "Saved bulbs.txt.");
-    }
-
-    #[test]
-    fn an_uncertain_action_waits_for_a_look_before_it_runs_again() {
-        use super::{Earlier, Outcome};
-        let call = |name: &str| (name.to_owned(), json!({"title": "Pottery"}));
-        let mut earlier = Earlier::default();
-        earlier.note(call("calendar_create_event"), "?", Outcome::Unknown);
-        assert_eq!(earlier.unknown, Some(call("calendar_create_event")));
-        earlier.note(call("open_app"), "no", Outcome::Failed);
-        assert!(earlier.unknown.is_some());
-        earlier.note(call("calendar_list_events"), "[]", Outcome::Read);
-        assert!(earlier.unknown.is_none());
-        earlier.note(call("calendar_create_event"), "done", Outcome::Changed);
-        assert_eq!(earlier.done(&call("calendar_create_event")), Some("done"));
-        earlier.note(call("set_setting"), "done", Outcome::Changed);
-        assert_eq!(earlier.done(&call("calendar_create_event")), None);
     }
 
     #[test]

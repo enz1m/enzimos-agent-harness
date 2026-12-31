@@ -15,6 +15,7 @@ mod local_actions;
 mod local_desktop;
 mod local_repair;
 pub mod mcp;
+mod outcomes;
 pub mod provider;
 mod receipt;
 mod recognize;

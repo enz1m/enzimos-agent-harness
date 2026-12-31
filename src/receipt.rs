@@ -15,8 +15,46 @@ pub(crate) fn outcome_unknown(error: &str) -> bool {
             "MCP transport unavailable"
                 | "MCP response unavailable or exceeds limit"
                 | "invalid MCP frame"
+                | "invalid MCP result"
                 | "MCP notification budget exceeded"
         )
+}
+
+pub(crate) const REFUSED: &str =
+    "The tool answered that this did not happen. Its result may say why.";
+
+/// A tool can answer and still say that nothing happened.
+pub(crate) fn refused(result: &Value) -> bool {
+    *result == false
+        || ["ok", "success", "started"]
+            .iter()
+            .any(|key| result[key] == false)
+        || !result["error"].is_null()
+}
+
+/// The answer cut to `room`, which keeps whether the call worked and what to do next.
+pub(crate) fn shortened(content: &str, room: usize) -> String {
+    let answer: Value = serde_json::from_str(content).unwrap_or_default();
+    let mut short = json!({
+        "ok": answer["ok"].as_bool().unwrap_or(true),
+        "truncated": true,
+        "original_bytes": content.len(),
+    });
+    for key in ["error", "retry", "done", "already_done", "note", "hint"] {
+        match &answer[key] {
+            Value::Null => {}
+            Value::String(text) => short[key] = json!(crate::runtime::clip(text, 400)),
+            value => short[key] = value.clone(),
+        }
+    }
+    let rest = answer
+        .get("result")
+        .or_else(|| answer.get("earlier_result"))
+        .map_or_else(|| content.to_owned(), Value::to_string);
+    // JSON escaping can double the partial text size.
+    let left = room.saturating_sub(short.to_string().len()) / 2;
+    short["partial"] = json!(crate::runtime::clip(&rest, left));
+    short.to_string()
 }
 
 /// Whether trying again can help after a refused or failed call.
@@ -145,15 +183,13 @@ pub(crate) fn done(name: &str, arguments: &Map<String, Value>, result: &Value) -
 }
 
 /// The answer for a changing call that already succeeded and was not run again.
-pub(crate) fn already_done(earlier: &str) -> Value {
+pub(crate) fn already_done(earlier: &str, note: &str) -> Value {
     let mut told = serde_json::from_str::<Value>(earlier)
         .ok()
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({"ok": true, "result": earlier}));
     told["already_done"] = json!(true);
-    told["note"] = json!(
-        "This exact action already succeeded, so it was not run a second time. Nothing changed since. Tell the user it is done, or continue with what is left."
-    );
+    told["note"] = json!(note);
     told
 }
 
@@ -205,6 +241,15 @@ mod tests {
             .starts_with("Replaced")
         );
         assert_eq!(said("calendar_list_events", json!({}), json!({})), "");
+        assert!(refused(&json!({"started": false})) && !refused(&json!({"started": true})));
+        let long =
+            json!({"ok": false, "error": "No.", "retry": "once", "result": "x".repeat(9000)});
+        let short: Value = serde_json::from_str(&shortened(&long.to_string(), 900)).unwrap();
+        assert_eq!(
+            (&short["ok"], &short["retry"]),
+            (&json!(false), &json!("once"))
+        );
+        assert!(short.to_string().len() <= 900);
         assert_eq!(
             retry("MCP transport unavailable", true),
             "only after checking the current state"
