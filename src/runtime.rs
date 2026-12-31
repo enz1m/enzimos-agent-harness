@@ -1048,54 +1048,6 @@ impl Session {
         }
     }
 
-    /// Whether a local model is about to replace a file that neither the user named
-    /// nor this conversation already wrote.
-    fn replaces_unmentioned(&self, arguments: &Value) -> bool {
-        let Some(path) = arguments["path"].as_str() else {
-            return false;
-        };
-        if self.provider != "local"
-            || self.approval_mode == ApprovalMode::FullSend
-            || arguments["expected_sha256"].is_null()
-        {
-            return false;
-        }
-        let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
-        let stem = name.split('.').next().unwrap_or_default();
-        let words: Vec<_> = stem
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|word| !word.is_empty())
-            .collect();
-        let named = self.messages.iter().any(|message| {
-            message["role"] == "user"
-                && message["content"].as_str().is_some_and(|text| {
-                    let text = text.to_lowercase();
-                    text.contains(&name) || (!words.is_empty() && words.iter().all(|w| text.contains(w)))
-                })
-        });
-        let wrote = || {
-            self.messages.iter().any(|message| {
-                message["tool_calls"].as_array().is_some_and(|calls| {
-                    calls.iter().any(|call| {
-                        call["function"]["name"] == "file_write"
-                            && call["function"]["arguments"]
-                                .as_str()
-                                .and_then(|a| serde_json::from_str::<Value>(a).ok())
-                                .is_some_and(|a| a["path"] == path)
-                            && self.messages.iter().any(|reply| {
-                                reply["role"] == "tool"
-                                    && reply["tool_call_id"] == call["id"]
-                                    && reply["content"]
-                                        .as_str()
-                                        .is_some_and(|text| text.contains("\"sha256\""))
-                            })
-                    })
-                })
-            })
-        };
-        !named && !wrote()
-    }
-
     fn needs_approval(&self, name: &str, arguments: &Value, grant: &str) -> bool {
         if self.approval_mode == ApprovalMode::FullSend
             || matches!(
@@ -1219,15 +1171,38 @@ pub(crate) async fn ask(session: &Shared, question: Question<'_>) -> Option<Appr
     Some(decision)
 }
 
+/// How much of an existing file a write replaces, for the person who decides about it.
+fn replaced(path: &str, before: &str, after: &str) -> String {
+    let mut added: Vec<_> = after.lines().collect();
+    let (mut kept, mut removed) = (0, 0);
+    for line in before.lines() {
+        if let Some(at) = added.iter().position(|new| *new == line) {
+            added.remove(at);
+            kept += 1;
+        } else {
+            removed += 1;
+        }
+    }
+    format!(
+        "Replaces the text of {path}. Lines removed: {removed}, added: {}, unchanged: {kept}.",
+        added.len()
+    )
+}
+
 async fn approval(
     session: &Shared,
     call_id: &str,
     name: &str,
     arguments: &Value,
     grant: &str,
-    (desktop, reason, target): (bool, Option<&str>, Option<&str>),
+    (desktop, reason, target, change): (bool, Option<&str>, Option<&str>, Option<&str>),
     wait: Option<Duration>,
 ) -> bool {
+    let shown = [reason, change]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
     let decision = ask(
         session,
         Question {
@@ -1235,7 +1210,7 @@ async fn approval(
             tool: name,
             title: "",
             arguments,
-            reason,
+            reason: (!shown.is_empty()).then_some(shown.as_str()),
             target,
             desktop,
             // Every terminal command is approved on its own; none is remembered for the chat.
@@ -1357,6 +1332,7 @@ async fn read_workspace_file(
                 false,
                 Some("Reading this file sends its contents to the selected online provider."),
                 Some(&target),
+                None,
             ),
             None,
         )
@@ -1517,8 +1493,6 @@ pub(crate) async fn invoke(
             session.workspace_changes += 1;
             if session.workspace_changes >= 4 {
                 Some("This turn is making several changes to workspace files.")
-            } else if name == "file_write" && session.replaces_unmentioned(&arguments_value) {
-                Some("This replaces the text of an existing file you did not name.")
             } else {
                 None
             }
@@ -1563,6 +1537,17 @@ pub(crate) async fn invoke(
     };
     let review_reason = flagged.as_deref().or(review_reason);
     let approval_arguments = extension.as_ref().unwrap_or(&arguments_value);
+    let change = (name == "file_write")
+        .then(|| {
+            let path = arguments_value["path"].as_str()?;
+            let before = session.borrow().workspace.as_ref()?.read(path).ok()?;
+            Some(replaced(
+                path,
+                before["text"].as_str()?,
+                arguments_value["text"].as_str()?,
+            ))
+        })
+        .flatten();
     let target = {
         let state = session.borrow();
         match name {
@@ -1621,7 +1606,7 @@ pub(crate) async fn invoke(
                 name,
                 approval_arguments,
                 &grant,
-                (device_tool.is_some(), review_reason, target.as_deref()),
+                (device_tool.is_some(), review_reason, target.as_deref(), change.as_deref()),
                 flagged.is_some().then_some(FLAGGED_COMMAND_WAIT),
             )
             .await
@@ -1675,7 +1660,7 @@ pub(crate) async fn invoke(
                     let reason = session.borrow().turn_trust.reason("Opening this URL can send information to the website.");
                     if approval(
                         session, call_id, name, &request, &grant,
-                        (false, Some(&reason), Some(url.as_str())),
+                        (false, Some(&reason), Some(url.as_str()), None),
                         None,
                     ).await {
                         Ok(())
@@ -3721,6 +3706,7 @@ mod transcript_tests {
                 false,
                 Some("Deletes everything under your home folder: ~"),
                 None,
+                None,
             ),
             Some(Duration::from_millis(50)),
         )
@@ -4244,17 +4230,11 @@ mod transcript_tests {
     }
 
     #[test]
-    fn replacing_a_file_nobody_named_is_reviewed() {
-        let dir = tempfile::tempdir().unwrap();
-        let chat = desktop_session(dir.path());
-        let mut chat = chat.borrow_mut();
-        chat.provider = "local".into();
-        chat.approval_mode = ApprovalMode::WorkspaceEdits;
-        chat.messages = vec![json!({"role": "user", "content": "Add oats to my shopping list"})];
-        let edit = |path: &str| json!({"path": path, "text": "x", "expected_sha256": "0"});
-        assert!(!chat.replaces_unmentioned(&edit("shopping-list.txt")));
-        assert!(chat.replaces_unmentioned(&edit("budget.txt")));
-        assert!(!chat.replaces_unmentioned(&json!({"path": "budget.txt", "text": "x", "expected_sha256": null})));
+    fn a_question_about_a_replacement_says_how_much_text_changes() {
+        assert_eq!(
+            super::replaced("a.txt", "Milk\nEggs\nMilk\n", "Milk\nOats\n"),
+            "Replaces the text of a.txt. Lines removed: 2, added: 1, unchanged: 1."
+        );
     }
 
     #[tokio::test]
