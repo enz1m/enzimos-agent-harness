@@ -1028,31 +1028,31 @@ impl Mcp {
 const MAX_DIRECT_APP_FUNCTIONS: usize = 40;
 const MAX_FUNCTIONS_PER_APP: usize = 8;
 const MAX_BOOST_APP_FUNCTIONS: usize = 8;
-const MAX_TOOL_DESCRIPTION_BYTES: usize = 96;
+const MAX_TOOL_DESCRIPTION_BYTES: usize = 176;
 /// Two tools can sound alike: the workspace and the folder a window shows, a draft and
-/// a sent message, a saved note and text on the screen. These say which is which first.
+/// a sent message, a saved file and an open document. These name the scope and the effect.
 fn distinct_description(app: &str, function: &str) -> Option<&'static str> {
     Some(match (app.strip_prefix(FIRST_PARTY_PREFIX)?, function) {
         ("Files", "current_folder") => {
-            "Files window only: lists the folder it shows. For workspace notes and files use files_list."
+            "Lists the folder open in the Files window: name, kind and size of each entry. The workspace is separate."
         }
         ("Files", "search_files") => {
-            "Files window only: finds names in the folder it shows, not in the workspace (files_list)."
+            "Finds entries by name in the folder open in the Files window. The workspace is separate."
         }
         ("Files", "rename_entry") => {
-            "Files window only: renames an entry in the folder it shows. In the workspace use file_rename."
+            "Renames an entry in the folder open in the Files window. Takes parent from current_folder, the exact name and new_name. The workspace is separate."
         }
         ("Mail", "prepare_send") => {
-            "Draft an email or reply: opens it in Mail for the person to review. Never sends it."
+            "Drafts an email or reply and opens it in Mail for the person to review. Never sends it."
         }
         ("Text", "new_document") => {
-            "Opens an empty window on the person's screen. Saves nothing. For a note use file_write."
+            "Opens a new empty document in Text. It is not saved to a file."
         }
         ("Text", "append_text") => {
-            "Adds text to the document on the person's screen, unsaved. For a note use file_write."
+            "Adds text at the end of a document open in Text, by document_id from list_documents or new_document. It is not saved to a file."
         }
         ("Text", "insert_text") => {
-            "Types text into the document on the person's screen, unsaved. For a note use file_write."
+            "Inserts text at the cursor of the document open in Text. It is not saved to a file."
         }
         _ => return None,
     })
@@ -1183,8 +1183,12 @@ fn select_app_tools(
             } else {
                 func.title.as_str()
             };
-            let description = sanitize_description(
-                distinct_description(app_id, &func.id).unwrap_or(raw_desc),
+            let description = whole_sentences(
+                &own_names(
+                    distinct_description(app_id, &func.id).unwrap_or(raw_desc),
+                    funcs,
+                    slug,
+                ),
                 MAX_TOOL_DESCRIPTION_BYTES,
             );
             let (parameters, one_of_required) = simplify_tool_schema(&func.input_schema);
@@ -1359,6 +1363,40 @@ pub(crate) fn app_tool_alias(app_id: &str, function_id: &str) -> Option<String> 
     app_tool_alias_for_slug(&app_slug(app_id), function_id)
 }
 
+/// Function names in an app's text, as the names the model can call.
+fn own_names(text: &str, functions: &[DiscoveredFunction], slug: &str) -> String {
+    text.split_inclusive(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map(|piece| {
+            let word = piece.trim_end_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+            functions
+                .iter()
+                .filter(|function| function.id == word && word.contains('_'))
+                .find_map(|function| app_tool_alias_for_slug(slug, &function.id))
+                .map_or_else(
+                    || piece.to_owned(),
+                    |alias| format!("{alias}{}", &piece[word.len()..]),
+                )
+        })
+        .collect()
+}
+
+/// The sentences that fit. A first sentence that alone is longer stays whole up to twice
+/// the size, so that no instruction ends in the middle.
+fn whole_sentences(raw: &str, max_bytes: usize) -> String {
+    let text = sanitize_description(raw, usize::MAX);
+    let mut kept = 0;
+    for (at, _) in text.match_indices(". ") {
+        let new_sentence = text[at + 2..].starts_with(|c: char| !c.is_lowercase());
+        if new_sentence && (at < max_bytes || kept == 0) {
+            kept = at + 1;
+        }
+    }
+    if text.len() <= max_bytes || kept == 0 {
+        kept = text.len();
+    }
+    sanitize_description(&text[..kept], 2 * max_bytes)
+}
+
 fn sanitize_description(raw: &str, max_bytes: usize) -> String {
     let mut out = String::new();
     let mut prev_space = true;
@@ -1426,7 +1464,7 @@ fn compact_schema_value(value: &mut Value, depth: usize) {
     if depth > 0
         && let Some(desc) = obj.get("description").and_then(Value::as_str)
     {
-        let compact = sanitize_description(desc, MAX_PARAM_DESCRIPTION_BYTES);
+        let compact = whole_sentences(desc, MAX_PARAM_DESCRIPTION_BYTES);
         if compact.is_empty() {
             obj.remove("description");
         } else {
@@ -1553,21 +1591,21 @@ fn fit_arguments(schema: &Value, arguments: &mut Value) {
     }
 }
 
-/// An example of a date or time when the value is not written as the schema asks.
+/// The form of a date or time when the value is not written as the schema asks.
 fn expected_form(property: &Value, text: &str) -> Option<&'static str> {
-    let shape = |text: &str, form: &str| {
+    let shape = |form: &str| {
         text.len() == form.len()
             && text.bytes().zip(form.bytes()).all(|(a, b)| {
-                if b.is_ascii_digit() { a.is_ascii_digit() } else { a == b }
+                if b == b'0' { a.is_ascii_digit() } else { a == b }
             })
     };
     let example = match property["pattern"].as_str()? {
-        "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" => "2027-03-09",
-        "^([01][0-9]|2[0-3]):[0-5][0-9]$" => "15:40",
+        "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" => "YYYY-MM-DD",
+        "^([01][0-9]|2[0-3]):[0-5][0-9]$" => "HH:MM in 24-hour time",
         _ => return None,
     };
-    let valid = shape(text, example)
-        && (example.len() != 5 || text[..2] < *"24" && text[3..] < *"60");
+    let valid = shape("0000-00-00") && example.starts_with('Y')
+        || shape("00:00") && example.starts_with('H') && text[..2] < *"24" && text[3..] < *"60";
     (!valid).then_some(example)
 }
 
@@ -1627,7 +1665,7 @@ fn argument_problems(schema: &Value, arguments: &Value) -> String {
             .as_str()
             .and_then(|text| expected_form(property, text))
         {
-            problems.push(format!("{name} must look like {example}"));
+            problems.push(format!("{name} must be written as {example}"));
         } else if let Some(number) = value.as_i64()
             && let Some(limit) = outside(property, number)
         {
@@ -2067,7 +2105,7 @@ fn simplify_tool_schema_strips_validation_metadata_and_compacts_descriptions() {
     assert!(title.get("maxLength").is_none());
     assert!(title.get("pattern").is_none());
     assert!(
-        title["description"].as_str().unwrap().len() <= MAX_PARAM_DESCRIPTION_BYTES
+        title["description"].as_str().unwrap().ends_with("for the model")
     );
     let dur = &cleaned["properties"]["duration_minutes"];
     assert_eq!(dur["type"], "integer");
@@ -2113,20 +2151,37 @@ fn an_agent_program_gets_every_app_function_as_the_app_describes_it() {
 }
 
 #[test]
-fn similar_tools_say_what_they_act_on() {
-    for (app, function) in [
-        ("Files", "current_folder"),
-        ("Files", "search_files"),
-        ("Files", "rename_entry"),
-        ("Mail", "prepare_send"),
-        ("Text", "new_document"),
-        ("Text", "append_text"),
-        ("Text", "insert_text"),
-    ] {
-        let text = distinct_description(&format!("dev.enzim.{app}"), function).unwrap();
-        assert_eq!(sanitize_description(text, MAX_TOOL_DESCRIPTION_BYTES), text);
-    }
-    assert!(distinct_description("org.example.Files", "rename_entry").is_none());
+fn a_description_keeps_whole_sentences_and_names_callable_tools() {
+    let function = |id: &str| DiscoveredFunction {
+        id: id.to_owned(),
+        title: id.to_owned(),
+        description: String::new(),
+        input_schema: json!({}),
+        read_only: false,
+        manifest: None,
+    };
+    let text = own_names(
+        "Moves a message to inbox or junk. Use delete_message for Trash.",
+        &[function("move_message"), function("delete_message")],
+        "mail",
+    );
+    assert_eq!(
+        text,
+        "Moves a message to inbox or junk. Use mail_delete_message for Trash."
+    );
+    assert_eq!(whole_sentences(&text, 90), text);
+    assert_eq!(
+        whole_sentences(&text, 60),
+        "Moves a message to inbox or junk."
+    );
+    assert_eq!(
+        whole_sentences(&text, 20),
+        "Moves a message to inbox or junk."
+    );
+    assert_eq!(
+        whole_sentences("Find files, e.g. pdf. More.", 21),
+        "Find files, e.g. pdf."
+    );
 }
 
 #[test]
@@ -2177,10 +2232,10 @@ fn round_robin_selection_gives_every_app_core_tools_and_boost_is_additive() {
             .count();
         assert!(count >= 3, "app {slug} only got {count} direct tools");
     }
-    // Every advertised description is compacted to <= MAX_TOOL_DESCRIPTION_BYTES.
+    // Every advertised description is compacted to whole sentences.
     for schema in &direct {
         assert!(
-            schema["function"]["description"].as_str().unwrap().len() <= MAX_TOOL_DESCRIPTION_BYTES
+            schema["function"]["description"].as_str().unwrap().len() <= 2 * MAX_TOOL_DESCRIPTION_BYTES
         );
     }
     // Additive keyword boost adds matching app's overflow tools without removing baseline tools.
@@ -2224,7 +2279,7 @@ fn refused_app_calls_say_what_to_correct() {
     }});
     assert_eq!(
         argument_problems(&event, &json!({"date": "2027-11-02", "minutes": 5, "start": "2027-11-02 15:40"})),
-        "Invalid arguments: minutes must be at least 15; start must look like 15:40."
+        "Invalid arguments: minutes must be at least 15; start must be written as HH:MM in 24-hour time."
     );
     let error = json!({"code": "not_found", "message": "No such\nfile."});
     assert_eq!(

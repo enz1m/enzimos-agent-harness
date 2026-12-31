@@ -84,7 +84,7 @@ pub(crate) fn tools_schema(screenshots: Access, terminal: bool) -> Vec<Value> {
     tools.extend([
         tool("scratch_list", "List draft files in scratch space.", json!({"path":{"type":"string"}}), json!([])),
         tool("scratch_read", "Read a scratch file.", json!({"path":{"type":"string"}}), json!(["path"])),
-        tool("scratch_write", "Private working draft the person does not see; for their notes use file_write. Use null SHA-256 to create; read the file first to replace it.",
+        tool("scratch_write", "Save a private working draft that the person does not see. Use null SHA-256 to create; read the file first to replace it.",
             json!({"path":{"type":"string"}, "text":{"type":"string"}, "expected_sha256":{"type":["string","null"]}}),
             json!(["path","text","expected_sha256"])),
     ]);
@@ -113,26 +113,6 @@ pub(crate) fn tools_schema(screenshots: Access, terminal: bool) -> Vec<Value> {
         ));
     }
     tools
-}
-
-/// The path a refused call to a workspace file meant, when only its start was wrong.
-fn workspace_path(error: &ToolError, function: &Value) -> Option<String> {
-    if !matches!(
-        error.0.as_str(),
-        "workspace-relative path required" | "workspace path unavailable"
-    ) || !matches!(
-        function["name"].as_str(),
-        Some("file_read" | "file_write" | "file_rename")
-    ) {
-        return None;
-    }
-    let arguments = serde_json::from_str::<Value>(function["arguments"].as_str()?).ok()?;
-    let path = arguments["path"].as_str()?;
-    if !path.starts_with(['~', '/']) || path.contains("..") {
-        return None;
-    }
-    let name = path.rsplit('/').next()?;
-    (!name.is_empty() && name != "~").then(|| name.to_owned())
 }
 
 /// Keeps the one built-in tool that reaches nothing of the computer or the network.
@@ -191,7 +171,7 @@ const CORRECTABLE: &[(&str, &str)] = &[
     ),
     (
         "workspace-relative path required",
-        "workspace-relative path required: name it from the workspace, such as \"todo.txt\"",
+        "Nothing was done. Workspace paths have no leading slash and no ~, such as \"todo.txt\" or \"notes/todo.txt\".",
     ),
     (NO_WORKSPACE, NO_WORKSPACE),
     ("invalid workspace path", "invalid workspace path"),
@@ -3002,7 +2982,7 @@ pub(crate) async fn run_configured(
                     "workspace-relative path required" => !function["arguments"]
                         .as_str()
                         .and_then(|a| serde_json::from_str::<Value>(a).ok())
-                        .and_then(|a| Some(a["path"].as_str()?.starts_with('/') && !a["path"].as_str()?.contains("..")))
+                        .and_then(|a| Some(a["path"].as_str()?.starts_with(['/', '~']) && !a["path"].as_str()?.contains("..")))
                         .unwrap_or(false),
                     "protected service data is outside tool authority" | "invalid workspace path" => true,
                     _ => false,
@@ -3109,9 +3089,6 @@ pub(crate) async fn run_configured(
                         {
                             note.push_str(ELSEWHERE);
                         }
-                        if known_local && function["name"] == "files_list" {
-                            note.push_str(" A new note or file needs no folder: use file_write with a name such as \"note.txt\".");
-                        }
                         json!({"ok": true, "result": result, "note": note}).to_string()
                     }
                     Ok(result)
@@ -3138,9 +3115,7 @@ pub(crate) async fn run_configured(
                     }
                     Err(error) => {
                         let mut told = model_error(&error).to_owned();
-                        if known_local && let Some(path) = workspace_path(&error, &function) {
-                            told = format!("Workspace paths have no ~ and no leading slash. Nothing was done. To use the workspace, send path={path:?}.");
-                        } else if matches!(
+                        if matches!(
                             error.0.as_str(),
                             crate::tools::NO_FOLDER
                                 | crate::tools::NO_FILE
@@ -3274,18 +3249,6 @@ pub fn assistant(content: &str, calls: Vec<Value>) -> Value {
 #[cfg(test)]
 mod transcript_tests {
     use super::*;
-
-    #[test]
-    fn a_refused_workspace_path_is_answered_with_the_right_one() {
-        let error = ToolError("workspace-relative path required".into());
-        let call = |name: &str, path: &str| json!({"name": name, "arguments": json!({"path": path}).to_string()});
-        assert_eq!(
-            workspace_path(&error, &call("file_write", "~/notes/key.txt")).as_deref(),
-            Some("key.txt")
-        );
-        assert!(workspace_path(&error, &call("file_write", "~/../key.txt")).is_none());
-        assert!(workspace_path(&error, &call("files_list", "~/Documents")).is_none());
-    }
 
     #[test]
     fn empty_settings_guidance_requires_a_complete_empty_result() {

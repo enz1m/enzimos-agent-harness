@@ -254,7 +254,7 @@ impl Workspace {
         if self.excluded(&pieces) {
             return fail("protected service data is outside tool authority");
         }
-        if relative.starts_with('/') || pieces.iter().any(|p| ["", ".", ".."].contains(p)) {
+        if relative.starts_with('/') || pieces[0] == "~" || pieces.iter().any(|p| ["", ".", ".."].contains(p)) {
             return fail("workspace-relative path required");
         }
         Ok(pieces)

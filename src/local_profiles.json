@@ -28,7 +28,7 @@
   "tools": [
     {
       "name": "files_list",
-      "description": "List the person's notes and files in the workspace. Use it first when a note, list or file is mentioned without its exact name. Omit path for the root.",
+      "description": "List the names of the person's notes and files in the workspace. Omit path for the root.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -42,7 +42,7 @@
     },
     {
       "name": "file_read",
-      "description": "Read a workspace note or file by its exact relative path. If the name is not exact, use files_list first.",
+      "description": "Read a note or file in the workspace by its relative path.",
       "parameters": {
         "type": "object",
         "properties": {
