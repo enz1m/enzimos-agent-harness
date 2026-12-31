@@ -16,6 +16,7 @@ mod local_desktop;
 mod local_repair;
 pub mod mcp;
 pub mod provider;
+mod receipt;
 mod recognize;
 pub mod runtime;
 mod screenshot;

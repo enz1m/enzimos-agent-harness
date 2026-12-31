@@ -1691,8 +1691,8 @@ pub(crate) const TARGET_CHANGED: &str =
 
 const REFUSED_ARGUMENTS: &str =
     "Invalid arguments: check each value against the function's parameters.";
-const APP_TIMEOUT: &str = "The app refused: it did not answer in time. The action may still finish, so check before repeating it.";
-const APP_CLOSED: &str = "The app refused: it is not running or not installed.";
+pub(crate) const APP_TIMEOUT: &str = "The app refused: it did not answer in time. The action may still finish, so check before repeating it.";
+pub(crate) const APP_CLOSED: &str = "The app refused: it is not running or not installed.";
 
 /// Passes on what one of the project's own apps says about a refused call.
 /// Other apps stay limited to the fixed messages.
