@@ -70,7 +70,7 @@ pub(crate) fn retry(error: &str, unknown: bool) -> &'static str {
     }
 }
 
-fn length(seconds: u64) -> String {
+pub(crate) fn length(seconds: u64) -> String {
     let parts = [
         (seconds / 3600, "h"),
         (seconds / 60 % 60, "min"),
@@ -121,8 +121,27 @@ pub(crate) fn done(name: &str, arguments: &Map<String, Value>, result: &Value) -
             }
             said + "."
         }
-        "calendar_update_event" => "Changed this one calendar event.".into(),
-        "calendar_delete_event" => "Deleted this one calendar event.".into(),
+        "calendar_update_event" => {
+            let clock = |key: &str| {
+                let minute = result[key].as_u64().unwrap_or_default();
+                format!("{:02}:{:02}", minute / 60, minute % 60)
+            };
+            format!(
+                "The event \"{}\" is now on {} from {} to {}.",
+                answer("title"),
+                answer("date"),
+                clock("start_minute"),
+                clock("end_minute")
+            )
+        }
+        "calendar_delete_event" => format!(
+            "Deleted the event \"{}\" of {}.",
+            answer("title"),
+            answer("date")
+        ),
+        "photos_add_to_album" => {
+            format!("Added the photo to the album \"{}\".", answer("album_name"))
+        }
         "file_write" => match result["backup"].as_str() {
             Some(kept) => format!(
                 "Replaced the text of {} in the workspace. The old version is kept as {kept}.",

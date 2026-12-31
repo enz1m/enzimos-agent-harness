@@ -9,6 +9,7 @@ mod command_policy;
 mod desktop;
 mod device;
 mod extensions;
+mod grounding;
 pub mod http_mcp;
 mod local;
 mod local_actions;

@@ -359,6 +359,30 @@ impl Mcp {
         })
     }
 
+    /// The function of the same app that covers a choice this one does not have.
+    fn takes_instead(&self, alias: &str, route: &CenterRoute, sent: &Value) -> Option<String> {
+        let refused = sent.as_object()?.iter().find_map(|(field, value)| {
+            let choices = route.described.schema["properties"][field]["enum"].as_array()?;
+            (!choices.contains(value)).then(|| value.as_str()).flatten()
+        })?;
+        let refused = refused.trim().to_lowercase();
+        let routes = self.center_routes.borrow();
+        let (other, found) = routes.iter().find(|(other, known)| {
+            *other != alias
+                && known.app_id == route.app_id
+                && known
+                    .described
+                    .description
+                    .to_lowercase()
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|word| word == refused)
+        })?;
+        Some(format!(
+            " For \"{refused}\" there is {other}: {}",
+            sanitize_description(&found.described.description, 160)
+        ))
+    }
+
     pub fn has(&self, alias: &str) -> bool {
         self.routes.borrow().contains_key(alias) || self.uses_center(alias)
     }
@@ -992,7 +1016,11 @@ impl Mcp {
             .await
             .map_err(|error| {
                 if error.0 == REFUSED_ARGUMENTS {
-                    ToolError(argument_problems(&route.described.schema, &sent))
+                    let mut told = argument_problems(&route.described.schema, &sent);
+                    if let Some(other) = self.takes_instead(alias, &route, &sent) {
+                        told.push_str(&other);
+                    }
+                    ToolError(told)
                 } else {
                     error
                 }

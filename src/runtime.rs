@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Sessions, exact expiring tool approvals and a provider-independent bounded tool loop.
 use crate::{
+    grounding,
     outcomes::{self, Earlier, OpenActions, Outcome},
     Result, ToolError, desktop, device, fail,
     local::{Profile, Task},
@@ -167,7 +168,7 @@ const CORRECTABLE: &[(&str, &str)] = &[
     (crate::mcp::TARGET_CHANGED, crate::mcp::TARGET_CHANGED),
     (
         "timer duration mismatch",
-        "No timer was started. Supply the requested duration as integer seconds from 1 to 86400.",
+        "No timer was started. Give its length in hours, minutes and seconds, together at most 24 hours.",
     ),
     (
         "workspace-relative path required",
@@ -277,7 +278,7 @@ pub fn shown(text: &str) -> String {
 }
 
 pub(crate) fn model_error(error: &ToolError) -> &str {
-    if [crate::mcp::INVALID_PREFIX, crate::mcp::APP_SAID]
+    if [crate::mcp::INVALID_PREFIX, crate::mcp::APP_SAID, grounding::NOT_DONE]
         .iter()
         .any(|known| error.0.starts_with(known))
     {
@@ -2238,7 +2239,11 @@ pub(crate) async fn run_configured(
                 if !known_local && tool_name == "get_setting" {
                     setting_read = Some(tool.clone());
                 } else {
-                    center_schemas.push(tool.clone());
+                    let mut tool = tool.clone();
+                    if known_local {
+                        grounding::timer_parts(&mut tool);
+                    }
+                    center_schemas.push(tool);
                 }
             } else {
                 tools.push(tool.clone());
@@ -2313,6 +2318,8 @@ pub(crate) async fn run_configured(
         let mut answered = Answered::default();
         let mut earlier = Earlier::default();
         let mut repeats = 0;
+        // Changes the model may send again after it was told which event they are about.
+        let mut questioned = Vec::new();
         // Contents this turn has read in full or written, so an edit of the same file can go on.
         let mut digests: HashMap<String, Value> = HashMap::new();
         let mut used_device = false;
@@ -2794,8 +2801,12 @@ pub(crate) async fn run_configured(
                                 .entry("expected_sha256")
                                 .or_insert(known.unwrap_or(Value::Null));
                         }
+                        if known_local && matches!(name, "start_timer" | "clock_start_timer") {
+                            grounding::timer_seconds(&mut arguments);
+                        }
                         let mut repeated = false;
                         let mut stop = None;
+                        let mut objection = None;
                         let mut generation = desktop_generation.as_deref();
                         if name.starts_with("computer_")
                             && std::mem::replace(&mut used_desktop_tool, true)
@@ -2833,7 +2844,9 @@ pub(crate) async fn run_configured(
                             let key = (name.to_owned(), Value::Object(arguments.clone()));
                             let call = outcomes::key(name, &arguments);
                             stop = session.borrow().open_actions.blocks(&call);
-                            let again = earlier.succeeded(&call);
+                            let named = questioned.iter().position(|known| *known == call);
+                            let named = named.map(|at| questioned.remove(at)).is_some();
+                            let again = named || earlier.succeeded(&call);
                             if stop.is_none() && let Some(done) = earlier.done(&call, step) {
                                 stop = Some(ALREADY_DONE);
                                 receipt = Some(done);
@@ -2850,6 +2863,13 @@ pub(crate) async fn run_configured(
                                 repeats = 0;
                                 previous = Some(key);
                             }
+                            if !repeated {
+                                objection = grounding::Known::from(&session.borrow().messages)
+                                    .objection(&call, named);
+                                if objection.is_some() {
+                                    questioned.push(call.clone());
+                                }
+                            }
                             asked = Some(call);
                         }
                         let looks = |name: &str| {
@@ -2857,7 +2877,7 @@ pub(crate) async fn run_configured(
                         };
                         let read = !name.starts_with("computer_")
                             && (looks(name) || asked.as_ref().is_some_and(|call| looks(&call.0)));
-                        if !repeated && !read && let Some(call) = &asked {
+                        if !repeated && !read && objection.is_none() && let Some(call) = &asked {
                             let checkable = outcomes::checkable(
                                 call,
                                 tools
@@ -2871,6 +2891,8 @@ pub(crate) async fn run_configured(
                             fail(stop)
                         } else if repeated {
                             fail(REPEATED)
+                        } else if let Some(objection) = objection {
+                            Err(ToolError(objection))
                         } else if timer && seconds.is_none() {
                             fail("timer duration mismatch")
                         } else {
@@ -2921,6 +2943,7 @@ pub(crate) async fn run_configured(
                                         *value = json!({"result":value});
                                     }
                                     value["seconds"] = json!(seconds);
+                                    value["length"] = json!(crate::receipt::length(seconds));
                                 }
                             }
                             if known_local
@@ -3148,7 +3171,10 @@ pub(crate) async fn run_configured(
                             {
                                 reply["earlier_result"] = json!(answer);
                             }
-                        } else if known_local && asked.is_some() {
+                        } else if known_local
+                            && asked.is_some()
+                            && !error.0.starts_with(grounding::NOT_DONE)
+                        {
                             let unknown = state == Outcome::Unknown;
                             if unknown && error.0 != crate::mcp::APP_TIMEOUT {
                                 reply["error"] = json!(crate::receipt::UNKNOWN);

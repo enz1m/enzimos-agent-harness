@@ -180,9 +180,11 @@ async fn desktop_prefix(
     let has_workspace = config["profiles"]["default"]["workspace_roots"]
         .as_array()
         .is_some_and(|roots| !roots.is_empty());
+    let mut schemas = mcp.schemas.borrow().clone();
+    schemas.iter_mut().for_each(crate::grounding::timer_parts);
     let prefix = runtime::static_prefix(
         model,
-        &mcp.schemas.borrow(),
+        &schemas,
         mcp.has_center_overflow(),
         has_workspace,
         scratch,

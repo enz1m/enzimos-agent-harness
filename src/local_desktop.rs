@@ -1101,10 +1101,10 @@ pub(crate) fn suggestions(prompt: &str, task: Task, tools: &[Value], documents: 
     }
     if timer {
         let reason = if calculated {
-            "use the calculated result as seconds".to_owned()
+            "use the calculated result as its length".to_owned()
         } else {
             literal_timer(prompt).map_or_else(
-                || "convert the requested duration to seconds".to_owned(),
+                || "give the requested length in hours, minutes and seconds".to_owned(),
                 |n| format!("countdown, seconds={n}"),
             )
         };
