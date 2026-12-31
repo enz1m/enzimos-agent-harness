@@ -3185,19 +3185,20 @@ pub(crate) async fn run_configured(
                         {
                             told.push_str(ELSEWHERE);
                         } else if known_local
-                            && function["name"].as_str().is_some_and(|name| name.starts_with("files_"))
-                            && let Some(name) = function["arguments"]
+                            && !declined
+                            && function["name"] == "files_rename_entry"
+                            && let Some(sent) = function["arguments"]
                                 .as_str()
                                 .and_then(|a| serde_json::from_str::<Value>(a).ok())
-                                .and_then(|a| Some(a["name"].as_str()?.to_owned()))
+                            && let (Some(name), Some(new)) = (sent["name"].as_str(), sent["new_name"].as_str())
                             && session
                                 .borrow()
                                 .workspace
                                 .as_ref()
-                                .is_some_and(|workspace| workspace.has_file(&name))
+                                .is_some_and(|workspace| workspace.has_file(name))
                         {
                             told = format!(
-                                "{told} {name} is in the workspace, so use file_read or file_rename with path={name:?}."
+                                "Nothing was done. {name} is in the workspace. Use file_rename with path={name:?} and new_name={new:?} instead."
                             );
                         }
                         let mut reply = json!({"ok": false, "error": told});
