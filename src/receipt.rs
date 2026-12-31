@@ -136,6 +136,9 @@ pub(crate) fn done(name: &str, arguments: &Map<String, Value>, result: &Value) -
                 clock("end_minute")
             )
         }
+        "calendar_delete_event" if result["which"] == "all repeats" => {
+            format!("Deleted all repeats of the event \"{}\".", answer("title"))
+        }
         "calendar_delete_event" => format!(
             "Deleted the event \"{}\" of {}.",
             answer("title"),
