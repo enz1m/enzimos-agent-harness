@@ -31,15 +31,26 @@ const AT: [&str; 10] = [
 ];
 
 type Day = (Option<u32>, u32, u32);
+type Time = (u32, bool);
 
 /// The dates and times in a text, and whether it says others that are not understood.
 #[derive(Default)]
 struct Said {
     days: Vec<Day>,
     /// Minutes of the day, and whether the half of the day is certain.
-    times: Vec<(u32, bool)>,
+    times: Vec<Time>,
+    /// Starts and ends said together, as in "19:00 to 20:30".
+    spans: Vec<(Time, Time)>,
+    /// Minutes an event should last.
+    lengths: Vec<u32>,
     other_day: bool,
     other_time: bool,
+    other_length: bool,
+}
+
+/// Whether a time that was said can mean this minute of the day.
+fn means((time, sure): Time, minute: u32) -> bool {
+    time == minute || (!sure && (time + 720) % 1440 == minute)
 }
 
 fn month(word: &str) -> Option<u32> {
@@ -69,7 +80,7 @@ fn day_number(word: &str) -> Option<u32> {
 }
 
 /// `7:30`, `7.30pm`, `19h30` and `7pm`.
-fn clock(word: &str, half: Option<&str>) -> Option<(u32, bool)> {
+fn clock(word: &str, half: Option<&str>) -> Option<Time> {
     let (word, half) = match (word.strip_suffix("am"), word.strip_suffix("pm")) {
         (Some(word), _) => (word, Some("am")),
         (_, Some(word)) => (word, Some("pm")),
@@ -133,12 +144,15 @@ impl Said {
     fn read(&mut self, text: &str, person: bool) {
         let words = words(text);
         let mut used = vec![false; words.len()];
+        let mut dates = vec![false; words.len()];
+        let mut clocks: Vec<(usize, Time)> = Vec::new();
         let mut own = Said::default();
         for (at, word) in words.iter().enumerate() {
             let next = words.get(at + 1).map(String::as_str);
             if is_iso(word) {
                 own.days.extend(day_parts(word));
                 used[at] = true;
+                dates[at] = true;
             } else if word.contains(['/', '.'])
                 && let parts = word.split(['/', '.']).collect::<Vec<_>>()
                 && (parts.len() == 3 || word.contains('/') && parts.len() == 2)
@@ -148,9 +162,10 @@ impl Said {
                 let year = year.map(|year| if year < 100 { year + 2000 } else { year });
                 own.days.extend([(year, a, b), (year, b, a)]);
                 used[at] = true;
+                dates[at] = true;
             } else if let Some(time) = clock(word, next.filter(|half| matches!(*half, "am" | "pm")))
             {
-                own.times.push(time);
+                clocks.push((at, time));
                 used[at] = true;
             } else if word.len() == 4
                 && let Some(digits) = number(word)
@@ -161,7 +176,7 @@ impl Said {
                 // Without such a word 2027 is a year.
                 && (AT.contains(&before) || (person && !(1900..2100).contains(&digits)))
             {
-                own.times.push((hour * 60 + minute, true));
+                clocks.push((at, (hour * 60 + minute, true)));
                 used[at] = true;
             } else if let Some(month) = month(word) {
                 let mut days = Vec::new();
@@ -175,6 +190,7 @@ impl Said {
                         if let Some(day) = day_number(word) {
                             days.push(day);
                             used[near] = true;
+                            dates[near] = true;
                         }
                         place = near.checked_add_signed(way);
                     }
@@ -193,8 +209,35 @@ impl Said {
                     .extend(days.into_iter().map(|day| (year, month, day)));
             }
         }
+        own.times.extend(clocks.iter().map(|(_, time)| *time));
+        let tight = text
+            .to_lowercase()
+            .replace(['–', '—'], "-")
+            .replace(char::is_whitespace, "");
+        for pair in clocks.windows(2) {
+            let [(first, start), (second, end)] = pair else {
+                continue;
+            };
+            let between = &words[first + 1..*second];
+            let joined = between
+                .iter()
+                .any(|word| matches!(word.as_str(), "to" | "until" | "till"))
+                || tight.contains(&format!("{}-{}", words[*first..*second].concat(), words[*second]));
+            if person
+                && joined
+                && between
+                    .iter()
+                    .all(|word| matches!(word.as_str(), "to" | "until" | "till" | "am" | "pm"))
+            {
+                own.spans.push((*start, *end));
+            }
+        }
         let has = |any: &[&str]| words.iter().any(|word| any.contains(&word.as_str()));
-        let weekday = words.iter().any(|word| {
+        let weekday = words.iter().enumerate().any(|(at, word)| {
+            // "Friday 19 March" names one day, not a second one.
+            if dates.iter().skip(at + 1).take(3).any(|date| *date) {
+                return false;
+            }
             ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
                 .iter()
                 .any(|day| word == day || (word.starts_with(day) && word.ends_with("day")))
@@ -239,8 +282,10 @@ impl Said {
                 "minutes", "month",
             ]);
             let shifted = has(&["later", "earlier", "forward", "back"]) && amount;
-            let related = has(&[
-                "after", "before", "same", "usual", "again", "between", "when", "then", "soon",
+            let related = words.iter().enumerate().any(|(at, word)| {
+                word == "after" && words.get(at + 1).is_none_or(|next| next != "all")
+            }) || has(&[
+                "before", "same", "usual", "again", "between", "when", "then", "soon",
                 "asap", "early", "late", "straight", "right", "once", "while", "during",
             ]);
             // "in 45 minutes", "an hour from now", "in half an hour"
@@ -280,10 +325,8 @@ impl Said {
                     "second",
                     "third",
                     "last",
-                    "morning",
-                    "afternoon",
-                    "evening",
                 ])
+                || (own.days.is_empty() && has(&["morning", "afternoon", "evening"]))
                 || words
                     .iter()
                     .any(|word| word.ends_with("th") || word.ends_with("teenth"));
@@ -328,6 +371,11 @@ impl Said {
                 || words
                     .windows(2)
                     .any(|pair| matches!(pair[0].as_str(), "first" | "last") && pair[1] == "thing");
+            own.lengths(&words);
+            own.other_length |= shifted
+                || related
+                || until_then
+                || has(&["longer", "shorter", "extra", "extend", "every", "more", "less"]);
             for (at, word) in words.iter().enumerate() {
                 let before = at.checked_sub(1).map_or("", |at| words[at].as_str());
                 let unit = words
@@ -344,14 +392,102 @@ impl Said {
                     && !number(word).is_some_and(|year| (1900..2100).contains(&year));
                 if (spoken || loose) && !unit {
                     own.other_time = true;
+                    own.other_length |= loose;
                     own.other_day |= loose && day_number(word).is_some();
                 }
             }
         }
         self.days.append(&mut own.days);
         self.times.append(&mut own.times);
+        self.spans.append(&mut own.spans);
+        self.lengths.append(&mut own.lengths);
+        self.other_length |= own.other_length;
         self.other_day |= own.other_day;
         self.other_time |= own.other_time;
+    }
+}
+
+impl Said {
+    /// What is wrong with the end of a calendar call when the end or the length was said.
+    fn length(&self, arguments: &Value, create: bool) -> Option<String> {
+        let time = |name: &str| clock(arguments[name].as_str()?, None).map(|(time, _)| time);
+        let start = time("start")?;
+        let named = time("end");
+        let minutes = arguments["duration_minutes"]
+            .as_u64()
+            .and_then(|minutes| u32::try_from(minutes).ok())
+            .or_else(|| named.map(|end| (end + 1440 - start) % 1440))
+            .or(create.then_some(60))?;
+        let end = named.unwrap_or((start + minutes) % 1440);
+        if self.other_length || self.times.iter().any(|said| means(*said, end)) {
+            return None;
+        }
+        let show = |time: u32| format!("{:02}:{:02}", time / 60, time % 60);
+        let said = if let Some((_, until)) =
+            self.spans.iter().find(|(from, _)| means(*from, start))
+            && self.lengths.is_empty()
+        {
+            // "7:30 to 9:00" in the evening ends in the evening.
+            let later = !until.1 && until.0 < start && until.0 + 720 > start;
+            show(until.0 + if later { 720 } else { 0 })
+        } else if !self.lengths.is_empty() && !self.lengths.contains(&minutes) {
+            let all: Vec<_> = self.lengths.iter().map(u32::to_string).collect();
+            format!("a length of {} minutes", all.join(" or "))
+        } else {
+            return None;
+        };
+        Some(format!(
+            "this event would end at {}, after {minutes} minutes, but what was given is {said}",
+            show(end)
+        ))
+    }
+
+    /// "45 minutes", "an hour", "half an hour" and "1 hour 30 minutes".
+    fn lengths(&mut self, words: &[String]) {
+        let mut last: Option<usize> = None;
+        for (at, word) in words.iter().enumerate() {
+            let Some(unit) =
+                crate::local_desktop::duration_unit(word).and_then(|unit| u32::try_from(unit).ok())
+            else {
+                continue;
+            };
+            let back = |steps: usize| at.checked_sub(steps).map_or("", |at| words[at].as_str());
+            let amount = match back(1) {
+                "a" | "an" | "one" => Some(1),
+                "two" => Some(2),
+                "three" => Some(3),
+                "ten" => Some(10),
+                "fifteen" => Some(15),
+                "twenty" => Some(20),
+                "thirty" => Some(30),
+                "forty" => Some(40),
+                "fifty" => Some(50),
+                count => number(count),
+            };
+            // "0800 hours" is a time.
+            if number(back(1)).is_some_and(|count| back(1).starts_with('0') || count > 600) {
+                continue;
+            }
+            let half_after = words
+                .get(at + 1..at + 4)
+                .is_some_and(|next| *next == ["and", "a", "half"]);
+            let seconds = match amount {
+                Some(1) if back(2) == "half" => Some(unit / 2),
+                Some(count) if half_after => Some(count.saturating_mul(unit) + unit / 2),
+                Some(count) => Some(count.saturating_mul(unit)),
+                None => None,
+            };
+            let Some(minutes) = seconds.filter(|seconds| seconds % 60 == 0).map(|s| s / 60) else {
+                self.other_length = true;
+                continue;
+            };
+            let continues = last.is_some_and(|last| at - last == 2 || (at - last == 3 && back(2) == "and"));
+            match self.lengths.last_mut() {
+                Some(whole) if continues => *whole += minutes,
+                _ => self.lengths.push(minutes),
+            }
+            last = Some(at);
+        }
     }
 }
 
@@ -386,8 +522,32 @@ fn speaks_english(text: &str) -> bool {
                     | "book"
                     | "schedule"
                     | "create"
+                    | "make"
+                    | "called"
+                    | "on"
+                    | "at"
             )
         })
+}
+
+/// "from my history-plan file" and "from the safety note".
+fn names_source(text: &str) -> bool {
+    let words = words(text);
+    words.iter().enumerate().any(|(at, word)| {
+        word == "from"
+            && words[at + 1..].iter().take(5).any(|word| {
+                matches!(word.as_str(), "file" | "note" | "mail" | "email" | "message")
+                    || [".txt", ".md", ".csv"].iter().any(|end| word.ends_with(end))
+            })
+    })
+}
+
+/// An answer such as "19:00 to 20:30." says nothing about the language.
+fn only_times(text: &str) -> bool {
+    words(text).iter().all(|word| {
+        word.starts_with(|c: char| c.is_ascii_digit())
+            || matches!(word.as_str(), "from" | "to" | "until" | "till" | "am" | "pm" | "and")
+    })
 }
 
 /// The words that can be an address. An address can hold most signs before the "@", so
@@ -446,7 +606,8 @@ impl Known {
     }
 
     fn said(&self) -> Option<Said> {
-        if self.unseen || !self.person.last().is_some_and(|text| speaks_english(text)) {
+        let spoken = self.person.iter().rev().find(|text| !only_times(text));
+        if self.unseen || !spoken.is_some_and(|text| speaks_english(text)) {
             return None;
         }
         let mut said = Said::default();
@@ -460,9 +621,10 @@ impl Known {
     }
 
     /// What is wrong with the date and start of a calendar call.
-    fn event(&self, arguments: &Value) -> Option<String> {
+    fn event(&self, arguments: &Value, again: bool, create: bool) -> Option<String> {
         let said = self.said()?;
         let mut wrong = Vec::new();
+        let mut given = false;
         if let Some(text) = arguments["date"].as_str()
             && let Some((year, month, day)) = day_parts(text)
             && !said.other_day
@@ -475,8 +637,11 @@ impl Known {
             for text in &self.person {
                 own.read(text, true);
             }
-            // A time without a date usually means today or tomorrow.
-            let implied = own.days.is_empty() && (!own.times.is_empty() || own.other_time);
+            // A time without a date usually means today or tomorrow, unless the rest is written
+            // in a file or mail that the request names.
+            let implied = own.days.is_empty()
+                && (!own.times.is_empty() || own.other_time)
+                && !self.person.iter().any(|text| names_source(text));
             if !known && !implied {
                 let mut found: Vec<_> = said
                     .days
@@ -498,16 +663,14 @@ impl Known {
                         found.join(", ")
                     )
                 });
+                given |= !found.is_empty();
             }
         }
         if let Some((start, _)) = arguments["start"]
             .as_str()
             .and_then(|text| clock(text, None))
             && !said.other_time
-            && !said
-                .times
-                .iter()
-                .any(|(time, sure)| *time == start || (!sure && (*time + 720) % 1440 == start))
+            && !said.times.iter().any(|time| means(*time, start))
         {
             let mut found: Vec<_> = said
                 .times
@@ -516,6 +679,7 @@ impl Known {
                 .collect();
             found.dedup();
             found.truncate(5);
+            given |= !found.is_empty();
             wrong.push(if found.is_empty() {
                 "neither the request nor anything read gives a time".to_owned()
             } else {
@@ -525,10 +689,22 @@ impl Known {
                 )
             });
         }
+        if !again
+            && wrong.is_empty()
+            && let Some(told) = said.length(arguments, create)
+        {
+            wrong.push(told);
+            given = true;
+        }
         (!wrong.is_empty()).then(|| {
             format!(
-                "{NOT_DONE}{}. Look it up where the request points, or ask the user.",
-                wrong.join("; ")
+                "{NOT_DONE}{}. {}",
+                wrong.join("; "),
+                if given {
+                    "Send the call again with the one that is meant, or ask the user."
+                } else {
+                    "Look it up where the request points, or ask the user."
+                }
             )
         })
     }
@@ -755,11 +931,11 @@ impl Known {
             ));
         }
         match call.0.as_str() {
-            "calendar_create_event" => self.event(&call.1),
+            "calendar_create_event" => self.event(&call.1, again, true),
             "calendar_update_event" => (!again)
                 .then(|| self.other_event(&call.1))
                 .flatten()
-                .or_else(|| self.event(&call.1)),
+                .or_else(|| self.event(&call.1, again, false)),
             "calendar_delete_event" if !again => self.other_event(&call.1),
             "mail_prepare_send" => self.recipient(&call.1),
             _ => None,
@@ -827,6 +1003,38 @@ mod tests {
             json!({"role": "user", "content": person}),
             json!({"role": "tool", "content": json!({"ok": true, "result": {"text": read}}).to_string()}),
         ])
+    }
+
+    #[test]
+    fn the_end_and_length_that_were_said_are_checked() {
+        let call = |person: &str, arguments: Value| {
+            let call = ("calendar_create_event".to_owned(), arguments);
+            known(person, "").objection(&call, false)
+        };
+        let event = |start: &str, more: (&str, Value)| {
+            json!({"title": "Choir", "date": "2027-01-09", "start": start, more.0: more.1})
+        };
+        let span = "Add Choir on 9 January 2027 from 19:00 to 20:30.";
+        let long = "Add Choir on 9 January 2027 at 19:00 for 1 hour and 30 minutes.";
+        for (person, more, stopped) in [
+            (span, ("end", json!("20:30")), false),
+            (span, ("duration_minutes", json!(90)), false),
+            (span, ("end", json!("21:00")), true),
+            (span, ("location", json!("Hall")), true),
+            (long, ("end", json!("20:30")), false),
+            (long, ("duration_minutes", json!(60)), true),
+            ("Add Choir on 9 January 2027 at 7:00pm-8:30pm", ("end", json!("20:30")), false),
+            ("Add Choir on 9 January 2027 at 19:00.", ("end", json!("21:00")), false),
+        ] {
+            let told = call(person, event("19:00", more.clone()));
+            assert_eq!(told.is_some(), stopped, "{person} {more:?} {told:?}");
+        }
+        let moved = (
+            "calendar_update_event".to_owned(),
+            json!({"event_id": 4, "date": "2027-01-11", "start": "15:00"}),
+        );
+        let request = "Move Yoga from Saturday 9 January 2027 to Monday at 3pm";
+        assert_eq!(known(request, "").objection(&moved, false), None);
     }
 
     #[test]
@@ -946,6 +1154,29 @@ mod tests {
             ),
             None
         );
+        let answered = Known::from(&[
+            json!({"role": "user", "content": "Make an appointment called Yoga on 9 February 2027."}),
+            json!({"role": "user", "content": "19:00 to 20:30."}),
+        ]);
+        for (said, right, wrong) in [
+            ("add the walk on Saturday 9 January 2027 at 10:00", "2027-01-09", "2027-01-02"),
+            ("put the coffee morning on 9 January 2027 at 10:00", "2027-01-09", "2027-01-02"),
+            ("please add it after all: 9 January 2027 at 10:00", "2027-01-09", "2027-01-02"),
+            ("move the walk from Saturday 9 January to Monday at 10:00", "2027-01-11", ""),
+            ("add the walk the day after Saturday 9 January at 10:00", "2027-01-10", ""),
+        ] {
+            assert_eq!(stops(said, "", right, "10:00"), None, "{said}");
+            assert!(wrong.is_empty() || stops(said, "", wrong, "10:00").is_some(), "{said}");
+        }
+        let plan = "put the study session from my history-plan file on my calendar at 3 pm";
+        assert!(stops(plan, "", "2026-12-31", "15:00").is_some());
+        let seen = "Study session on 8 April 2027 until 16:00.";
+        assert_eq!(stops(plan, seen, "2027-04-08", "15:00"), None);
+        for (start, stopped) in [("09:00", true), ("19:00", false)] {
+            let call = json!({"title": "Yoga", "date": "2027-02-09", "start": start, "end": "20:30"});
+            let call = ("calendar_create_event".to_owned(), call);
+            assert_eq!(answered.objection(&call, false).is_some(), stopped, "{start}");
+        }
         // The day is known, so a wrong one is still noticed beside a time in figures.
         assert!(
             stops(
