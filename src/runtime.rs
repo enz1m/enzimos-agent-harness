@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Sessions, exact expiring tool approvals and a provider-independent bounded tool loop.
 use crate::{
+    file_change::{self, Description},
     grounding,
     outcomes::{self, Earlier, OpenActions, Outcome},
     Result, ToolError, desktop, device, fail,
@@ -243,7 +244,7 @@ const CORRECTABLE: &[(&str, &str)] = &[
     ("file exceeds limit", "file exceeds limit"),
     ("folder exceeds entry limit", "folder exceeds entry limit"),
     (
-        "file changed; review again",
+        tools::FILE_CHANGED,
         "Nothing was written. This file already exists or changed since you read it. Read it with file_read first, then write it with that sha256 as expected_sha256.",
     ),
     ("invalid command arguments", "invalid command arguments"),
@@ -1155,22 +1156,25 @@ pub(crate) async fn ask(session: &Shared, question: Question<'_>) -> Option<Appr
     Some(decision)
 }
 
-/// How much of an existing file a write replaces, for the person who decides about it.
-fn replaced(path: &str, before: &str, after: &str) -> String {
-    let mut added: Vec<_> = after.lines().collect();
-    let (mut kept, mut removed) = (0, 0);
-    for line in before.lines() {
-        if let Some(at) = added.iter().position(|new| *new == line) {
-            added.remove(at);
-            kept += 1;
-        } else {
-            removed += 1;
-        }
+/// How a file write changes an existing file. Nothing for a new file. The digest ties the
+/// answer to the version that was read, and the write checks it again.
+fn file_changes(session: &Shared, arguments: &Value) -> Result<Option<Description>> {
+    let state = session.borrow();
+    let (Some(workspace), Some(path), Some(text)) = (
+        state.workspace.as_ref(),
+        arguments["path"].as_str(),
+        arguments["text"].as_str(),
+    ) else {
+        return Ok(None);
+    };
+    let Ok(before) = workspace.read(path) else {
+        return Ok(None);
+    };
+    if before["sha256"] != arguments["expected_sha256"] {
+        return fail(tools::FILE_CHANGED);
     }
-    format!(
-        "Replaces the text of {path}. Lines removed: {removed}, added: {}, unchanged: {kept}.",
-        added.len()
-    )
+    let before = before["text"].as_str().unwrap_or_default();
+    Ok(Some(file_change::describe(path, before, text)))
 }
 
 async fn approval(
@@ -1186,7 +1190,7 @@ async fn approval(
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
-        .join(" ");
+        .join("\n");
     let decision = ask(
         session,
         Question {
@@ -1521,17 +1525,11 @@ pub(crate) async fn invoke(
     };
     let review_reason = flagged.as_deref().or(review_reason);
     let approval_arguments = extension.as_ref().unwrap_or(&arguments_value);
-    let change = (name == "file_write")
-        .then(|| {
-            let path = arguments_value["path"].as_str()?;
-            let before = session.borrow().workspace.as_ref()?.read(path).ok()?;
-            Some(replaced(
-                path,
-                before["text"].as_str()?,
-                arguments_value["text"].as_str()?,
-            ))
-        })
-        .flatten();
+    let changes = if name == "file_write" {
+        file_changes(session, &arguments_value)
+    } else {
+        Ok(None)
+    };
     let target = {
         let state = session.borrow();
         match name {
@@ -1551,7 +1549,11 @@ pub(crate) async fn invoke(
                 .map(str::to_owned),
         }
     };
+    // A file the Assistant wrote itself can lose lines too, without a read before it.
+    let removes = matches!(&changes, Ok(Some(changes)) if changes.removes)
+        && session.borrow().approval_mode != ApprovalMode::FullSend;
     let needs_approval = review_reason.is_some()
+        || removes
         || device_tool.map_or_else(
             || {
                 !desktop_tool
@@ -1585,6 +1587,7 @@ pub(crate) async fn invoke(
                 .ok_or_else(|| ToolError(NO_WORKSPACE.into()))?
                 .check_write_path(path)?;
         }
+        let changes = changes?;
         if needs_approval {
             let steered = Rc::clone(&session.borrow().steered);
             let mut question = Box::pin(approval(
@@ -1593,7 +1596,7 @@ pub(crate) async fn invoke(
                 name,
                 approval_arguments,
                 &grant,
-                (device_tool.is_some(), review_reason, target.as_deref(), change.as_deref()),
+                (device_tool.is_some(), review_reason, target.as_deref(), changes.as_ref().map(|changes| changes.text.as_str())),
                 flagged.is_some().then_some(FLAGGED_COMMAND_WAIT),
             ));
             // A new message makes the open question outdated, so it is withdrawn.
@@ -3003,7 +3006,7 @@ pub(crate) async fn run_configured(
                             }
                             if known_local
                                 && name == "file_write"
-                                && outcome.as_ref().is_err_and(|error| error.0 == "file changed; review again")
+                                && outcome.as_ref().is_err_and(|error| error.0 == tools::FILE_CHANGED)
                                 && let Some(path) = arguments.get("path").and_then(Value::as_str)
                             {
                                 digests.remove(path);
@@ -4348,11 +4351,81 @@ mod transcript_tests {
         assert_eq!(state.messages.last().unwrap()["content"], "Saved bulbs.txt.");
     }
 
-    #[test]
-    fn a_question_about_a_replacement_says_how_much_text_changes() {
+    #[tokio::test]
+    async fn the_card_shows_the_lines_a_save_removes_and_a_no_keeps_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("list.txt");
+        let session = Rc::new(RefCell::new(
+            Session::new(
+                Some(Workspace::new(dir.path(), &[]).unwrap()),
+                "local",
+                "minicpm5-1b",
+                ApprovalMode::WorkspaceEdits,
+                Access::Off,
+                "default",
+            )
+            .unwrap(),
+        ));
+        let step = Rc::new(std::cell::Cell::new(0));
+        let complete: Complete = Rc::new(move |_, _| {
+            let (name, arguments) = match step.replace(step.get() + 1) {
+                0 => (
+                    "file_write",
+                    json!({"path": "list.txt", "text": "Milk 1\nEggs 6\nJam 2\n"}),
+                ),
+                1 => (
+                    "file_write",
+                    json!({"path": "list.txt", "text": "Milk 1\nJam 3\n"}),
+                ),
+                _ => return Box::pin(async { Ok(assistant("Done.", vec![])) }),
+            };
+            let call = json!({"id": format!("c{}", step.get()), "type": "function",
+                "function": {"name": name, "arguments": arguments.to_string()}});
+            Box::pin(async move { Ok(assistant("", vec![call])) })
+        });
+        let turn = run_configured(
+            &session,
+            "Write list.txt, then change the jam to 3.",
+            &complete,
+            None,
+            6,
+            TurnProfile {
+                instructions: None,
+                model: "minicpm5-1b",
+                task: Task::Write,
+                attachments: Vec::new(),
+                replace: None,
+                verified_desktop: false,
+                context_tokens: None,
+            },
+        );
+        let person = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let asked = session
+                    .borrow()
+                    .events
+                    .iter()
+                    .find(|event| event["type"] == "approval.requested")
+                    .cloned();
+                if let Some(asked) = asked {
+                    let text = |key: &str| asked[key].as_str().unwrap();
+                    assert!(text("reason").ends_with("unchanged: 1.\n− Eggs 6\n− Jam 2\n+ Jam 3"));
+                    session
+                        .borrow_mut()
+                        .resolve(text("request_id"), text("binding"), &json!(false), None)
+                        .unwrap();
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        tokio::select! {
+            done = turn => done.unwrap(),
+            () = person => unreachable!(),
+        };
         assert_eq!(
-            super::replaced("a.txt", "Milk\nEggs\nMilk\n", "Milk\nOats\n"),
-            "Replaces the text of a.txt. Lines removed: 2, added: 1, unchanged: 1."
+            std::fs::read_to_string(target).unwrap(),
+            "Milk 1\nEggs 6\nJam 2\n"
         );
     }
 

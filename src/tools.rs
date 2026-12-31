@@ -19,6 +19,7 @@ use std::{
 use tokio::io::AsyncReadExt;
 
 pub const MAX_BYTES: usize = 256 * 1024;
+pub(crate) const FILE_CHANGED: &str = "file changed; review again";
 
 #[allow(unsafe_code, reason = "Linux syscall ABI (openat).")]
 fn openat(dir: i32, name: impl AsRef<OsStr>, flags: i32, mode: u32) -> std::io::Result<OwnedFd> {
@@ -109,7 +110,7 @@ fn replace_reviewed(
         .metadata()
         .map_err(|_| ToolError("current file unavailable".into()))?;
     if (a.dev(), a.ino()) != (b.dev(), b.ino()) || value != *snapshot {
-        return fail("file changed; review again");
+        return fail(FILE_CHANGED);
     }
     let from = CString::new(temporary).unwrap();
     let to = CString::new(name).unwrap();
@@ -341,7 +342,7 @@ impl Workspace {
             }
         };
         if previous.as_ref().and_then(|(_, p)| p["sha256"].as_str()) != expected {
-            return fail("file changed; review again");
+            return fail(FILE_CHANGED);
         }
         let temporary = format!(
             ".agent-backup-{}",
