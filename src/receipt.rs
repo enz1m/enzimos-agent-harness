@@ -10,6 +10,7 @@ pub(crate) const CHECK_FIRST: &str = "It is not known whether the earlier try of
 /// Failures that leave open whether a changing call took effect.
 pub(crate) fn outcome_unknown(error: &str) -> bool {
     error == crate::mcp::APP_TIMEOUT
+        || error == crate::mcp::APP_GONE
         || error == crate::mcp::CENTER_UNAVAILABLE
         || matches!(
             error,

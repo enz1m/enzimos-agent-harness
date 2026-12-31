@@ -943,7 +943,7 @@ impl Mcp {
     /// # Errors
     /// Returns an error for an unknown tool, a refused call or transport failure.
     pub async fn call(&self, alias: &str, arguments: Value) -> Result<Value> {
-        self.call_with_review(alias, arguments, false).await
+        self.call_with_review(alias, arguments, false, &|| false).await
     }
 
     pub(crate) async fn call_with_review(
@@ -951,6 +951,7 @@ impl Mcp {
         alias: &str,
         arguments: Value,
         require_once: bool,
+        held: &dyn Fn() -> bool,
     ) -> Result<Value> {
         if APP_TOOLS.contains(&alias) {
             let client = self
@@ -967,6 +968,7 @@ impl Mcp {
                     arguments["arguments"].clone(),
                     Some(&manifest),
                     require_once,
+                    held,
                 )
                 .await;
             }
@@ -1012,6 +1014,7 @@ impl Mcp {
                 arguments,
                 route.manifest.as_deref(),
                 require_once,
+                held,
             )
             .await
             .map_err(|error| {
@@ -1828,6 +1831,7 @@ pub(crate) const TARGET_CHANGED: &str =
 const REFUSED_ARGUMENTS: &str =
     "Invalid arguments: check each value against the function's parameters.";
 pub(crate) const APP_TIMEOUT: &str = "The app refused: it did not answer in time. The action may still finish, so check before repeating it.";
+pub(crate) const APP_GONE: &str = "The app closed before it answered. The action may have happened, so check before repeating it.";
 pub(crate) const APP_CLOSED: &str = "The app refused: it is not running or not installed.";
 
 /// Passes on what one of the project's own apps says about a refused call.
@@ -1867,7 +1871,16 @@ fn center_result(reply: &Value) -> Result<Value> {
             }
             Some("schema_validation_failed") => REFUSED_ARGUMENTS,
             Some("deadline_exceeded" | "timeout") => APP_TIMEOUT,
-            Some("app_unavailable" | "app_disconnected" | "app_uninstalled") => APP_CLOSED,
+            // The Center uses one code for an app that never got the call and one that did.
+            Some("app_disconnected") => APP_GONE,
+            Some("app_unavailable")
+                if error["message"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("before returning")) =>
+            {
+                APP_GONE
+            }
+            Some("app_unavailable" | "app_uninstalled") => APP_CLOSED,
             Some("document_changed" | "folder_changed") => TARGET_CHANGED,
             Some("unavailable") => crate::device::UNAVAILABLE,
             Some("locked") => crate::device::LOCKED,
@@ -1894,6 +1907,7 @@ async fn call_center(
     arguments: Value,
     manifest: Option<&str>,
     require_once: bool,
+    held: &dyn Fn() -> bool,
 ) -> Result<Value> {
     let mut request = json!({"name":"enzui_call","arguments":{
         "app_id":app, "function_id":id, "arguments":arguments,
@@ -1914,6 +1928,10 @@ async fn call_center(
                     return fail(crate::runtime::ACTION_DECLINED);
                 }
                 tokio::time::sleep(Duration::from_millis(750)).await;
+                // Asking again would run the call once the person has allowed it.
+                if held() {
+                    return fail(crate::receipt::NEW_MESSAGE);
+                }
             }
             Err(error) => {
                 let refused = reply["content"][0]["text"]
@@ -1921,7 +1939,7 @@ async fn call_center(
                     .and_then(|text| serde_json::from_str::<Value>(text).ok())
                     .unwrap_or_default();
                 return Err(match error.0.as_str() {
-                    APP_TIMEOUT | APP_CLOSED | REFUSED_ARGUMENTS => error,
+                    APP_TIMEOUT | APP_CLOSED | APP_GONE | REFUSED_ARGUMENTS => error,
                     known if app == SETTINGS_APP && known != CENTER_UNAVAILABLE => error,
                     _ => app_reason(app, &refused).map_or(error, ToolError),
                 });

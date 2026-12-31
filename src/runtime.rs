@@ -636,7 +636,10 @@ impl TurnTrust {
                         && let Some(mut result) = message["content"]
                             .as_str()
                             .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                        && result["ok"] == true
+                        // A failed action can carry the app's words too.
+                        && (result["ok"] == true
+                            || !result["result"].is_null()
+                            || !result["partial"].is_null())
                     {
                         // Calls made by agent programs keep their result as text.
                         if let Some(value) = result["result"]
@@ -1565,6 +1568,8 @@ pub(crate) async fn invoke(
         json!({"call_id": call_id, "tool": name, "arguments": Value::Object(arguments.clone())}),
     );
     let started = Instant::now();
+    let local = Profile::is_builtin(&session.borrow().provider, model);
+    let held = || local && !session.borrow().steers.is_empty();
     let outcome = async {
         if let Some(outcome) = without_folder(session, name, &arguments_value) {
             return outcome;
@@ -1580,8 +1585,9 @@ pub(crate) async fn invoke(
                 .ok_or_else(|| ToolError(NO_WORKSPACE.into()))?
                 .check_write_path(path)?;
         }
-        if needs_approval
-            && !approval(
+        if needs_approval {
+            let steered = Rc::clone(&session.borrow().steered);
+            let mut question = Box::pin(approval(
                 session,
                 call_id,
                 name,
@@ -1589,14 +1595,27 @@ pub(crate) async fn invoke(
                 &grant,
                 (device_tool.is_some(), review_reason, target.as_deref(), change.as_deref()),
                 flagged.is_some().then_some(FLAGGED_COMMAND_WAIT),
-            )
-            .await
-        {
-            return fail(if name == "bash" {
-                COMMAND_DENIED
-            } else {
-                ACTION_DECLINED
-            });
+            ));
+            // A new message makes the open question outdated, so it is withdrawn.
+            let allowed = loop {
+                tokio::select! {
+                    biased;
+                    () = steered.notified() => if held() {
+                        return fail(crate::receipt::NEW_MESSAGE);
+                    },
+                    answer = &mut question => break answer,
+                }
+            };
+            if held() {
+                return fail(crate::receipt::NEW_MESSAGE);
+            }
+            if !allowed {
+                return fail(if name == "bash" {
+                    COMMAND_DENIED
+                } else {
+                    ACTION_DECLINED
+                });
+            }
         }
         session.borrow_mut().open_actions.sent();
         if let Some(tool) = device_tool {
@@ -1781,7 +1800,7 @@ pub(crate) async fn invoke(
             _ => {
                 let fresh = session.borrow().turn_trust.fresh_broker_review;
                 mcp.unwrap()
-                    .call_with_review(name, Value::Object(arguments.clone()), fresh)
+                    .call_with_review(name, Value::Object(arguments.clone()), fresh, &held)
                     .await
             }
         }
@@ -2342,6 +2361,7 @@ pub(crate) async fn run_configured(
                     setting_call = None;
                     correction = None;
                     corrected = false;
+                    questioned.clear();
                 }
                 if steered
                     && (known_local || task != Task::Full)
@@ -2844,7 +2864,9 @@ pub(crate) async fn run_configured(
                             let key = (name.to_owned(), Value::Object(arguments.clone()));
                             let call = outcomes::key(name, &arguments);
                             stop = session.borrow().open_actions.blocks(&call);
-                            let named = questioned.iter().position(|known| *known == call);
+                            let named = questioned
+                                .iter()
+                                .position(|(known, told)| *known == call && *told < step);
                             let named = named.map(|at| questioned.remove(at)).is_some();
                             let again = named || earlier.succeeded(&call);
                             if stop.is_none() && let Some(done) = earlier.done(&call, step) {
@@ -2867,7 +2889,7 @@ pub(crate) async fn run_configured(
                                 objection = grounding::Known::from(&session.borrow().messages)
                                     .objection(&call, named);
                                 if objection.is_some() {
-                                    questioned.push(call.clone());
+                                    questioned.push((call.clone(), step));
                                 }
                             }
                             asked = Some(call);
@@ -3198,7 +3220,7 @@ pub(crate) async fn run_configured(
                 };
                 if let Some(call) = asked {
                     session.borrow_mut().open_actions.note(&call, state);
-                    earlier.note(call, &content, state, step);
+                    earlier.note(call, &content, state);
                 }
                 let mut s = session.borrow_mut();
                 let room = CONTEXT_LIMIT
@@ -3244,6 +3266,8 @@ pub(crate) async fn run_configured(
     };
     let mut s = session.borrow_mut();
     close_batch(&mut s.messages);
+    // A message that came after the last step is answered with the next request.
+    s.take_steers();
 
     if known_local && (incomplete || cut_short) {
         s.emit(
@@ -4172,52 +4196,98 @@ mod transcript_tests {
     }
 
     #[tokio::test]
-    async fn a_change_waits_when_the_person_writes_while_it_is_being_chosen() {
-        let dir = tempfile::tempdir().unwrap();
-        let chat = desktop_session(dir.path());
-        let writer = Rc::downgrade(&chat);
-        let step = Rc::new(std::cell::Cell::new(0));
-        let complete: Complete = Rc::new(move |body, _| {
-            let n = step.replace(step.get() + 1);
-            if n == 0 {
-                let chat = writer.upgrade().unwrap();
-                chat.borrow_mut().steer("no wait, leave it").unwrap();
-            } else {
-                assert!(body["messages"].to_string().contains("no wait, leave it"));
+    async fn a_change_waits_when_the_person_writes_before_it_runs() {
+        for asking in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let chat = desktop_session(dir.path());
+            if asking {
+                chat.borrow_mut().approval_mode = ApprovalMode::Ask;
             }
-            Box::pin(async move {
-                Ok(match n {
-                    0 => assistant(
+            let writer = Rc::downgrade(&chat);
+            let step = Rc::new(std::cell::Cell::new(0));
+            let complete: Complete = Rc::new(move |body, _| {
+                let n = step.replace(step.get() + 1);
+                if n == 0 && !asking {
+                    let chat = writer.upgrade().unwrap();
+                    chat.borrow_mut().steer("no wait, leave it").unwrap();
+                } else if n == 1 {
+                    assert!(body["messages"].to_string().contains("no wait, leave it"));
+                    // The last step: this one can only be answered with the next request.
+                    let chat = writer.upgrade().unwrap();
+                    chat.borrow_mut().steer("and thanks").unwrap();
+                }
+                Box::pin(async move {
+                    let write = json!({"path": "bulbs.txt", "text": "Buy tulips"});
+                    let (name, arguments) = if n == 0 {
+                        ("file_write", write.to_string())
+                    } else {
+                        ("files_list", "{}".into())
+                    };
+                    Ok(assistant(
                         "",
-                        vec![json!({"id":"a","type":"function","function":{"name":"file_write",
-                            "arguments":json!({"path":"bulbs.txt","text":"Buy tulips"}).to_string()}})],
-                    ),
-                    _ => assistant("Left as it was.", vec![]),
+                        vec![json!({"id": n.to_string(), "type": "function",
+                            "function": {"name": name, "arguments": arguments}})],
+                    ))
                 })
-            })
-        });
-        run_configured(
-            &chat,
-            "Save bulbs.txt with: Buy tulips",
-            &complete,
-            None,
-            6,
-            TurnProfile {
-                instructions: None,
-                model: Profile::VISION_MODEL,
-                task: Task::Files,
-                attachments: vec![],
-                replace: None,
-                verified_desktop: false,
-                context_tokens: None,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(!dir.path().join("bulbs.txt").exists());
-        let state = chat.borrow();
-        let reply = state.messages.iter().find(|m| m["role"] == "tool").unwrap();
-        assert!(reply["content"].as_str().unwrap().contains(crate::receipt::NEW_MESSAGE));
+            });
+            let turn = run_configured(
+                &chat,
+                "Save bulbs.txt with: Buy tulips",
+                &complete,
+                None,
+                2,
+                TurnProfile {
+                    instructions: None,
+                    model: Profile::VISION_MODEL,
+                    task: Task::Files,
+                    attachments: vec![],
+                    replace: None,
+                    verified_desktop: false,
+                    context_tokens: None,
+                },
+            );
+            let person = async {
+                while asking && chat.borrow().pending.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                if asking {
+                    chat.borrow_mut().steer("no wait, leave it").unwrap();
+                }
+            };
+            let (ended, ()) = tokio::join!(turn, person);
+            assert!(ended.is_err());
+            assert!(!dir.path().join("bulbs.txt").exists());
+            let state = chat.borrow();
+            assert!(state.pending.is_empty());
+            let reply = state.messages.iter().find(|m| m["role"] == "tool").unwrap();
+            assert!(
+                reply["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains(crate::receipt::NEW_MESSAGE)
+            );
+            let last = state.messages.last().unwrap();
+            assert_eq!(last["content"], "and thanks");
+        }
+    }
+
+    #[test]
+    fn a_failed_action_still_counts_as_outside_content() {
+        let history = |answer: Value| {
+            let calls = json!([{"id": "a", "type": "function",
+                "function": {"name": "start_timer", "arguments": "{\"seconds\":60}"}}]);
+            TurnTrust::from_history(&[
+                json!({"role": "assistant", "content": "", "tool_calls": calls}),
+                json!({"role": "tool", "tool_call_id": "a", "content": answer.to_string()}),
+            ])
+            .review_action("file_rename", false)
+        };
+        let result = json!({"started": false});
+        assert!(history(json!({"ok": true, "result": result})));
+        assert!(history(
+            json!({"ok": false, "error": crate::receipt::REFUSED, "result": result})
+        ));
+        assert!(!history(json!({"ok": false, "error": "invalid tool request"})));
     }
 
     #[tokio::test]

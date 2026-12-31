@@ -232,8 +232,8 @@ pub(crate) fn checkable<'a>(call: &Call, mut tools: impl Iterator<Item = &'a str
 struct Done {
     call: Call,
     told: String,
-    step: usize,
-    offered: bool,
+    /// The step in which the model was told.
+    offered: Option<usize>,
 }
 
 /// What the model was told in this request, and what already succeeded.
@@ -246,16 +246,16 @@ pub(crate) struct Earlier {
 
 impl Earlier {
     /// The receipt of an identical earlier success, unless this call is meant as another
-    /// one: sent twice in one reply, or sent again after the model was told.
+    /// one: sent again after the model was told.
     pub(crate) fn done(&mut self, call: &Call, step: usize) -> Option<(String, &'static str)> {
         let known = self.done.iter_mut().find(|known| known.call == *call)?;
         if !adds(&call.0) {
             return Some((known.told.clone(), SUCCEEDED));
         }
-        if known.step == step || known.offered {
+        if known.offered.is_some_and(|told| told < step) {
             return None;
         }
-        known.offered = true;
+        known.offered = Some(step);
         Some((known.told.clone(), AGAIN))
     }
 
@@ -279,7 +279,7 @@ impl Earlier {
             .any(|(known, tries)| known == call && *tries >= TRIES)
     }
 
-    pub(crate) fn note(&mut self, call: Call, told: &str, outcome: Outcome, step: usize) {
+    pub(crate) fn note(&mut self, call: Call, told: &str, outcome: Outcome) {
         match outcome {
             Outcome::Changed => {
                 self.told.clear();
@@ -293,8 +293,7 @@ impl Earlier {
                 self.done.push(Done {
                     call,
                     told: told.to_owned(),
-                    step,
-                    offered: false,
+                    offered: None,
                 });
                 return;
             }
@@ -363,14 +362,14 @@ mod tests {
 
         let mut earlier = Earlier::default();
         let blank = call("text_new_document", json!({}));
-        earlier.note(blank.clone(), "one", Outcome::Changed, 0);
-        assert_eq!(earlier.done(&blank, 0), None);
+        earlier.note(blank.clone(), "one", Outcome::Changed);
+        assert_eq!(earlier.done(&blank, 0).unwrap().1, AGAIN);
+        assert_eq!(earlier.done(&blank, 0).unwrap().1, AGAIN);
         let night = |on: bool| call("set_setting", json!({"id": "night_light", "value": on}));
-        earlier.note(night(true), "on", Outcome::Changed, 1);
-        assert_eq!(earlier.done(&blank, 2), Some(("one".into(), AGAIN)));
-        assert_eq!(earlier.done(&blank, 3), None);
+        earlier.note(night(true), "on", Outcome::Changed);
+        assert_eq!(earlier.done(&blank, 1), None);
         assert_eq!(earlier.done(&night(true), 4).unwrap().1, SUCCEEDED);
-        earlier.note(night(false), "off", Outcome::Changed, 5);
+        earlier.note(night(false), "off", Outcome::Changed);
         assert_eq!(earlier.done(&night(true), 6), None);
         assert!(earlier.lost(&class()) && !earlier.lost(&class()));
     }
