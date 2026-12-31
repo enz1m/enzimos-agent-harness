@@ -1092,6 +1092,54 @@ impl Session {
         }
     }
 
+    /// Whether a local model is about to replace a file that neither the user named
+    /// nor this conversation already wrote.
+    fn replaces_unmentioned(&self, arguments: &Value) -> bool {
+        let Some(path) = arguments["path"].as_str() else {
+            return false;
+        };
+        if self.provider != "local"
+            || self.approval_mode == ApprovalMode::FullSend
+            || arguments["expected_sha256"].is_null()
+        {
+            return false;
+        }
+        let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+        let stem = name.split('.').next().unwrap_or_default();
+        let words: Vec<_> = stem
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect();
+        let named = self.messages.iter().any(|message| {
+            message["role"] == "user"
+                && message["content"].as_str().is_some_and(|text| {
+                    let text = text.to_lowercase();
+                    text.contains(&name) || (!words.is_empty() && words.iter().all(|w| text.contains(w)))
+                })
+        });
+        let wrote = || {
+            self.messages.iter().any(|message| {
+                message["tool_calls"].as_array().is_some_and(|calls| {
+                    calls.iter().any(|call| {
+                        call["function"]["name"] == "file_write"
+                            && call["function"]["arguments"]
+                                .as_str()
+                                .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                                .is_some_and(|a| a["path"] == path)
+                            && self.messages.iter().any(|reply| {
+                                reply["role"] == "tool"
+                                    && reply["tool_call_id"] == call["id"]
+                                    && reply["content"]
+                                        .as_str()
+                                        .is_some_and(|text| text.contains("\"sha256\""))
+                            })
+                    })
+                })
+            })
+        };
+        !named && !wrote()
+    }
+
     fn needs_approval(&self, name: &str, arguments: &Value, grant: &str) -> bool {
         if self.approval_mode == ApprovalMode::FullSend
             || matches!(
@@ -1511,8 +1559,13 @@ pub(crate) async fn invoke(
         "file_write" | "file_rename" => {
             let mut session = session.borrow_mut();
             session.workspace_changes += 1;
-            (session.workspace_changes >= 4)
-                .then_some("This turn is making several changes to workspace files.")
+            if session.workspace_changes >= 4 {
+                Some("This turn is making several changes to workspace files.")
+            } else if name == "file_write" && session.replaces_unmentioned(&arguments_value) {
+                Some("This replaces the text of an existing file you did not name.")
+            } else {
+                None
+            }
         }
         "add_extension" => Some(match arguments_value["kind"].as_str() {
             Some("stdio") => {
@@ -4197,6 +4250,20 @@ mod transcript_tests {
         assert_eq!(earlier.done(&call("calendar_create_event")), Some("done"));
         earlier.note(call("set_setting"), "done", Outcome::Changed);
         assert_eq!(earlier.done(&call("calendar_create_event")), None);
+    }
+
+    #[test]
+    fn replacing_a_file_nobody_named_is_reviewed() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = desktop_session(dir.path());
+        let mut chat = chat.borrow_mut();
+        chat.provider = "local".into();
+        chat.approval_mode = ApprovalMode::WorkspaceEdits;
+        chat.messages = vec![json!({"role": "user", "content": "Add oats to my shopping list"})];
+        let edit = |path: &str| json!({"path": path, "text": "x", "expected_sha256": "0"});
+        assert!(!chat.replaces_unmentioned(&edit("shopping-list.txt")));
+        assert!(chat.replaces_unmentioned(&edit("budget.txt")));
+        assert!(!chat.replaces_unmentioned(&json!({"path": "budget.txt", "text": "x", "expected_sha256": null})));
     }
 
     #[tokio::test]
