@@ -117,6 +117,10 @@ The tests use private sockets, a scripted provider and local MCP fixtures.
 Use a disposable system for installed service activation, cgroup limits and
 desktop integration checks.
 
+## Community
+
+Questions, ideas or something to show? Join the [enzimOS forum](https://forum.enzim.dev).
+
 ## License
 
 [MIT](LICENSE)
