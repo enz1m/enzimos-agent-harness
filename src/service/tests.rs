@@ -295,6 +295,13 @@ async fn cloud_workspace_file_reads_require_once_only_consent() {
                     vec![
                         runtime::assistant(
                             "",
+                            vec![
+                                call("open", "list_tools", json!({"area":"files"})),
+                                call("premature", tool, json!({"path":"notes.txt"})),
+                            ],
+                        ),
+                        runtime::assistant(
+                            "",
                             vec![call("read", tool, json!({"path":"notes.txt"}))],
                         ),
                         runtime::assistant("done", vec![]),
@@ -327,7 +334,20 @@ async fn cloud_workspace_file_reads_require_once_only_consent() {
                     )
                     .await
                     .expect("file approval");
-                    assert_eq!(seen.borrow().len(), 1);
+                    assert_eq!(seen.borrow().len(), 2);
+                    assert_eq!(seen.borrow()[0]["tools"].as_array().unwrap().len(), 3);
+                    assert!(
+                        seen.borrow()[1]["tools"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|t| t["function"]["name"] == tool)
+                    );
+                    assert!(
+                        seen.borrow()[1]["messages"]
+                            .to_string()
+                            .contains("Nothing ran")
+                    );
                     assert_eq!(event["target"], json!(file));
                     assert_eq!(event["once_only"], true);
                     let mut decision = json!({
@@ -349,7 +369,7 @@ async fn cloud_workspace_file_reads_require_once_only_consent() {
                     &json!({"ok": true, "turn_finished": true})
                 );
                 let seen = seen.borrow();
-                assert_eq!(seen.len(), if allow { 2 } else { 1 });
+                assert_eq!(seen.len(), if allow { 3 } else { 2 });
                 assert_eq!(
                     seen.iter()
                         .any(|body| body.to_string().contains("fixture text")),
@@ -1183,6 +1203,7 @@ fn workspace_tools_refuse_without_prompt_when_no_workspace_is_set() {
 
         // Now test command with scratch=false vs scratch=true when scratch space is available.
         let (complete2, seen2) = scripted(vec![
+            runtime::assistant("", vec![call("load", "load_tool", json!({"name":"command"}))]),
             runtime::assistant(
                 "",
                 vec![call("c1", "command", json!({"argv": ["echo", "hi"], "writable": false, "network": false, "scratch": false}))],
@@ -1235,11 +1256,11 @@ fn workspace_tools_refuse_without_prompt_when_no_workspace_is_set() {
         );
         {
             let seen2 = seen2.borrow();
-            let tool_msg = seen2[1]["messages"]
+            let tool_msg = seen2[2]["messages"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|m| m["role"] == "tool")
+                .find(|m| m["tool_call_id"] == "c1")
                 .unwrap();
             let content = tool_msg["content"].as_str().unwrap_or_default();
             assert!(

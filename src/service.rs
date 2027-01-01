@@ -590,6 +590,10 @@ fn items(messages: &[Value]) -> Vec<Value> {
                 else {
                     continue;
                 };
+                if message.get(crate::discovery::FOUND).is_some() {
+                    items[index] = Value::Null;
+                    continue;
+                }
                 let result = message["content"]
                     .as_str()
                     .and_then(|c| serde_json::from_str::<Value>(c).ok())
@@ -610,6 +614,7 @@ fn items(messages: &[Value]) -> Vec<Value> {
             _ => {}
         }
     }
+    items.retain(|item| !item.is_null());
     items
 }
 
@@ -1714,14 +1719,7 @@ impl Service {
                     let configured = !mcp.schemas.borrow().is_empty();
                     if verified_desktop && !crate::device::legacy_enabled() {
                         let previous = session.borrow_mut().center_client.take();
-                        let _ = mcp
-                            .start_center(
-                                local
-                                    || agent.is_some()
-                                    || crate::local::Task::uses_browser(&prompt),
-                                previous,
-                            )
-                            .await;
+                        let _ = mcp.start_center(true, previous).await;
                     }
                     if let Some(agent) = agent {
                         let chosen = session
@@ -1754,7 +1752,7 @@ impl Service {
                     let active = (!mcp.schemas.borrow().is_empty()).then_some(&*mcp);
                     let (automatic, task, screenshots) = {
                         let session = session.borrow();
-                        let task = if selected.is_empty() && !configured {
+                        let task = if local && selected.is_empty() && !configured {
                             let history = replace
                                 .map_or(session.messages.as_slice(), |i| &session.messages[..i]);
                             crate::local::Task::from_turn(&prompt, history)

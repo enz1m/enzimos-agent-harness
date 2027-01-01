@@ -152,7 +152,7 @@ and every 30 minutes. `command` can use the scratch directory with
   the text it recognizes in them. Later turns retain document text, recognized
   text and image names as context.
   While the chat holds a picture, a model that can see also gets the `zoom_picture`
-  tool, listed after all others. It returns a cut-out of the original, or of the
+  tool, listed last on local models and in the system area online. It returns a cut-out of the original, or of the
   attachment's `jpeg` when the original is no longer kept.
   Supply the current approval_mode when Allow all is active and the current
   screenshots setting when enabled. If supplied, both settings must match.
@@ -200,6 +200,17 @@ one of the bundled local models, the harness trims old turns from the model's
 view to fit a request budget for messages, instructions and schemas. The budget scales with the local model’s reported context size.
 Tool results have a 3 KiB limit for those models and a 96 KiB limit for other
 models. Cut results carry a `truncated` marker.
+
+Online models start with `list_areas`, `list_tools` and `load_tool`. Opening
+an area adds its tools to subsequent requests. Larger areas return pages
+of names to select with `load_tool`. The `enzui` area
+includes paginated app and function discovery for apps without direct
+aliases. Each request includes current definitions for names opened
+in the retained transcript. Trimming a discovery result closes its tools
+unless another retained result also opens them. App descriptions appear
+only in current definitions. Discovery never runs an action. A direct
+call must use a tool advertised in that request and follows the usual
+approval rules.
 
 Bundled local models receive the available tool catalog on every step.
 Keyword matches can add optional suggestions to the active user message in

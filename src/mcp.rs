@@ -426,6 +426,14 @@ impl Mcp {
             .collect()
     }
 
+    pub(crate) fn overflow_schemas(&self) -> Vec<Value> {
+        self.center_overflow_tools
+            .borrow()
+            .iter()
+            .map(|t| t.schema.clone())
+            .collect()
+    }
+
     /// Every tool as an MCP server lists it. An agent program has room for all app
     /// functions and for their full descriptions.
     pub(crate) fn listing(&self) -> Vec<Value> {

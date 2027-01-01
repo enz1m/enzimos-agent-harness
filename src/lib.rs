@@ -8,6 +8,7 @@ mod clock;
 mod command_policy;
 mod desktop;
 mod device;
+mod discovery;
 mod extensions;
 mod file_change;
 mod grounding;

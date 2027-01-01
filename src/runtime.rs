@@ -4,7 +4,7 @@ use crate::{
     file_change::{self, Description},
     grounding,
     outcomes::{self, Earlier, OpenActions, Outcome},
-    Result, ToolError, desktop, device, fail,
+    Result, ToolError, desktop, device, discovery, fail,
     local::{Profile, Task},
     local_actions::Evidence,
     local_desktop, local_repair,
@@ -639,6 +639,9 @@ impl TurnTrust {
                     let Some(name) = call["function"]["name"].as_str() else {
                         continue;
                     };
+                    if message.get(discovery::FOUND).is_some() {
+                        continue;
+                    }
                     if message[PROGRAM_TOOL] == true {
                         trust.observe_program(name);
                     } else if Self::untrusted_result(name)
@@ -2258,6 +2261,7 @@ pub(crate) async fn run_configured(
         (s.provider.clone(), s.screenshots, s.terminal, s.server)
     };
     let known_local = Profile::is_builtin(&provider, model);
+    let areas = provider != "local";
     // The small on-device models never get the terminal.
     let terminal = terminal && !known_local;
     let mut tools = tools_schema(
@@ -2272,7 +2276,7 @@ pub(crate) async fn run_configured(
         retain_server_tools(&mut tools);
     }
     let mut center_schemas = Vec::new();
-    let mut boosted_schemas = Vec::new();
+    let mut extra_schemas = Vec::new();
     let mut plain_prefix = None;
     let mut setting_read = None;
     let include_app_meta = !known_local || mcp.is_some_and(Mcp::has_center_overflow);
@@ -2286,7 +2290,7 @@ pub(crate) async fn run_configured(
                 if !include_app_meta && crate::mcp::is_app_meta_tool(tool_name) {
                     continue;
                 }
-                if !known_local && tool_name == "get_setting" {
+                if !areas && !known_local && tool_name == "get_setting" {
                     setting_read = Some(tool.clone());
                 } else {
                     let mut tool = tool.clone();
@@ -2308,8 +2312,11 @@ pub(crate) async fn run_configured(
                 session.borrow().scratch.is_some(),
             );
         }
-        boosted_schemas =
-            mcp.boosted_center_schemas(prompt, last_called(&session.borrow().messages));
+        extra_schemas = if areas {
+            mcp.overflow_schemas()
+        } else {
+            mcp.boosted_center_schemas(prompt, last_called(&session.borrow().messages))
+        };
     }
     retain_available_tools(
         &mut tools,
@@ -2343,12 +2350,15 @@ pub(crate) async fn run_configured(
         let mut image: Option<Value> = None;
         let mut looks = pictures::Looks::default();
         session.borrow_mut().pictures.start_turn();
-        let local_devices =
-            if known_local && verified_desktop && device::legacy_enabled() && device::available() {
-                device::local_tools()
-            } else {
-                Vec::new()
-            };
+        let local_devices = if (known_local || areas)
+            && verified_desktop
+            && device::legacy_enabled()
+            && device::available()
+        {
+            device::local_tools()
+        } else {
+            Vec::new()
+        };
         let local = Profile::for_model(
             &provider,
             model,
@@ -2412,7 +2422,9 @@ pub(crate) async fn run_configured(
                 s.messages.clone()
             };
             let device_request = match task {
-                Task::Device(tool) if !known_local && verified_desktop && device::available() => {
+                Task::Device(tool)
+                    if !areas && !known_local && verified_desktop && device::available() =>
+                {
                     Some(tool)
                 }
                 _ => None,
@@ -2452,8 +2464,8 @@ pub(crate) async fn run_configured(
             }
             tools.extend_from_slice(profile_tools);
             tools.extend_from_slice(&local_schemas);
-            // These depend on the request, so they follow the tools every request has.
-            tools.extend_from_slice(&boosted_schemas);
+            // Local suggestions follow the stable prefix. Online discovery sees all aliases.
+            tools.extend_from_slice(&extra_schemas);
             if let Some(tool) = device_tool {
                 tools.push(tool.schema());
             }
@@ -2463,7 +2475,24 @@ pub(crate) async fn run_configured(
             if !server && session.borrow().can_zoom(model) {
                 tools.push(pictures::schema());
             }
-            // The tool list stays as it was, so the provider can reuse its prompt cache.
+            // Dispatch only against the definitions sent at this step. Opening an
+            // area cannot authorize a second call in the same model response.
+            let catalog = if areas {
+                system["content"] = json!(format!(
+                    "{}\n{}",
+                    system["content"].as_str().unwrap_or_default(),
+                    discovery::GUIDE
+                ));
+                // An app alias can collide with a finder. Its function remains
+                // reachable through the paginated enzui tools.
+                tools.retain(|t| !discovery::finder(discovery::name(t)));
+                let catalog = std::mem::take(&mut tools);
+                tools = discovery::advertised(&catalog, &messages);
+                Some(catalog)
+            } else {
+                None
+            };
+            // Keep the advertised definitions on the final step too.
             let final_answer = step > 0 && (repeats > 1 || step + 1 == max_steps);
             if final_answer && let Some(last) = messages.last_mut().filter(|m| m["role"] == "tool")
             {
@@ -2563,6 +2592,7 @@ pub(crate) async fn run_configured(
                 let active = Some(index) == active_user || Some(index) == earlier_picture;
                 if let Some(message) = message.as_object_mut() {
                     message.remove(PROGRAM_TOOL);
+                    message.remove(discovery::FOUND);
                 }
                 // The local runtime refuses a whole chat over one saved call it cannot read.
                 if provider == "local" {
@@ -2844,6 +2874,20 @@ pub(crate) async fn run_configured(
                 let supplied = function["arguments"]
                     .as_str()
                     .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                if let Some(catalog) = &catalog
+                    && (name.is_none() || name.is_some_and(discovery::finder))
+                {
+                    let mut s = session.borrow_mut();
+                    let response = discovery::response(
+                        catalog,
+                        &tools,
+                        function["name"].as_str().unwrap_or_default(),
+                        supplied.as_ref().unwrap_or(&Value::Null),
+                        &call_id,
+                    );
+                    s.messages.push(response);
+                    continue;
+                }
                 let repaired = name.filter(|_| known_local).and_then(|name| {
                     let prompt = messages_last_user(session)?;
                     if matches!(name, "mail_search" | "mail_search_messages") {
@@ -2887,9 +2931,13 @@ pub(crate) async fn run_configured(
                         {
                             generation = None;
                         }
-                        if device_tool.is_some_and(|tool| tool.name() == name) {
+                        if device_tool.is_some_and(|tool| tool.name() == name)
+                            || (areas && local_devices.iter().any(|tool| tool.name() == name))
+                        {
                             if used_device {
-                                guidance = Some("Only one desktop action is allowed per request.".to_owned());
+                                guidance = Some(
+                                    "Only one desktop action is allowed per request.".to_owned(),
+                                );
                                 break;
                             }
                             used_device = true;
