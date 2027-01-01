@@ -34,6 +34,8 @@ const MAX_AGENT_CHATS: usize = 3;
 /// Model steps in one turn. A request that spans four apps needs more than eight.
 const MAX_STEPS: usize = 16;
 pub const MAX_FRAME: usize = 1024 * 1024;
+/// The `session.keep_picture` request, which carries a whole picture.
+const MAX_PICTURE_FRAME: usize = 8 * MAX_FRAME;
 
 const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(500);
 const CHECKPOINT_REPLY_BYTES: usize = 32 * 1024;
@@ -1083,6 +1085,7 @@ impl Service {
             "extensions.change"
             | "session.set_approval_mode"
             | "session.set_screenshots"
+            | "session.keep_picture"
             | "skills.create"
                 if self.server() =>
             {
@@ -1264,6 +1267,13 @@ impl Service {
                 let access = Access::parse(request.get("screenshots"))?;
                 session.borrow_mut().set_screenshots(access);
                 Ok(json!({"screenshots": access.wire()}))
+            }
+            "session.keep_picture" => {
+                session.borrow_mut().pictures.keep_attached(
+                    Self::text(request, "preview")?,
+                    Self::text(request, "original")?,
+                )?;
+                Ok(json!({"kept": true}))
             }
             "approval.resolve" => {
                 let request_id = Self::text(request, "request_id")?;
@@ -1803,10 +1813,18 @@ impl Service {
                     if side.is_some() {
                         crate::attachment::recognize_images(&mut attachments).await;
                     }
+                    let previews: Vec<_> = attachments.iter().map(|file| file["jpeg"].clone()).collect();
                     crate::attachment::reduce_images(
                         &mut attachments,
                         side.unwrap_or(crate::attachment::IMAGE_SIDE),
                     );
+                    for (before, file) in previews.iter().zip(&attachments) {
+                        if let (Some(before), Some(after)) = (before.as_str(), file["jpeg"].as_str())
+                            && before != after
+                        {
+                            session.borrow_mut().pictures.resized(before, after);
+                        }
+                    }
                     let context_tokens = catalog
                         .as_ref()
                         .and_then(|catalog| catalog["data"].as_array())
@@ -2028,17 +2046,20 @@ impl Service {
             tokio::time::timeout(
                 Duration::from_secs(5),
                 (&mut reader)
-                    .take(MAX_FRAME as u64 + 1)
+                    .take(MAX_PICTURE_FRAME as u64 + 1)
                     .read_until(b'\n', &mut line),
             )
             .await
             .map_err(|_| ToolError("request timed out".into()))?
             .map_err(|_| ToolError("request unavailable".into()))?;
-            if !line.ends_with(b"\n") || line.len() > MAX_FRAME {
+            if !line.ends_with(b"\n") || line.len() > MAX_PICTURE_FRAME {
                 return fail("invalid request frame");
             }
             let request: Value =
                 serde_json::from_slice(&line).map_err(|_| ToolError("invalid request".into()))?;
+            if line.len() > MAX_FRAME && request["method"] != "session.keep_picture" {
+                return fail("invalid request frame");
+            }
             if request["schema_version"] != 1 || !request["schema_version"].is_u64() {
                 return fail("unsupported request version");
             }

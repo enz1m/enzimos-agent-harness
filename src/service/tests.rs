@@ -1503,3 +1503,58 @@ async fn a_long_chat_exports_its_items_without_the_raw_messages() {
         })
         .await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_closer_look_comes_from_the_original_and_is_never_saved() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
+            use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+            let encode = |picture: DynamicImage, format| {
+                let mut bytes = std::io::Cursor::new(Vec::new());
+                picture.write_to(&mut bytes, format).unwrap();
+                STANDARD.encode(bytes.into_inner())
+            };
+            // Hard to compress, so the request is larger than an ordinary frame.
+            let mut noise = 1u32;
+            let picture = DynamicImage::ImageRgb8(RgbImage::from_fn(1600, 900, |x, _| {
+                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let [red, green, blue, _] = noise.to_be_bytes();
+                Rgb(if x < 320 { [red, green, blue] } else { [0, 0, 255] })
+            }));
+            let preview = encode(picture.thumbnail(1024, 1024), ImageFormat::Jpeg);
+            let original = encode(picture, ImageFormat::Png);
+            assert!(original.len() > MAX_FRAME);
+
+            let zoom = |arguments| runtime::assistant("", vec![call("look", "zoom_picture", arguments)]);
+            let (fixture, seen) = start(
+                json!({}),
+                vec![runtime::assistant("Hello.", vec![]), zoom(json!({"bbox": [700, 400, 800, 500]})), runtime::assistant("Blue.", vec![])],
+            )
+            .await;
+            let id = session_with_model(&fixture, "lfm3-vl-2b").await;
+            let send = |body: Value| request(&fixture.socket, body);
+            send(json!({"method": "turn.start", "session_id": id, "prompt": "Hello"})).await;
+            let kept = send(json!({"method": "session.keep_picture", "session_id": id, "preview": preview, "original": original})).await;
+            assert_eq!(kept[0]["ok"], true);
+            let frames = send(json!({"method": "turn.start", "session_id": id, "prompt": "Which color is on the right?",
+                "attachments": [{"name": "picture.png", "jpeg": preview}]})).await;
+            assert_eq!(frames.last().unwrap()["turn_finished"], true, "{frames:?}");
+
+            let seen = seen.borrow();
+            let last_tool = |index: usize| seen[index]["tools"].as_array().unwrap().last().unwrap()["function"]["name"].clone();
+            assert!(seen[1]["messages"].to_string().contains(crate::pictures::HINT));
+            assert_ne!(last_tool(0), "zoom_picture");
+            assert_eq!(last_tool(1), "zoom_picture");
+            let result = seen[2]["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(result["role"], "tool");
+            let jpeg = result["content"][1]["image_url"]["url"].as_str().unwrap();
+            let look = image::load_from_memory(&STANDARD.decode(jpeg.split_once(',').unwrap().1).unwrap()).unwrap().to_rgb8();
+            assert_eq!(look.dimensions(), (768, 432));
+            assert!(look.pixels().all(|pixel| pixel[2] > 240 && pixel[0] < 16));
+
+            let export = send(json!({"method": "session.export", "session_id": id})).await;
+            assert!(!export[0].to_string().contains(&jpeg[..200]));
+        })
+        .await;
+}

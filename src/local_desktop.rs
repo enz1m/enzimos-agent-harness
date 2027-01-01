@@ -805,9 +805,9 @@ pub(crate) fn picture_suggestions(hints: String, message: &Value) -> String {
             .as_str()
             .is_some_and(|text| !text.is_empty())
     }) {
-        "Answer in plain text without calling tools. Take words and numbers from the recognized text, and the rest from the picture."
+        "Take words and numbers from the recognized text, and the rest from the picture. If the text you need is too small to read, call zoom_picture with a box around it."
     } else {
-        "Answer in plain text from the attached picture without calling tools."
+        return crate::pictures::HINT.to_owned();
     };
     format!("Suggested local actions (optional): None needed. {source}")
 }

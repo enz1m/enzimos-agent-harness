@@ -66,6 +66,8 @@ impl Access {
 pub(crate) struct Capture {
     pub description: String,
     pub image_url: Option<String>,
+    /// The PNG as captured, for closer looks. Empty unless the image itself is shared.
+    pub original: Vec<u8>,
 }
 
 fn unavailable() -> ToolError {
@@ -255,6 +257,11 @@ fn prepare(bytes: &[u8], access: Access, target: &str, side: u32) -> Result<Capt
     };
     Ok(Capture {
         description,
+        original: if image_url.is_some() {
+            bytes.to_vec()
+        } else {
+            Vec::new()
+        },
         image_url,
     })
 }

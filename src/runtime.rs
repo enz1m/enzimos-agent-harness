@@ -9,6 +9,7 @@ use crate::{
     local_actions::Evidence,
     local_desktop, local_repair,
     mcp::Mcp,
+    pictures::{self, Pictures},
     screenshot::{self, Access},
     tools::{self, Workspace},
 };
@@ -237,6 +238,13 @@ const CORRECTABLE: &[(&str, &str)] = &[
     (screenshot::DECLINED, screenshot::DECLINED),
     (ACTION_DECLINED, DECLINED_GUIDANCE),
     ("invalid screenshot target", "invalid screenshot target"),
+    (pictures::NO_PICTURE, pictures::NO_PICTURE),
+    (pictures::BAD_BOX, pictures::BAD_BOX),
+    (pictures::SAME_PART, pictures::SAME_PART),
+    (pictures::WHOLE, pictures::WHOLE),
+    (pictures::NO_SUCH_PICTURE, pictures::NO_SUCH_PICTURE),
+    (pictures::UNREADABLE, pictures::UNREADABLE),
+    (pictures::ONE_AT_A_TIME, pictures::ONE_AT_A_TIME),
     (
         "one screenshot per model step",
         "one screenshot per model step",
@@ -668,7 +676,7 @@ impl TurnTrust {
         // Workspace membership grants access, but does not establish file provenance.
         !matches!(
             name,
-            "local_time" | "file_write" | "file_rename" | "scratch_write"
+            "local_time" | "file_write" | "file_rename" | "scratch_write" | pictures::TOOL
         )
     }
 
@@ -759,6 +767,7 @@ pub struct Session {
     inference_ms: u64,
     text_only_models: HashSet<String>,
     image_side: Option<u32>,
+    pub(crate) pictures: Pictures,
     pub(crate) title: Option<String>,
     pub(crate) desktop: Option<desktop::Control>,
     pub(crate) verified_desktop_turn: bool,
@@ -829,6 +838,7 @@ impl Session {
             inference_ms: 0,
             text_only_models: HashSet::new(),
             image_side: None,
+            pictures: Pictures::default(),
             title: None,
             desktop: None,
             verified_desktop_turn: false,
@@ -1021,6 +1031,9 @@ impl Session {
             self.screenshots = access;
             self.screenshot_granted = false;
             self.allowed_tools.remove("builtin:screenshot");
+            if access != Access::Vision {
+                self.pictures.forget_screenshots();
+            }
         }
     }
 
@@ -1031,6 +1044,15 @@ impl Session {
         if side.is_some() {
             self.text_only_models.remove(model);
         }
+    }
+
+    /// Whether the chat holds a picture that `model` can be shown a closer look of.
+    fn can_zoom(&self, model: &str) -> bool {
+        (self.provider != "local"
+            || !Profile::is_builtin("local", model)
+            || model == Profile::VISION_MODEL)
+            && !self.text_only_models.contains(model)
+            && self.pictures.any(&self.messages)
     }
 
     fn needs_approval(&self, name: &str, arguments: &Value, grant: &str) -> bool {
@@ -1044,6 +1066,7 @@ impl Session {
                     | "scratch_list"
                     | "scratch_read"
                     | "scratch_write"
+                    | pictures::TOOL
             )
             || (name == "screenshot" && self.screenshot_granted)
             || self.allowed_tools.contains(grant)
@@ -1426,6 +1449,8 @@ pub(crate) async fn invoke(
     );
     if session.borrow().server {
         retain_server_tools(&mut schemas);
+    } else if session.borrow().can_zoom(model) {
+        schemas.push(pictures::schema());
     }
     if desktop_generation.is_some() {
         schemas.extend(desktop::schemas());
@@ -1750,8 +1775,21 @@ pub(crate) async fn invoke(
                 session.borrow_mut().screenshot_granted = true;
                 if let Some(url) = capture.image_url {
                     *image = Some(screenshot::message(call_id, url));
+                    session.borrow_mut().pictures.keep_screenshot(call_id, capture.original);
                 }
                 Ok(json!({"description": capture.description, "image_attached": image.is_some()}))
+            }
+            pictures::TOOL => {
+                if image.is_some() {
+                    return fail(pictures::ONE_AT_A_TIME);
+                }
+                let chosen = {
+                    let s = &mut *session.borrow_mut();
+                    s.pictures.choose(&s.messages, &arguments)?
+                };
+                let look = pictures::cut(chosen).await?;
+                *image = Some(screenshot::message(call_id, look.url));
+                Ok(look.result)
             }
             "command" => {
                 let argv = arguments["argv"]
@@ -2041,14 +2079,12 @@ async fn complete_step(
     model: &str,
     complete: &Complete,
     mut request: Value,
-    visual: Option<Value>,
+    with_image: Option<Value>,
     delta: Delta,
 ) -> Result<Value> {
-    let Some(visual) = visual else {
+    let Some(with_image) = with_image else {
         return infer(session, complete, request, delta).await;
     };
-    let mut with_image = request.clone();
-    with_image["messages"].as_array_mut().unwrap().push(visual);
     let streamed = Rc::new(std::cell::Cell::new(false));
     let observed_delta = {
         let (streamed, delta) = (streamed.clone(), delta.clone());
@@ -2067,15 +2103,7 @@ async fn complete_step(
         result => return result,
     }
     for message in request["messages"].as_array_mut().unwrap() {
-        if message["role"] == "tool"
-            && let Some(content) = message["content"].as_str()
-            && content.contains("\"image_attached\"")
-            && let Ok(mut result) = serde_json::from_str::<Value>(content)
-            && result["result"]["image_attached"] == true
-        {
-            result["result"]["image_attached"] = json!(false);
-            message["content"] = json!(result.to_string());
-        }
+        pictures::mark_unseen(message);
     }
     infer(session, complete, request, delta).await
 }
@@ -2313,6 +2341,8 @@ pub(crate) async fn run_configured(
         let mut task = task;
         let mut seen = HashSet::new();
         let mut image: Option<Value> = None;
+        let mut looks = pictures::Looks::default();
+        session.borrow_mut().pictures.start_turn();
         let local_devices =
             if known_local && verified_desktop && device::legacy_enabled() && device::available() {
                 device::local_tools()
@@ -2429,6 +2459,9 @@ pub(crate) async fn run_configured(
             }
             if desktop_generation.is_some() {
                 tools.extend(desktop::schemas());
+            }
+            if !server && session.borrow().can_zoom(model) {
+                tools.push(pictures::schema());
             }
             // The tool list stays as it was, so the provider can reuse its prompt cache.
             let final_answer = step > 0 && (repeats > 1 || step + 1 == max_steps);
@@ -2569,8 +2602,10 @@ pub(crate) async fn run_configured(
                     .image_side
                     .unwrap_or(crate::attachment::IMAGE_SIDE);
                 let limit = limit.saturating_sub(pictures * (side * side / 600) as usize);
-                trim(&mut messages, limit);
-                shorten_results(&mut messages, limit);
+                let room = limit.saturating_sub(looks.bytes());
+                trim(&mut messages, room);
+                shorten_results(&mut messages, room);
+                looks.fit(limit.saturating_sub(size(&messages)));
                 if size(&messages) > limit {
                     incomplete = true;
                     return fail("local-context-limit");
@@ -2662,8 +2697,24 @@ pub(crate) async fn run_configured(
             }
             let inference = Instant::now();
             let visual = image.take();
-            let message =
-                complete_step(session, model, complete, request, visual.clone(), delta).await;
+            let mut with_image = None;
+            if known_local {
+                let mut seen = request.clone();
+                looks.attach(seen["messages"].as_array_mut().unwrap());
+                if looks.is_empty() {
+                    request = seen;
+                } else {
+                    with_image = Some(seen);
+                }
+            } else if let Some(visual) = &visual {
+                let mut seen = request.clone();
+                seen["messages"].as_array_mut().unwrap().push(visual.clone());
+                with_image = Some(seen);
+            }
+            let message = complete_step(session, model, complete, request, with_image, delta).await;
+            if session.borrow().text_only_models.contains(model) {
+                looks = pictures::Looks::default();
+            }
             session.borrow_mut().inference_ms += inference.elapsed().as_millis() as u64;
             close_thinking(&mut session.borrow_mut(), &thinking);
             // Nothing from a reply with an unreadable call is kept or run.
@@ -2863,7 +2914,9 @@ pub(crate) async fn run_configured(
                         if name == "set_setting" || name == "search_settings" {
                             setting_call = None;
                         }
-                        if known_local && !name.starts_with("computer_") {
+                        if known_local && !name.starts_with("computer_")
+                            && !session.borrow().pictures.may_repeat(name)
+                        {
                             let key = (name.to_owned(), Value::Object(arguments.clone()));
                             let call = outcomes::key(name, &arguments);
                             stop = session.borrow().open_actions.blocks(&call);
@@ -3228,6 +3281,9 @@ pub(crate) async fn run_configured(
                 if let Some(call) = asked {
                     session.borrow_mut().open_actions.note(&call, state);
                     earlier.note(call, &content, state);
+                }
+                if known_local && let Some(visual) = image.take() {
+                    looks.add(&call_id, &visual);
                 }
                 let mut s = session.borrow_mut();
                 let room = CONTEXT_LIMIT

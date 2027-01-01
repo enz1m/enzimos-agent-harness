@@ -95,12 +95,19 @@ and every 30 minutes. `command` can use the scratch directory with
   `vision`). Screenshots are off by default. An opt-in is live-session only.
   Text mode sends dimensions and approximate colors. Vision also attaches a
   bounded image to the next model request. Captured pixels are excluded from
-  the transcript. Each capture uses the desktop Screenshot portal.
+  the transcript. The full-size capture stays in memory for `zoom_picture` until the
+  chat closes or the setting changes. Each capture uses the desktop Screenshot portal.
   The bundled text models can request a text summary in Text mode.
   Automatic selection prefers LFM3-VL-2B for a screenshot requested in Vision
   mode, if installed.
   Image delivery requires an inference backend serving it with vision enabled.
   For other providers or custom models, choose the mode their backend supports.
+- `session.keep_picture`: session_id, `preview` (the exact `jpeg` of an attachment
+  the client is about to send) and `original` (the same picture as base64 PNG or
+  JPEG, at most 5 MiB decoded and 4096 pixels on either side). The original stays in
+  memory with the live chat and is never saved. A chat keeps its four newest
+  originals, 20 MiB in total. This is the only request that may exceed one frame, up to
+  8 MiB. It is refused on a server.
 - `session.list`: stored session summaries, each with `title` (first request),
   `preview` (last reply) and `updated` (Unix seconds). `session.resume`: session_id; checks
   current policy/provider/workspace and discards incomplete tool batches.
@@ -144,6 +151,9 @@ and every 30 minutes. `command` can use the scratch directory with
   to the size it reads quickly. For a local model, the on-device AI service adds
   the text it recognizes in them. Later turns retain document text, recognized
   text and image names as context.
+  While the chat holds a picture, a model that can see also gets the `zoom_picture`
+  tool, listed after all others. It returns a cut-out of the original, or of the
+  attachment's `jpeg` when the original is no longer kept.
   Supply the current approval_mode when Allow all is active and the current
   screenshots setting when enabled. If supplied, both settings must match.
   Events include turn and tool lifecycle, approval requests and resolutions, and
