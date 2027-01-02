@@ -631,6 +631,50 @@ fn event_date(prompt: &str, today: NaiveDate) -> Option<NaiveDate> {
     })
 }
 
+/// A single relative day for checking a proposed event. Leave ranges, offsets,
+/// quoted titles and competing dates to the model.
+fn relative_day(prompt: &str, today: NaiveDate) -> Option<NaiveDate> {
+    let text = unquoted(prompt);
+    let words = words(&text);
+    if words.iter().any(|w| {
+        matches!(w.as_str(), "before" | "after" | "yesterday" | "day" | "days" | "week"
+            | "weeks" | "weekend" | "later" | "earlier" | "instead" | "not" | "or")
+            || w.parse::<Month>().is_ok()
+            || w.contains('/') || w.matches('-').count() >= 2
+    }) {
+        return None;
+    }
+    let mut days = words.iter().enumerate().filter(|(_, w)| {
+        matches!(w.as_str(), "today" | "tomorrow" | "tonight") || w.parse::<Weekday>().is_ok()
+    });
+    let (i, word) = days.next()?;
+    if days.next().is_some() {
+        return None;
+    }
+    let date = event_date(&text, today)?;
+    if word.parse::<Weekday>().is_ok() {
+        // "Next Friday" can mean either Friday when this week's is still ahead.
+        if i == 0 || words[i - 1] != "next" || date.iso_week() == today.iso_week() {
+            return None;
+        }
+    }
+    Some(date)
+}
+
+/// Ask for another call instead of editing the model's arguments.
+pub(crate) fn check_day(prompt: &str, call: &(String, Value)) -> Option<String> {
+    let date = match call.0.as_str() {
+        "calendar_create_event" => call.1["date"].as_str()?,
+        "calendar_list_events" if call.1["from"] == call.1["to"] => call.1["from"].as_str()?,
+        _ => return None,
+    };
+    let day = relative_day(prompt, chrono::Local::now().date_naive())?;
+    (date != day.to_string()).then(|| format!(
+        "{}The requested day is {day}, but the call says {date}. Check the date and try again or ask the user.",
+        crate::grounding::NOT_DONE
+    ))
+}
+
 /// The day a calendar question is about, when it is about a single one.
 fn asked_day(prompt: &str, today: NaiveDate) -> Option<NaiveDate> {
     let several = words(prompt).iter().any(|word| {
@@ -1304,6 +1348,20 @@ mod tests {
         assert!(suggestions("List the workspace", Task::Files, &tools, &[]).contains("files_list"));
         let hints = suggestions("What is in one.md?", Task::Files, &tools, &["one.md"]);
         assert!(hints.contains("attached") && !hints.contains("file_read"));
+    }
+
+    #[test]
+    fn relative_days_cross_months_but_ambiguous_dates_are_left_open() {
+        let month_end = NaiveDate::from_ymd_opt(2027, 1, 31).unwrap();
+        for text in ["add a walk tomorrow", "lunch next Monday at 2"] {
+            assert_eq!(relative_day(text, month_end), month_end.succ_opt());
+        }
+        for text in ["tomorrow or next Monday", "two days after tomorrow", "add ‘Tomorrow’"] {
+            assert_eq!(relative_day(text, month_end), None);
+        }
+        let monday = month_end.succ_opt().unwrap();
+        assert_eq!(relative_day("next Friday", monday), None);
+        assert_eq!(relative_day("next Monday", monday), monday.checked_add_days(chrono::Days::new(7)));
     }
 
     #[test]

@@ -2994,6 +2994,11 @@ pub(crate) async fn run_configured(
                                     .objection(&call, named);
                                 if objection.is_some() {
                                     questioned.push((call.clone(), step));
+                                } else if model == "lfm3-vl-2b"
+                                    && matches!(call.0.as_str(), "calendar_create_event" | "calendar_list_events")
+                                    && let Some(request) = messages_last_user(session)
+                                {
+                                    objection = local_desktop::check_day(&request, &call);
                                 }
                             }
                             asked = Some(call);
